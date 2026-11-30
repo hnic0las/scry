@@ -937,7 +937,7 @@ pub struct PlacedComment {
     pub outdated: bool,
 }
 
-fn line_comment(comment: &comments::Comment) -> LineComment {
+pub(crate) fn line_comment(comment: &comments::Comment) -> LineComment {
     LineComment {
         id: comment.id.clone(),
         path: comment.path.clone(),
@@ -983,6 +983,27 @@ impl ChangeSet {
                 review: Some((review, _)),
                 ..
             } => review.pull.clone(),
+            _ => None,
+        }
+    }
+
+    /// All the changes of the review this change is a range of, read
+    /// apart from it; `None` outside a review.
+    pub(crate) fn all_changes(&self) -> Option<Arc<ChangeSet>> {
+        match &self.source {
+            Source::Repository {
+                git,
+                root,
+                git_dir,
+                review: Some((review, _)),
+                ..
+            } => Some(ChangeSet::of_review(
+                git.clone(),
+                root.clone(),
+                git_dir.clone(),
+                review.clone(),
+                branch_review::Range::All,
+            )),
             _ => None,
         }
     }

@@ -65,6 +65,15 @@ protocol ChangesSource: Sendable {
     func reviewThreads() -> [ReviewThread]
     /// The threads on the file at `index`, each where it shows.
     func fileThreads(index: UInt32) -> [PlacedThread]
+    /// The user's comments not done, each with where a review would
+    /// post it; empty outside a pull request.
+    func reviewDrafts() -> [DraftLanding]
+    /// Posts a review on GitHub; gives its page.
+    func submitReview(verdict: ReviewVerdict, body: String, comments: [String]) throws -> String
+    /// Posts a reply in a thread on GitHub.
+    func replyThread(id: String, text: String) throws
+    /// Resolves a thread on GitHub, or opens it again.
+    func resolveThread(id: String, resolved: Bool) throws
 }
 
 extension ChangesSource {
@@ -114,6 +123,19 @@ extension ChangesSource {
 
     func reviewThreads() -> [ReviewThread] { [] }
     func fileThreads(index: UInt32) -> [PlacedThread] { [] }
+    func reviewDrafts() -> [DraftLanding] { [] }
+
+    func submitReview(verdict: ReviewVerdict, body: String, comments: [String]) throws -> String {
+        throw ScryError.Refused(message: "A review is posted on a pull request.")
+    }
+
+    func replyThread(id: String, text: String) throws {
+        throw ScryError.Refused(message: "A reply is posted on a pull request.")
+    }
+
+    func resolveThread(id: String, resolved: Bool) throws {
+        throw ScryError.Refused(message: "A thread is resolved on a pull request.")
+    }
 
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
@@ -491,6 +513,25 @@ final class ChangesViewModel {
     private(set) var unfoldedThreads: Set<String> = []
     /// The thread to show once its file is read.
     @ObservationIgnored private var threadToShow: String?
+
+    /// The pull request the review reads; `nil` for a local branch, and
+    /// then nothing here posts anything.
+    var pull: ReviewedPull? { review?.info.pull ?? pullForTests }
+    /// A pull request with no review model around it, for tests.
+    @ObservationIgnored var pullForTests: ReviewedPull?
+    /// The sheet that posts a review, while it is shown.
+    private(set) var submit: ReviewSubmitViewModel?
+    /// The reply being written in a thread.
+    struct ReplyDraft: Equatable {
+        var thread: String
+        var text = ""
+    }
+
+    var reply: ReplyDraft?
+    /// The thread a reply or a resolution is being sent for.
+    private(set) var threadSending: String?
+    /// Why the last one was not taken, by thread.
+    private(set) var threadError: (thread: String, message: String)?
 
     init(
         source: ChangesSource,
@@ -1450,6 +1491,10 @@ final class ChangesViewModel {
 
     var openThreadCount: Int { reviewThreads.count { !$0.resolved } }
 
+    /// The threads the user started, in Scry or on GitHub, that are not
+    /// resolved: they are theirs as their private comments are.
+    var myOpenThreadCount: Int { reviewThreads.count { !$0.resolved && $0.comments.first?.mine == true } }
+
     /// A resolved thread shows as one line until it is unfolded.
     func isFolded(_ thread: ReviewThread) -> Bool {
         thread.resolved && !unfoldedThreads.contains(thread.id)
@@ -1457,6 +1502,75 @@ final class ChangesViewModel {
 
     func toggleFold(_ thread: ReviewThread) {
         if !unfoldedThreads.insert(thread.id).inserted { unfoldedThreads.remove(thread.id) }
+    }
+
+    // MARK: Writing to GitHub
+
+    /// Submit Review…: shows what would be posted. Nothing is sent
+    /// before the sheet's own Post.
+    func startSubmit() {
+        guard let pull, composer == nil else { return }
+        submit = ReviewSubmitViewModel(pull: pull, source: source) { [weak self] _ in
+            guard let self else { return }
+            self.submit = nil
+            await self.readAgainAfterPosting()
+        }
+    }
+
+    func cancelSubmit() {
+        submit = nil
+    }
+
+    /// Reply, on a thread: its card shows a field.
+    func startReply(_ thread: ReviewThread) {
+        guard thread.canReply, threadSending == nil else { return }
+        threadError = nil
+        reply = ReplyDraft(thread: thread.id)
+    }
+
+    func cancelReply() {
+        reply = nil
+    }
+
+    var canSendReply: Bool {
+        guard let reply, threadSending == nil else { return false }
+        return !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Post Reply: sends the text to the thread on GitHub.
+    func sendReply() async {
+        guard canSendReply, let reply else { return }
+        let source = source
+        await send(for: reply.thread) { try source.replyThread(id: reply.thread, text: reply.text) }
+        if threadError == nil { self.reply = nil }
+    }
+
+    /// Resolve, or Unresolve, on a thread.
+    func setResolved(_ thread: ReviewThread, _ resolved: Bool) async {
+        guard thread.canResolve, threadSending == nil else { return }
+        let source = source
+        await send(for: thread.id) { try source.resolveThread(id: thread.id, resolved: resolved) }
+    }
+
+    private func send(for thread: String, _ work: @escaping @Sendable () throws -> Void) async {
+        threadSending = thread
+        threadError = nil
+        let result = await Task.detached { Result { try work() } }.value
+        threadSending = nil
+        switch result {
+        case .success: await readAgainAfterPosting()
+        case .failure(let failure): threadError = (thread, failure.message)
+        }
+    }
+
+    /// GitHub has something new: the pull request is read again, on
+    /// the same range and file.
+    private func readAgainAfterPosting() async {
+        if let review {
+            _ = await review.reload()
+        } else {
+            await load()
+        }
     }
 
     private func readThreads(of file: ChangesFile, asked: Int) async {
@@ -1774,7 +1888,8 @@ final class ChangesViewModel {
                 switch itemFilter {
                 case .all: !thread.resolved
                 case .threads: true
-                case .mine, .findings, .done: false
+                case .mine: !thread.resolved && thread.comments.first?.mine == true
+                case .findings, .done: false
                 }
             }
             .map { ReviewItem(kind: .thread($0), reachable: places[$0.path] != nil) }

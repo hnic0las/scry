@@ -14,7 +14,7 @@ use scry_core::pull_request::{
 
 use crate::ScryError;
 use crate::branch_review::{BranchReview, now, repository};
-use crate::changes::ChangeSet;
+use crate::changes::{ChangeSet, LineComment};
 
 impl From<HostError> for ScryError {
     fn from(error: HostError) -> ScryError {
@@ -277,6 +277,11 @@ pub(crate) fn open_with(
         head: page.listed.head,
         base: page.listed.base,
         url: page.url,
+        id: page.id,
+        host: remote.host,
+        head_id: page.head_id,
+        mine: !page.viewer.is_empty() && page.listed.author == page.viewer,
+        viewer: page.viewer,
         threads: page.threads,
     });
     Ok(BranchReview::of(git, root, review))
@@ -311,6 +316,13 @@ pub struct ThreadComment {
     /// "3 d".
     pub age: String,
     pub url: String,
+    /// The user wrote it, in Scry or on GitHub.
+    #[uniffi(default = false)]
+    pub mine: bool,
+    /// It is in a review the user has not submitted yet on GitHub:
+    /// nobody else sees it.
+    #[uniffi(default = false)]
+    pub pending: bool,
 }
 
 /// A thread of the pull request, as GitHub has it.
@@ -325,6 +337,12 @@ pub struct ReviewThread {
     /// Their text when it was written.
     pub on: Vec<String>,
     pub resolved: bool,
+    /// The user may reply to it.
+    #[uniffi(default = false)]
+    pub can_reply: bool,
+    /// The user may resolve it, or open it again once resolved.
+    #[uniffi(default = false)]
+    pub can_resolve: bool,
     /// The first comment, then the replies.
     pub comments: Vec<ThreadComment>,
 }
@@ -350,6 +368,8 @@ fn review_thread(thread: &Thread, now: i64) -> ReviewThread {
         last: thread.last as u32,
         on: thread.on.clone(),
         resolved: thread.resolved,
+        can_reply: thread.can_reply,
+        can_resolve: thread.can_resolve,
         comments: thread
             .comments
             .iter()
@@ -358,6 +378,8 @@ fn review_thread(thread: &Thread, now: i64) -> ReviewThread {
                 text: comment.text.clone(),
                 age: file_blame::short_age(comment.time, now),
                 url: comment.url.clone(),
+                mine: comment.mine,
+                pending: comment.pending,
             })
             .collect(),
     }
@@ -427,6 +449,231 @@ impl ChangeSet {
     }
 }
 
+/// What a review says of the pull request as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum ReviewVerdict {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+/// A private comment of the user's, and where it would be posted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct DraftLanding {
+    pub comment: LineComment,
+    /// It lands on lines of the change as GitHub shows it: `first` to
+    /// `last`, on its side. Otherwise (its lines are gone, or out of
+    /// what the change shows) it goes into the review's text, under
+    /// its file's name.
+    pub on_lines: bool,
+    pub first: u32,
+    pub last: u32,
+}
+
+/// "**`greet.txt`, line 3**", before a comment that goes into the
+/// review's text.
+fn heading(comment: &comments::Comment) -> String {
+    if comment.first == comment.last {
+        format!("**`{}`, line {}**", comment.path, comment.first)
+    } else {
+        format!(
+            "**`{}`, lines {}–{}**",
+            comment.path, comment.first, comment.last
+        )
+    }
+}
+
+fn not_a_pull() -> ScryError {
+    ScryError::Refused {
+        message: String::from("This is posted on a pull request, and this review reads none."),
+    }
+}
+
+impl ChangeSet {
+    /// The user's comments not done, each with the lines it lands on in
+    /// the change GitHub shows, when it does.
+    fn landings(&self) -> Vec<(comments::Comment, Option<(usize, usize)>)> {
+        let (Some(_), Some(all), Ok(kept), Some(reviewed)) = (
+            self.pull(),
+            self.all_changes(),
+            self.changed_comments(),
+            self.reviewed(),
+        ) else {
+            return Vec::new();
+        };
+        let files = all.files().unwrap_or_default();
+        kept.all()
+            .iter()
+            .filter(|comment| !comment.done)
+            .map(|comment| {
+                let old = comment.side == comments::Side::Old;
+                let side = if old { Side::Old } else { Side::New };
+                let lands = files
+                    .iter()
+                    .find(|file| {
+                        if old {
+                            file.old_path.as_deref().unwrap_or(&file.path) == comment.path
+                        } else {
+                            file.path == comment.path
+                        }
+                    })
+                    .and_then(|file| all.listed_file(file.index))
+                    .and_then(|file| match all.read_file(&file, Marks::Auto) {
+                        Ok(diff::FileDiff::Text(text)) => Some(text),
+                        _ => None,
+                    })
+                    .and_then(|text| {
+                        let lines = if old {
+                            &text.old_lines
+                        } else {
+                            &text.new_lines
+                        };
+                        match comment.place(lines) {
+                            Place::At { first, last } => Some((first, last)),
+                            Place::Outdated { .. } => None,
+                        }
+                    })
+                    .filter(|(first, last)| {
+                        pull_request::hunks(
+                            &reviewed.git,
+                            &reviewed.review.merge_base,
+                            &reviewed.review.branch,
+                            &comment.path,
+                        )
+                        .is_ok_and(|hunks| hunks.iter().any(|hunk| hunk.holds(side, *first, *last)))
+                    });
+                (comment.clone(), lands)
+            })
+            .collect()
+    }
+
+    pub(crate) fn submit_with(
+        &self,
+        host: &dyn Host,
+        verdict: ReviewVerdict,
+        body: &str,
+        ids: &[String],
+    ) -> Result<String, ScryError> {
+        let pull = self.pull().ok_or_else(not_a_pull)?;
+        let mut text = body.trim().to_string();
+        let mut on_lines = Vec::new();
+        for (comment, lands) in self.landings() {
+            if !ids.contains(&comment.id) {
+                continue;
+            }
+            match lands {
+                Some((first, last)) => on_lines.push(pull_request::Posted {
+                    path: comment.path.clone(),
+                    side: match comment.side {
+                        comments::Side::Old => Side::Old,
+                        comments::Side::New => Side::New,
+                    },
+                    first,
+                    last,
+                    text: comment.text.clone(),
+                }),
+                None => {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&format!("{}\n\n{}", heading(&comment), comment.text));
+                }
+            }
+        }
+        if verdict != ReviewVerdict::Approve && text.is_empty() && on_lines.is_empty() {
+            return Err(ScryError::Refused {
+                message: String::from(
+                    "Write a text or include a comment: GitHub takes no empty review.",
+                ),
+            });
+        }
+        let url = pull_request::submit(
+            host,
+            &pull.host,
+            &pull.id,
+            &pull.head_id,
+            match verdict {
+                ReviewVerdict::Comment => pull_request::Event::Comment,
+                ReviewVerdict::Approve => pull_request::Event::Approve,
+                ReviewVerdict::RequestChanges => pull_request::Event::RequestChanges,
+            },
+            &text,
+            &on_lines,
+        )?;
+        // Posted, they are threads on GitHub: the drafts go.
+        for id in ids {
+            let _ = self.delete_comment(id.clone());
+        }
+        Ok(url)
+    }
+
+    pub(crate) fn reply_with(
+        &self,
+        host: &dyn Host,
+        thread: &str,
+        text: &str,
+    ) -> Result<(), ScryError> {
+        let pull = self.pull().ok_or_else(not_a_pull)?;
+        if text.trim().is_empty() {
+            return Err(ScryError::Refused {
+                message: String::from("Write the reply first."),
+            });
+        }
+        Ok(pull_request::reply(host, &pull.host, thread, text)?)
+    }
+
+    pub(crate) fn resolve_with(
+        &self,
+        host: &dyn Host,
+        thread: &str,
+        resolved: bool,
+    ) -> Result<(), ScryError> {
+        let pull = self.pull().ok_or_else(not_a_pull)?;
+        Ok(pull_request::resolve(host, &pull.host, thread, resolved)?)
+    }
+}
+
+#[uniffi::export]
+impl ChangeSet {
+    /// The user's comments not done, each with where it would be
+    /// posted; empty outside a pull request.
+    pub fn review_drafts(&self) -> Vec<DraftLanding> {
+        self.landings()
+            .into_iter()
+            .map(|(comment, lands)| DraftLanding {
+                on_lines: lands.is_some(),
+                first: lands.map_or(comment.first, |(first, _)| first) as u32,
+                last: lands.map_or(comment.last, |(_, last)| last) as u32,
+                comment: crate::changes::line_comment(&comment),
+            })
+            .collect()
+    }
+
+    /// Posts a review on the pull request: its verdict, its text and
+    /// the comments named by `comments`, which then leave the drafts.
+    /// Gives the review's page on GitHub. This writes to GitHub.
+    pub fn submit_review(
+        &self,
+        verdict: ReviewVerdict,
+        body: String,
+        comments: Vec<String>,
+    ) -> Result<String, ScryError> {
+        self.submit_with(&GhCli::discover(), verdict, &body, &comments)
+    }
+
+    /// Posts a reply in a thread of the pull request. This writes to
+    /// GitHub.
+    pub fn reply_thread(&self, id: String, text: String) -> Result<(), ScryError> {
+        self.reply_with(&GhCli::discover(), &id, &text)
+    }
+
+    /// Resolves a thread of the pull request on GitHub, or opens it
+    /// again.
+    pub fn resolve_thread(&self, id: String, resolved: bool) -> Result<(), ScryError> {
+        self.resolve_with(&GhCli::discover(), &id, resolved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,11 +700,31 @@ mod tests {
         git(dir, &["commit", "--quiet", "-m", message]);
     }
 
+    /// Takes every mutation, and remembers them.
+    #[derive(Default)]
+    struct Taking(std::cell::RefCell<Vec<(String, String, pull_request::Value)>>);
+
+    impl Host for Taking {
+        fn graphql(
+            &self,
+            host: &str,
+            query: &str,
+            variables: &pull_request::Value,
+        ) -> Result<String, HostError> {
+            self.0
+                .borrow_mut()
+                .push((host.to_string(), query.to_string(), variables.clone()));
+            Ok(String::from(
+                r#"{"data":{"addPullRequestReview":{"pullRequestReview":{"url":"https://r/1"}}}}"#,
+            ))
+        }
+    }
+
     /// Answers every query with the same JSON.
     struct Played(String);
 
     impl Host for Played {
-        fn graphql(&self, _: &str, _: &str, _: &[(&str, &str)]) -> Result<String, HostError> {
+        fn graphql(&self, _: &str, _: &str, _: &pull_request::Value) -> Result<String, HostError> {
             Ok(self.0.clone())
         }
     }
@@ -493,7 +760,7 @@ mod tests {
         );
         let answer = format!(
             r#"{{"data":{{"viewer":{{"login":"me"}},"repository":{{"pullRequest":{{
-  "number":7,"title":"Greet by name","author":{{"login":"sam"}},"baseRefName":"main","headRefName":"feature/greet",
+  "id":"PR_7","number":7,"title":"Greet by name","author":{{"login":"sam"}},"baseRefName":"main","headRefName":"feature/greet",
   "state":"OPEN","body":"","url":"https://github.com/acme/app/pull/7","baseRefOid":"{base}","headRefOid":"{head}",
   "commits":{{"totalCount":2,"nodes":[]}},
   "reviewThreads":{{"nodes":[
@@ -583,6 +850,118 @@ mod tests {
             shown,
             [(String::from("T1"), 3, true), (String::from("T2"), 3, true)]
         );
+    }
+
+    #[test]
+    fn a_review_posts_the_drafts_where_they_land() {
+        let (dir, host) = repositories();
+        let mine = dir.path().join("mine").display().to_string();
+        let review = open_with(&host, &mine, 7).unwrap();
+        let info = review.info().pull.unwrap();
+        assert_eq!((info.viewer.as_str(), info.mine), ("me", false));
+
+        // One comment on a line of the final change, and one written in
+        // the first commit on a line the second removes.
+        let all = review.changes(BranchRange::All);
+        all.files().unwrap();
+        let on_name = all
+            .add_comment(0, false, 3, 3, String::from("Whose name?"))
+            .unwrap();
+        let first = review.changes(BranchRange::Commit { at: 0 });
+        first.files().unwrap();
+        let on_world = first
+            .add_comment(0, false, 3, 3, String::from("Keep the world."))
+            .unwrap();
+        let done = all
+            .add_comment(0, false, 1, 1, String::from("Dealt with."))
+            .unwrap();
+        all.set_comment_done(done.clone(), true).unwrap();
+
+        let drafts = all.review_drafts();
+        let landed: Vec<(&str, bool, u32)> = drafts
+            .iter()
+            .map(|draft| (draft.comment.id.as_str(), draft.on_lines, draft.last))
+            .collect();
+        assert_eq!(
+            landed,
+            [(on_name.as_str(), true, 3), (on_world.as_str(), false, 3)]
+        );
+
+        // An empty review is not sent.
+        let taking = Taking::default();
+        assert!(
+            all.submit_with(&taking, ReviewVerdict::Comment, " ", &[])
+                .is_err()
+        );
+        assert!(taking.0.borrow().is_empty());
+
+        let url = all
+            .submit_with(
+                &taking,
+                ReviewVerdict::RequestChanges,
+                "Two things.",
+                &[on_name, on_world],
+            )
+            .unwrap();
+        assert_eq!(url, "https://r/1");
+        let asked = taking.0.borrow();
+        assert_eq!(asked[0].0, "github.com");
+        let input = &asked[0].2["input"];
+        assert_eq!(input["pullRequestId"], "PR_7");
+        assert_eq!(input["event"], "REQUEST_CHANGES");
+        assert_eq!(input["commitOID"].as_str().unwrap().len(), 40);
+        assert_eq!(
+            input["threads"],
+            r#"[{"path":"greet.txt","line":3,"side":"RIGHT","body":"Whose name?"}]"#
+                .parse::<pull_request::Value>()
+                .unwrap()
+        );
+        assert_eq!(
+            input["body"],
+            "Two things.\n\n**`greet.txt`, line 3**\n\nKeep the world."
+        );
+        // Posted, the drafts are gone; the one done stays.
+        assert!(all.review_drafts().is_empty());
+        assert_eq!(all.review_comments().len(), 1);
+    }
+
+    #[test]
+    fn a_reply_and_a_resolution_go_to_the_pull_request_s_host() {
+        let (dir, host) = repositories();
+        let mine = dir.path().join("mine").display().to_string();
+        let all = open_with(&host, &mine, 7)
+            .unwrap()
+            .changes(BranchRange::All);
+        let taking = Taking::default();
+
+        assert!(all.reply_with(&taking, "T1", "  ").is_err());
+        all.reply_with(&taking, "T1", "Done.").unwrap();
+        all.resolve_with(&taking, "T1", true).unwrap();
+
+        let asked = taking.0.borrow();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(
+            asked[0].2["input"],
+            r#"{"body":"Done.","pullRequestReviewThreadId":"T1"}"#
+                .parse::<pull_request::Value>()
+                .unwrap()
+        );
+        assert!(asked[1].1.contains("{resolveReviewThread"));
+
+        // Outside a pull request there is nothing to post on.
+        let local = BranchReview::open(
+            mine.clone(),
+            String::from("refs/scry/pull/7/head"),
+            String::from("refs/scry/pull/7/base"),
+        )
+        .unwrap();
+        assert!(
+            local
+                .changes(BranchRange::All)
+                .resolve_with(&taking, "T1", true)
+                .is_err()
+        );
+        assert!(local.changes(BranchRange::All).review_drafts().is_empty());
     }
 
     #[test]

@@ -159,6 +159,49 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         }
     }
 
+    /// Where each comment not done would be posted: those named here
+    /// go into the review's text, the others on their lines.
+    var inText: Set<String> = []
+    /// What was posted on GitHub.
+    private(set) var reviewsPosted: [(verdict: ReviewVerdict, body: String, comments: [String])] = []
+    private(set) var repliesPosted: [(thread: String, text: String)] = []
+    /// Why GitHub refuses what is posted.
+    var refusal: ScryError?
+
+    func reviewDrafts() -> [DraftLanding] {
+        comments.filter { !$0.done }.map {
+            DraftLanding(comment: $0, onLines: !inText.contains($0.id), first: $0.first, last: $0.last)
+        }
+    }
+
+    func submitReview(verdict: ReviewVerdict, body: String, comments posted: [String]) throws -> String {
+        if let refusal { throw refusal }
+        reviewsPosted.append((verdict, body, posted))
+        // Posted, a draft is a thread.
+        for comment in comments where posted.contains(comment.id) {
+            threads.append(ReviewThread(
+                id: "T-\(comment.id)", path: comment.path, oldSide: comment.oldSide, first: comment.first,
+                last: comment.last, on: comment.on, resolved: false, canReply: true, canResolve: true,
+                comments: [ThreadComment(author: "me", text: comment.text, age: "now", url: "https://t/\(comment.id)")]
+            ))
+        }
+        comments.removeAll { posted.contains($0.id) }
+        return "https://github.com/acme/app/pull/7#pullrequestreview-1"
+    }
+
+    func replyThread(id: String, text: String) throws {
+        if let refusal { throw refusal }
+        repliesPosted.append((id, text))
+        guard let at = threads.firstIndex(where: { $0.id == id }) else { return }
+        threads[at].comments.append(ThreadComment(author: "me", text: text, age: "now", url: "https://t/r"))
+    }
+
+    func resolveThread(id: String, resolved: Bool) throws {
+        if let refusal { throw refusal }
+        guard let at = threads.firstIndex(where: { $0.id == id }) else { return }
+        threads[at].resolved = resolved
+    }
+
     /// Where the agent's review stands, and what was asked of it.
     var review = AgentReview(
         available: true, watching: true, askedAt: nil, askedRange: nil, answer: nil, findings: []

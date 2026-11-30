@@ -274,6 +274,7 @@ struct ThreadCard: View {
     @Bindable var viewModel: ChangesViewModel
     let placed: PlacedThread
     @Environment(\.openURL) private var openURL
+    @FocusState private var replyFocused: Bool
 
     private var thread: ReviewThread { placed.thread }
 
@@ -327,11 +328,16 @@ struct ThreadCard: View {
             ForEach(Array(thread.comments.enumerated()), id: \.offset) { index, comment in
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        Text(comment.author.isEmpty ? "ghost" : comment.author).font(Metrics.captionBold)
+                        Text(comment.mine ? "You" : comment.author.isEmpty ? "ghost" : comment.author)
+                            .font(Metrics.captionBold)
                         Text(comment.age == "now" ? "just now" : "\(comment.age) ago")
                             .font(Metrics.caption)
                             .foregroundStyle(Theme.Surfaces.textSecondary)
                             .monospacedDigit()
+                        if comment.pending {
+                            tag("Pending", Theme.States.needsReview)
+                                .help("In a review you started on GitHub and have not submitted: only you see it")
+                        }
                     }
                     .lineLimit(1)
                     Text(CommentCard.rendered(comment.text))
@@ -344,23 +350,88 @@ struct ThreadCard: View {
                     if index > 0 { Rectangle().fill(Theme.Surfaces.hairline).frame(width: 2) }
                 }
             }
-            HStack(spacing: 12) {
-                Text(placed.outdated ? "The lines changed since. Shown where they were." : "Read only")
+            if viewModel.reply?.thread == thread.id {
+                replyField
+            }
+            if let failure = viewModel.threadError, failure.thread == thread.id {
+                Text(failure.message)
                     .font(Metrics.caption)
-                    .foregroundStyle(Theme.Surfaces.textSecondary)
-                    .lineLimit(2)
+                    .foregroundStyle(Theme.Severity.error)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 12) {
+                if placed.outdated {
+                    Text("The lines changed since. Shown where they were.")
+                        .font(Metrics.caption)
+                        .foregroundStyle(Theme.Surfaces.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 4)
+                if viewModel.threadSending == thread.id {
+                    ProgressView().controlSize(.small)
+                }
                 if let url = thread.comments.first.flatMap({ URL(string: $0.url) }) {
                     Button("Open on GitHub") { openURL(url) }
-                        .buttonStyle(.link)
+                        .buttonStyle(.plain)
                         .fixedSize()
-                        .help("Reply or resolve it there")
+                }
+                if thread.canResolve {
+                    Button(thread.resolved ? "Unresolve" : "Resolve") {
+                        Task { await viewModel.setResolved(thread, !thread.resolved) }
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(viewModel.threadSending != nil)
+                    .help(thread.resolved ? "Open this thread again on GitHub" : "Mark this thread resolved on GitHub")
+                }
+                if thread.canReply, viewModel.reply?.thread != thread.id {
+                    Button("Reply") { viewModel.startReply(thread) }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(viewModel.threadSending != nil)
+                        .help("Write a reply; it is posted on GitHub when you send it")
                 }
             }
             .font(Metrics.caption)
         }
         .padding(12)
+    }
+
+    /// The reply, written in place; Post Reply sends it to GitHub.
+    private var replyField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextEditor(text: Binding(
+                get: { viewModel.reply?.text ?? "" }, set: { viewModel.reply?.text = $0 }
+            ))
+            .font(.system(size: 13))
+            .scrollContentBackground(.hidden)
+            .padding(4)
+            .frame(minHeight: 48, maxHeight: 140)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Theme.Surfaces.sidebar))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.Interaction.focus, lineWidth: 1.5))
+            .focused($replyFocused)
+            .accessibilityLabel("Reply")
+            HStack(spacing: 8) {
+                Text("Posted on GitHub when you send it · Markdown")
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Cancel") { viewModel.cancelReply() }
+                    .fixedSize()
+                Button("Post Reply") { Task { await viewModel.sendReply() } }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .disabled(!viewModel.canSendReply)
+                    .help("Post this reply on GitHub (⌘↩)")
+            }
+            .controlSize(.small)
+        }
+        .onAppear { replyFocused = true }
     }
 
     private var folded: some View {
@@ -388,7 +459,7 @@ struct ThreadCard: View {
     private var summary: String {
         guard let first = thread.comments.first else { return "" }
         let text = first.text.replacingOccurrences(of: "\n", with: " ")
-        return first.author.isEmpty ? text : "\(first.author): \(text)"
+        return first.mine ? "You: \(text)" : first.author.isEmpty ? text : "\(first.author): \(text)"
     }
 
     private func tag(_ title: String, _ color: Color) -> some View {
@@ -414,6 +485,11 @@ struct CommentsSection: View {
         let hasThreads = !viewModel.reviewThreads.isEmpty
         let waiting = viewModel.mineCount + findings + viewModel.openThreadCount
         VStack(alignment: .leading, spacing: 8) {
+            if viewModel.pull != nil {
+                Button("Submit Review…") { viewModel.startSubmit() }
+                    .disabled(viewModel.composer != nil)
+                    .help("Choose a verdict and which of your comments to post on GitHub; nothing is sent before you confirm")
+            }
             Text(hasFindings
                 ? "Comments and findings · \(waiting)"
                 : hasThreads ? "Comments and threads · \(waiting)" : "Comments · \(viewModel.mineCount)")
@@ -423,7 +499,7 @@ struct CommentsSection: View {
             if hasFindings || hasThreads || viewModel.doneCommentCount > 0 {
                 HStack(spacing: 4) {
                     chip(.all, "All")
-                    chip(.mine, "Mine · \(viewModel.mineCount)")
+                    chip(.mine, "Mine · \(viewModel.mineCount + viewModel.myOpenThreadCount)")
                     if hasFindings { chip(.findings, "Findings · \(findings)") }
                     if hasThreads { chip(.threads, "Threads · \(viewModel.reviewThreads.count)") }
                     if viewModel.doneCommentCount > 0 { chip(.done, "Done · \(viewModel.doneCommentCount)") }
@@ -454,7 +530,7 @@ struct CommentsSection: View {
         case .threads: "This pull request has no thread."
         case .all, .mine:
             viewModel.reviewComments.isEmpty
-                ? "Select lines by their numbers, then Comment (\(Shortcut.commentLines.keys)). Comments are private drafts: nothing is posted."
+                ? "Select lines by their numbers, then Comment (\(Shortcut.commentLines.keys)). Comments are private drafts: nothing is posted\(viewModel.pull == nil ? "" : " before you submit a review")."
                 : "Every comment is done."
         }
     }
@@ -493,6 +569,9 @@ struct CommentsSection: View {
                     case .thread(let thread):
                         Image(systemName: thread.resolved ? "checkmark" : "bubble.left.and.bubble.right")
                             .font(.system(size: 10))
+                        if thread.comments.first?.mine == true {
+                            Text("You").font(Metrics.captionBold)
+                        }
                     }
                     Text(item.label)
                         .font(.system(size: 11, design: .monospaced))

@@ -255,7 +255,7 @@ struct PullRequestsTests {
     ) -> ReviewThread {
         ReviewThread(
             id: id, path: path, oldSide: false, first: lines.lowerBound, last: lines.upperBound,
-            on: lines.map { "line \($0)" }, resolved: resolved,
+            on: lines.map { "line \($0)" }, resolved: resolved, canReply: true, canResolve: true,
             comments: (0...replies).map {
                 ThreadComment(author: $0 == 0 ? "alex" : "sam", text: "Said \($0)", age: "2 d", url: "https://t/\(id)")
             }
@@ -309,9 +309,26 @@ struct PullRequestsTests {
         #expect(viewModel.reviewItems.map(\.state) == ["2 replies", "draft", "open", "not in this range"])
         viewModel.itemFilter = .mine
         #expect(viewModel.reviewItems.map(\.id) == ["c1"])
+        #expect(viewModel.myOpenThreadCount == 0)
         viewModel.itemFilter = .threads
         #expect(viewModel.reviewItems.map(\.id) == ["T1", "T2", "T3", "T4"])
         #expect(viewModel.reviewItems[1].state == "resolved")
+    }
+
+    /// A thread the user started on GitHub, outside Scry, is theirs:
+    /// it is listed under Mine with their private comments.
+    @Test func aThreadStartedOnGitHubIsTheUsers() async {
+        var mine = thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)
+        mine.comments[0].mine = true
+        mine.comments[0].pending = true
+        var answered = thread("T2", "Sources/Sync/SyncQueue.swift", lines: 2...2, replies: 1)
+        answered.comments[1].mine = true
+        let (viewModel, _) = await changes([mine, answered])
+
+        #expect(viewModel.myOpenThreadCount == 1)
+        viewModel.itemFilter = .mine
+        // A reply does not make someone else's thread the user's.
+        #expect(viewModel.reviewItems.map(\.id) == ["T1"])
     }
 
     /// A resolved thread is one line until it is unfolded, by Show or
@@ -344,6 +361,138 @@ struct PullRequestsTests {
         #expect(viewModel.reviewThreads.isEmpty && viewModel.fileThreads.isEmpty)
         #expect(viewModel.cards(underRow: row(viewModel, newLine: 2)) == nil)
         #expect(viewModel.reviewItems.isEmpty)
+    }
+
+    // MARK: Writing to GitHub
+
+    private func reviewed(mine: Bool = false) -> ReviewedPull {
+        ReviewedPull(
+            number: 7, title: "Greet by name", url: "https://github.com/acme/app/pull/7", threads: 0,
+            openThreads: 0, viewer: "me", mine: mine
+        )
+    }
+
+    /// Submit Review… shows the comments not done, each with where it
+    /// lands, all included; Post sends the verdict, the text and those
+    /// left in, which then are threads and no longer drafts.
+    @Test func aReviewIsPostedWithTheCommentsLeftIn() async {
+        let (viewModel, source) = await changes([])
+        viewModel.pullForTests = reviewed()
+        for (line, text) in [(2, "On the lines"), (4, "In the text"), (5, "Not this one"), (6, "Done")] {
+            _ = try? source.addComment(index: 0, oldSide: false, first: UInt32(line), last: UInt32(line), text: text)
+        }
+        try? source.setCommentDone(id: "c4", done: true)
+        source.inText = ["c2"]
+        await viewModel.load()
+
+        viewModel.startSubmit()
+        let submit = try! #require(viewModel.submit)
+        await submit.load()
+        #expect(submit.drafts.map(\.comment.id) == ["c1", "c2", "c3"])
+        #expect(submit.included == ["c1", "c2", "c3"])
+        #expect(submit.verdicts == [.comment, .approve, .requestChanges])
+        #expect(ReviewSubmitViewModel.landing(submit.drafts[0]) == "on line 2")
+        #expect(ReviewSubmitViewModel.landing(submit.drafts[1]).hasPrefix("in the review’s text"))
+        #expect(ReviewSubmitViewModel.label(submit.drafts[0]) == "SyncEngine.swift:2")
+
+        submit.toggle(submit.drafts[2])
+        submit.verdict = .requestChanges
+        submit.body = "Two things."
+        #expect(submit.summary == "Request Changes with your text, 1 comment on lines and 1 in the text.")
+        #expect(submit.canPost)
+
+        await submit.post()
+
+        #expect(source.reviewsPosted.count == 1)
+        #expect(source.reviewsPosted[0].verdict == .requestChanges)
+        #expect(source.reviewsPosted[0].body == "Two things.")
+        #expect(source.reviewsPosted[0].comments == ["c1", "c2"])
+        // The sheet is gone, and what GitHub now has was read again.
+        #expect(viewModel.submit == nil)
+        #expect(viewModel.reviewComments.map(\.id) == ["c3", "c4"])
+        #expect(viewModel.reviewThreads.map(\.id) == ["T-c1", "T-c2"])
+    }
+
+    /// An approval may say nothing; a comment must. What GitHub refuses
+    /// is said in the sheet, which stays with everything in it.
+    @Test func whatCannotBePostedStaysInTheSheet() async {
+        let (viewModel, source) = await changes([])
+        viewModel.pullForTests = reviewed()
+        viewModel.startSubmit()
+        let submit = try! #require(viewModel.submit)
+        await submit.load()
+
+        #expect(!submit.canPost)
+        #expect(submit.summary == "Comment.")
+        submit.verdict = .approve
+        #expect(submit.canPost)
+
+        source.refusal = ScryError.Refused(message: "GitHub could not be read: no network")
+        await submit.post()
+        #expect(submit.error == "GitHub could not be read: no network")
+        #expect(viewModel.submit === submit && !submit.sending)
+        #expect(source.reviewsPosted.isEmpty)
+
+        viewModel.cancelSubmit()
+        #expect(viewModel.submit == nil)
+    }
+
+    /// On their own pull request the user only comments; a local
+    /// branch's review has nothing to submit.
+    @Test func onlyAPullRequestOfSomeoneElseTakesAVerdict() async {
+        let (viewModel, _) = await changes([])
+        viewModel.startSubmit()
+        #expect(viewModel.submit == nil)
+
+        viewModel.pullForTests = reviewed(mine: true)
+        viewModel.startSubmit()
+        #expect(viewModel.submit?.verdicts == [.comment])
+    }
+
+    /// Reply writes in the thread's card and Post Reply sends it;
+    /// Resolve folds the thread. Both are read back from GitHub.
+    @Test func aThreadIsRepliedToAndResolved() async {
+        let (viewModel, source) = await changes([thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)])
+        viewModel.pullForTests = reviewed()
+        let open = viewModel.reviewThreads[0]
+
+        viewModel.startReply(open)
+        #expect(viewModel.reply?.thread == "T1" && !viewModel.canSendReply)
+        viewModel.reply?.text = "Done in the last push."
+        #expect(viewModel.canSendReply)
+        await viewModel.sendReply()
+
+        #expect(source.repliesPosted.map(\.text) == ["Done in the last push."])
+        #expect(viewModel.reply == nil && viewModel.threadSending == nil)
+        #expect(viewModel.reviewThreads[0].comments.count == 2)
+
+        await viewModel.setResolved(viewModel.reviewThreads[0], true)
+        #expect(viewModel.reviewThreads[0].resolved)
+        #expect(viewModel.isFolded(viewModel.reviewThreads[0]))
+        #expect(viewModel.openThreadCount == 0)
+    }
+
+    /// A reply GitHub refuses stays in its field, with why; a thread
+    /// the user may not touch offers nothing.
+    @Test func aReplyThatIsRefusedIsKept() async {
+        var locked = thread("T2", "Sources/Sync/SyncEngine.swift", lines: 4...4)
+        locked.canReply = false
+        locked.canResolve = false
+        let (viewModel, source) = await changes([thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3), locked])
+        source.refusal = ScryError.Refused(message: "GitHub could not be read: no network")
+
+        viewModel.startReply(viewModel.reviewThreads[0])
+        viewModel.reply?.text = "Half a thought"
+        await viewModel.sendReply()
+        #expect(viewModel.reply?.text == "Half a thought")
+        #expect(viewModel.threadError?.thread == "T1")
+        #expect(viewModel.threadError?.message == "GitHub could not be read: no network")
+        viewModel.cancelReply()
+
+        viewModel.startReply(viewModel.reviewThreads[1])
+        #expect(viewModel.reply == nil)
+        await viewModel.setResolved(viewModel.reviewThreads[1], true)
+        #expect(!source.threads[1].resolved)
     }
 
     // MARK: The window

@@ -90,6 +90,13 @@ pub struct ReviewedPull {
     /// Threads on lines of the code, and those not resolved.
     pub threads: u32,
     pub open_threads: u32,
+    /// The user's login on GitHub: who a review is posted as.
+    #[uniffi(default = "")]
+    pub viewer: String,
+    /// The user opened it: they comment on it, and neither approve it
+    /// nor request changes.
+    #[uniffi(default = false)]
+    pub mine: bool,
 }
 
 /// Which commits are read, by place among the review's, from 0.
@@ -305,6 +312,8 @@ impl BranchReview {
                     .iter()
                     .filter(|thread| !thread.resolved)
                     .count() as u32,
+                viewer: pull.viewer.clone(),
+                mine: pull.mine,
             }),
             commits: self
                 .review

@@ -240,6 +240,15 @@ pub struct Pull {
     pub head: String,
     pub base: String,
     pub url: String,
+    /// What GitHub's API names it by, on which host, and the commit
+    /// its branch was at when it was read: what a review is posted on.
+    pub id: String,
+    pub host: String,
+    pub head_id: String,
+    /// The user's login on GitHub, and whether they opened it: nobody
+    /// approves their own pull request.
+    pub viewer: String,
+    pub mine: bool,
     /// The threads written on its lines, as last read from GitHub.
     pub threads: Vec<Thread>,
 }

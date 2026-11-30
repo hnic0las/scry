@@ -103,6 +103,9 @@ struct ChangesFileArea: View {
         // Blame is the window's: a file shown again follows it.
         .onChange(of: viewModel.blameSwitch.isOn, initial: true) { viewModel.updateBlame() }
         .background { hiddenShortcuts }
+        .sheet(item: Binding(get: { viewModel.submit }, set: { if $0 == nil { viewModel.cancelSubmit() } })) { submit in
+            ReviewSubmitSheet(viewModel: submit) { viewModel.cancelSubmit() }
+        }
         .confirmationDialog(
             "Delete this comment?",
             isPresented: Binding(

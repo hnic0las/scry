@@ -12,10 +12,13 @@
 //! against its base is.
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::Deserialize;
+pub use serde_json::Value;
+use serde_json::json;
 
 use crate::git::{Git, GitError};
 
@@ -65,14 +68,9 @@ impl From<GitError> for HostError {
 
 /// Something that asks GitHub.
 pub trait Host {
-    /// Runs a GraphQL query on `host` with these variables, and gives
-    /// the answer's JSON. A value made of digits is sent as a number.
-    fn graphql(
-        &self,
-        host: &str,
-        query: &str,
-        variables: &[(&str, &str)],
-    ) -> Result<String, HostError>;
+    /// Runs a GraphQL query or mutation on `host` with these variables,
+    /// a JSON object, and gives the answer's JSON.
+    fn graphql(&self, host: &str, query: &str, variables: &Value) -> Result<String, HostError>;
 }
 
 /// Asks through the `gh` executable.
@@ -114,32 +112,33 @@ pub fn choose_program(path: Vec<PathBuf>, exists: impl Fn(&Path) -> bool) -> Opt
 }
 
 impl Host for GhCli {
-    fn graphql(
-        &self,
-        host: &str,
-        query: &str,
-        variables: &[(&str, &str)],
-    ) -> Result<String, HostError> {
+    fn graphql(&self, host: &str, query: &str, variables: &Value) -> Result<String, HostError> {
         let program = self.program.as_ref().ok_or(HostError::Missing)?;
-        let mut command = Command::new(program);
-        command
-            .args(["api", "graphql", "--hostname", host])
+        // The request on the standard input, as GitHub's API takes it:
+        // a review's comments are a list no flag of `gh` can carry.
+        let request = json!({ "query": query, "variables": variables }).to_string();
+        let mut child = Command::new(program)
+            .args(["api", "graphql", "--hostname", host, "--input", "-"])
             // Never a question in a terminal that is not there, nor a
             // notice of a newer version in the answer.
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("NO_COLOR", "1");
-        for (name, value) in variables {
-            let number = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-            command
-                .arg(if number { "-F" } else { "-f" })
-                .arg(format!("{name}={value}"));
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => HostError::Missing,
+                _ => HostError::Failed(error.to_string()),
+            })?;
+        if let Some(mut input) = child.stdin.take() {
+            // `gh` leaving early says why on its standard error.
+            let _ = input.write_all(request.as_bytes());
         }
-        command.arg("-f").arg(format!("query={query}"));
-        let output = command.output().map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => HostError::Missing,
-            _ => HostError::Failed(error.to_string()),
-        })?;
+        let output = child
+            .wait_with_output()
+            .map_err(|error| HostError::Failed(error.to_string()))?;
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
             // A GraphQL error comes on the standard output, as JSON.
@@ -399,6 +398,11 @@ pub struct ThreadComment {
     /// In seconds since the Unix epoch.
     pub time: i64,
     pub url: String,
+    /// The user wrote it, in Scry or anywhere else: GitHub's word.
+    pub mine: bool,
+    /// It is in a review the user started on GitHub and has not
+    /// submitted yet: nobody else sees it.
+    pub pending: bool,
 }
 
 /// A discussion on lines of the change.
@@ -418,6 +422,10 @@ pub struct Thread {
     pub resolved: bool,
     /// GitHub's word: the lines changed since.
     pub outdated: bool,
+    /// The user may reply to it.
+    pub can_reply: bool,
+    /// The user may resolve it, or open it again once resolved.
+    pub can_resolve: bool,
     /// The first comment, then the replies.
     pub comments: Vec<ThreadComment>,
 }
@@ -425,6 +433,10 @@ pub struct Thread {
 /// One pull request read whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
+    /// What GitHub's API names it by.
+    pub id: String,
+    /// The user's login on GitHub.
+    pub viewer: String,
     pub listed: Listed,
     pub state: State,
     /// The description, Markdown.
@@ -453,7 +465,7 @@ fn queue_query() -> String {
 
 fn page_query() -> String {
     format!(
-        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{LISTED} state body url baseRefOid headRefOid labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(first:100){{nodes{{author{{login}} state body submittedAt url}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk}}}}}}}}}}}}}}"
+        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(first:100){{nodes{{author{{login}} state body submittedAt url}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{state}}}}}}}}}}}}}}}}"
     )
 }
 
@@ -559,6 +571,8 @@ struct Pull {
     review_requests: Nodes<Request>,
     // The page only.
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     state: String,
     #[serde(default)]
     body: String,
@@ -651,6 +665,10 @@ struct Said {
     state: Option<String>,
     #[serde(default)]
     diff_hunk: String,
+    // A thread's comment only.
+    #[serde(default)]
+    viewer_did_author: bool,
+    pull_request_review: Option<Opinion>,
 }
 
 #[derive(Deserialize)]
@@ -661,6 +679,12 @@ struct ThreadNode {
     is_resolved: bool,
     #[serde(default)]
     is_outdated: bool,
+    #[serde(default)]
+    viewer_can_reply: bool,
+    #[serde(default)]
+    viewer_can_resolve: bool,
+    #[serde(default)]
+    viewer_can_unresolve: bool,
     #[serde(default)]
     path: String,
     line: Option<usize>,
@@ -798,7 +822,7 @@ pub fn queue(host: &dyn Host, remote: &Remote) -> Result<Queue, HostError> {
     let answer = host.graphql(
         &remote.host,
         &queue_query(),
-        &[("owner", &remote.owner), ("name", &remote.repository)],
+        &json!({ "owner": remote.owner, "name": remote.repository }),
     )?;
     let data: QueueData = read(&answer)?;
     let repository = data.repository.ok_or_else(|| {
@@ -879,6 +903,10 @@ fn thread(node: ThreadNode) -> Option<Thread> {
             text: comment.body,
             time: seconds(comment.created_at.as_deref().unwrap_or("")),
             url: comment.url,
+            mine: comment.viewer_did_author,
+            pending: comment
+                .pull_request_review
+                .is_some_and(|review| review.state == "PENDING"),
         })
         .collect();
     if comments.is_empty() || node.path.is_empty() {
@@ -898,6 +926,12 @@ fn thread(node: ThreadNode) -> Option<Thread> {
         on,
         resolved: node.is_resolved,
         outdated: node.is_outdated,
+        can_reply: node.viewer_can_reply,
+        can_resolve: if node.is_resolved {
+            node.viewer_can_unresolve
+        } else {
+            node.viewer_can_resolve
+        },
         comments,
     })
 }
@@ -907,11 +941,7 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
     let answer = host.graphql(
         &remote.host,
         &page_query(),
-        &[
-            ("owner", &remote.owner),
-            ("name", &remote.repository),
-            ("number", &number.to_string()),
-        ],
+        &json!({ "owner": remote.owner, "name": remote.repository, "number": number }),
     )?;
     let data: PageData = read(&answer)?;
     let mut pull = data
@@ -1002,6 +1032,8 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         .collect();
     remarks.sort_by_key(|remark| remark.time);
     Ok(Page {
+        id: std::mem::take(&mut pull.id),
+        viewer: data.viewer.login,
         listed,
         state: match pull.state.as_str() {
             "MERGED" => State::Merged,
@@ -1087,6 +1119,182 @@ pub fn fetch(git: &dyn Git, remote: &Remote, page: &Page) -> Result<Fetched, Hos
     Ok(fetched)
 }
 
+/// What a review says of the pull request as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+/// A comment of a review, on lines of the change as GitHub shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posted {
+    pub path: String,
+    pub side: Side,
+    /// From 1, both in one hunk of the change.
+    pub first: usize,
+    pub last: usize,
+    /// Markdown.
+    pub text: String,
+}
+
+/// What a mutation answers when GitHub took it.
+fn sent(answer: &str) -> Result<Value, HostError> {
+    let answer: Value =
+        serde_json::from_str(answer).map_err(|error| HostError::Unreadable(error.to_string()))?;
+    let problems: Vec<&str> = answer["errors"]
+        .as_array()
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| error["message"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !problems.is_empty() || answer["data"].is_null() {
+        return Err(HostError::Failed(problems.join(" ")));
+    }
+    Ok(answer)
+}
+
+/// Posts one review on the pull request GitHub names `pull`, as it is
+/// at the commit `head`: its verdict, its text and its comments, all at
+/// once. Gives the review's page. This writes to GitHub: only an
+/// explicit action of the user's calls it.
+pub fn submit(
+    host: &dyn Host,
+    hostname: &str,
+    pull: &str,
+    head: &str,
+    event: Event,
+    body: &str,
+    comments: &[Posted],
+) -> Result<String, HostError> {
+    let side = |side: Side| match side {
+        Side::Old => "LEFT",
+        Side::New => "RIGHT",
+    };
+    let threads: Vec<Value> = comments
+        .iter()
+        .map(|comment| {
+            let mut thread = json!({
+                "path": comment.path,
+                "line": comment.last,
+                "side": side(comment.side),
+                "body": comment.text,
+            });
+            if comment.first < comment.last {
+                thread["startLine"] = json!(comment.first);
+                thread["startSide"] = json!(side(comment.side));
+            }
+            thread
+        })
+        .collect();
+    let mut input = json!({
+        "pullRequestId": pull,
+        "commitOID": head,
+        "event": match event {
+            Event::Comment => "COMMENT",
+            Event::Approve => "APPROVE",
+            Event::RequestChanges => "REQUEST_CHANGES",
+        },
+        "threads": threads,
+    });
+    if !body.trim().is_empty() {
+        input["body"] = json!(body.trim());
+    }
+    let answer = host.graphql(
+        hostname,
+        "mutation($input:AddPullRequestReviewInput!){addPullRequestReview(input:$input){pullRequestReview{url}}}",
+        &json!({ "input": input }),
+    )?;
+    let answer = sent(&answer)?;
+    Ok(
+        answer["data"]["addPullRequestReview"]["pullRequestReview"]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+/// Posts a reply in the thread GitHub names `thread`.
+pub fn reply(host: &dyn Host, hostname: &str, thread: &str, text: &str) -> Result<(), HostError> {
+    let answer = host.graphql(
+        hostname,
+        "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{url}}}",
+        &json!({ "input": { "pullRequestReviewThreadId": thread, "body": text.trim() } }),
+    )?;
+    sent(&answer).map(|_| ())
+}
+
+/// Resolves the thread GitHub names `thread`, or opens it again.
+pub fn resolve(
+    host: &dyn Host,
+    hostname: &str,
+    thread: &str,
+    resolved: bool,
+) -> Result<(), HostError> {
+    let query = if resolved {
+        "mutation($input:ResolveReviewThreadInput!){resolveReviewThread(input:$input){thread{id}}}"
+    } else {
+        "mutation($input:UnresolveReviewThreadInput!){unresolveReviewThread(input:$input){thread{id}}}"
+    };
+    let answer = host.graphql(hostname, query, &json!({ "input": { "threadId": thread } }))?;
+    sent(&answer).map(|_| ())
+}
+
+/// The lines of one file the change shows on GitHub, hunk by hunk: a
+/// review's comment can only be on those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hunk {
+    /// The first line and how many, on each side; from 1.
+    pub old: (usize, usize),
+    pub new: (usize, usize),
+}
+
+impl Hunk {
+    /// Whether lines `first..=last` of `side` are all in this hunk.
+    pub fn holds(&self, side: Side, first: usize, last: usize) -> bool {
+        let (start, count) = match side {
+            Side::Old => self.old,
+            Side::New => self.new,
+        };
+        count > 0 && first >= start && last < start + count && first <= last
+    }
+}
+
+/// The hunks of `path` between `base` and `head`, with the three lines
+/// of context GitHub shows around a change.
+pub fn hunks(git: &dyn Git, base: &str, head: &str, path: &str) -> Result<Vec<Hunk>, GitError> {
+    let diff = git.run(&[
+        "diff",
+        "--unified=3",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        "--end-of-options",
+        base,
+        head,
+        "--",
+        path,
+    ])?;
+    // `@@ -28,12 +28,24 @@`; a count left out is 1.
+    let range = |text: &str| -> Option<(usize, usize)> {
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    Ok(diff
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.strip_prefix("@@ -")?.split(' ');
+            let old = range(fields.next()?)?;
+            let new = range(fields.next()?.strip_prefix('+')?)?;
+            Some(Hunk { old, new })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,6 +1342,19 @@ mod tests {
             Some(PathBuf::from("/opt/homebrew/bin/gh"))
         );
         assert_eq!(choose_program(path, |_| false), None);
+    }
+
+    #[test]
+    fn a_hunk_holds_the_lines_it_shows() {
+        let hunk = Hunk {
+            old: (10, 0),
+            new: (11, 4),
+        };
+        assert!(hunk.holds(Side::New, 11, 14));
+        assert!(!hunk.holds(Side::New, 13, 15));
+        assert!(!hunk.holds(Side::New, 10, 11));
+        // Nothing of the old side shows where lines were only added.
+        assert!(!hunk.holds(Side::Old, 10, 10));
     }
 
     #[test]

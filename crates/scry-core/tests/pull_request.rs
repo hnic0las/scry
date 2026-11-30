@@ -10,17 +10,17 @@ use std::process::Command;
 use scry_core::branch_review::{Range, Review};
 use scry_core::git::GitCli;
 use scry_core::pull_request::{
-    self, CheckState, Decision, Host, HostError, Remote, Side, State, Verdict, Why,
+    self, CheckState, Decision, Event, Host, HostError, Hunk, Posted, Remote, Side, State, Verdict,
+    Why,
 };
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// A query asked: the host, and the variables by name.
-type Asked = (String, Vec<(String, String)>);
-
-/// Answers every query with the same JSON, and remembers what was asked.
+/// Answers every query with the same JSON, and remembers what was
+/// asked: the host, the query and its variables.
 struct Played {
     answer: String,
-    asked: RefCell<Vec<Asked>>,
+    asked: RefCell<Vec<(String, String, Value)>>,
 }
 
 impl Played {
@@ -33,19 +33,10 @@ impl Played {
 }
 
 impl Host for Played {
-    fn graphql(
-        &self,
-        host: &str,
-        _query: &str,
-        variables: &[(&str, &str)],
-    ) -> Result<String, HostError> {
-        self.asked.borrow_mut().push((
-            host.to_string(),
-            variables
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
-        ));
+    fn graphql(&self, host: &str, query: &str, variables: &Value) -> Result<String, HostError> {
+        self.asked
+            .borrow_mut()
+            .push((host.to_string(), query.to_string(), variables.clone()));
         Ok(self.answer.clone())
     }
 }
@@ -107,19 +98,13 @@ fn the_queue_lists_what_asks_for_the_user_first() {
 
     let asked = host.asked.borrow();
     assert_eq!(asked[0].0, "github.com");
-    assert_eq!(
-        asked[0].1,
-        [
-            (String::from("owner"), String::from("acme")),
-            (String::from("name"), String::from("app"))
-        ]
-    );
+    assert_eq!(asked[0].2, json!({ "owner": "acme", "name": "app" }));
 }
 
 fn page_answer(head: &str, base: &str) -> String {
     format!(
         r#"{{"data":{{"viewer":{{"login":"me"}},"repository":{{"pullRequest":{{
-  "number":7,"title":"Greet by name","isDraft":false,"updatedAt":"2026-11-30T14:42:08Z","author":{{"login":"sam"}},
+  "id":"PR_7","number":7,"title":"Greet by name","isDraft":false,"updatedAt":"2026-11-30T14:42:08Z","author":{{"login":"sam"}},
   "baseRefName":"main","headRefName":"feature/greet","additions":3,"deletions":1,"changedFiles":1,"reviewDecision":"CHANGES_REQUESTED",
   "state":"OPEN","body":"Greets **by name**.","url":"https://github.com/acme/app/pull/7","baseRefOid":"{base}","headRefOid":"{head}",
   "labels":{{"nodes":[{{"name":"feature"}}]}},
@@ -138,12 +123,12 @@ fn page_answer(head: &str, base: &str) -> String {
     {{"author":{{"login":"alex"}},"state":"COMMENTED","body":"","submittedAt":"2026-11-29T13:00:00Z","url":"https://r/2"}}
   ]}},
   "reviewThreads":{{"nodes":[
-    {{"id":"T1","isResolved":false,"isOutdated":false,"path":"greet.txt","line":3,"startLine":2,"originalLine":3,"originalStartLine":2,"diffSide":"RIGHT",
+    {{"id":"T1","isResolved":false,"isOutdated":false,"viewerCanReply":true,"viewerCanResolve":true,"viewerCanUnresolve":false,"path":"greet.txt","line":3,"startLine":2,"originalLine":3,"originalStartLine":2,"diffSide":"RIGHT",
       "comments":{{"nodes":[
         {{"author":{{"login":"alex"}},"body":"Why two lines?","createdAt":"2026-11-29T12:00:00Z","url":"https://t/1","diffHunk":"@@ -1,2 +1,4 @@\n hello\n-world\n+dear\n+name"}},
-        {{"author":{{"login":"sam"}},"body":"Done.","createdAt":"2026-11-29T15:00:00Z","url":"https://t/2","diffHunk":"@@ -1,2 +1,4 @@\n hello"}}
+        {{"author":{{"login":"me"}},"body":"Done.","createdAt":"2026-11-29T15:00:00Z","url":"https://t/2","diffHunk":"@@ -1,2 +1,4 @@\n hello","viewerDidAuthor":true,"pullRequestReview":{{"state":"PENDING"}}}}
       ]}}}},
-    {{"id":"T2","isResolved":true,"isOutdated":true,"path":"greet.txt","line":null,"startLine":null,"originalLine":2,"originalStartLine":null,"diffSide":"LEFT",
+    {{"id":"T2","isResolved":true,"isOutdated":true,"viewerCanReply":true,"viewerCanResolve":false,"viewerCanUnresolve":true,"path":"greet.txt","line":null,"startLine":null,"originalLine":2,"originalStartLine":null,"diffSide":"LEFT",
       "comments":{{"nodes":[{{"author":null,"body":"Keep it?","createdAt":"2026-11-29T12:00:00Z","url":"https://t/3","diffHunk":"@@ -1,2 +1,4 @@\n hello\n-world"}}]}}}},
     {{"id":"T3","isResolved":false,"isOutdated":false,"path":"greet.txt","line":null,"startLine":null,"originalLine":null,"originalStartLine":null,"diffSide":"RIGHT",
       "comments":{{"nodes":[{{"author":{{"login":"alex"}},"body":"Rename the file?","createdAt":"2026-11-29T12:00:00Z","url":"https://t/4","diffHunk":""}}]}}}}
@@ -158,6 +143,7 @@ fn a_pull_request_is_read_whole() {
     let page = pull_request::page(&host, &acme(), 7).unwrap();
 
     assert_eq!(page.listed.number, 7);
+    assert_eq!((page.id.as_str(), page.viewer.as_str()), ("PR_7", "me"));
     assert_eq!(page.listed.why, Why::ReviewRequested);
     assert_eq!(page.state, State::Open);
     assert_eq!(page.body, "Greets **by name**.");
@@ -209,7 +195,7 @@ fn a_pull_request_is_read_whole() {
     );
 
     let asked = host.asked.borrow();
-    assert_eq!(asked[0].1[2], (String::from("number"), String::from("7")));
+    assert_eq!(asked[0].2["number"], json!(7));
 }
 
 #[test]
@@ -229,7 +215,15 @@ fn a_thread_knows_its_lines_and_their_text() {
         .iter()
         .map(|comment| (comment.author.as_str(), comment.text.as_str()))
         .collect();
-    assert_eq!(said, [("alex", "Why two lines?"), ("sam", "Done.")]);
+    assert_eq!(said, [("alex", "Why two lines?"), ("me", "Done.")]);
+    // The reply is the user's, written on GitHub in a review not
+    // submitted yet.
+    let whose: Vec<(bool, bool)> = on_lines
+        .comments
+        .iter()
+        .map(|comment| (comment.mine, comment.pending))
+        .collect();
+    assert_eq!(whose, [(false, false), (true, true)]);
 
     // Its lines are gone from the change: where it was written.
     assert_eq!(gone.side, Side::Old);
@@ -241,6 +235,12 @@ fn a_thread_knows_its_lines_and_their_text() {
     // On the whole file.
     assert_eq!((on_file.first, on_file.last), (0, 0));
     assert!(on_file.on.is_empty());
+
+    // What the user may do, as GitHub says: resolve one, open the
+    // other again, and nothing on a thread that says nothing of it.
+    assert!(on_lines.can_reply && on_lines.can_resolve);
+    assert!(gone.can_resolve);
+    assert!(!on_file.can_reply && !on_file.can_resolve);
 }
 
 #[test]
@@ -264,6 +264,119 @@ fn what_github_refuses_is_said() {
         pull_request::queue(&host, &acme()),
         Err(HostError::Unreadable(_))
     ));
+}
+
+#[test]
+fn a_review_is_posted_whole_at_once() {
+    let host = Played::new(
+        r#"{"data":{"addPullRequestReview":{"pullRequestReview":{"url":"https://github.com/acme/app/pull/7#pullrequestreview-1"}}}}"#,
+    );
+    let comments = [
+        Posted {
+            path: String::from("greet.txt"),
+            side: Side::New,
+            first: 2,
+            last: 3,
+            text: String::from("Why two lines?"),
+        },
+        Posted {
+            path: String::from("greet.txt"),
+            side: Side::Old,
+            first: 2,
+            last: 2,
+            text: String::from("Keep it?"),
+        },
+    ];
+
+    let url = pull_request::submit(
+        &host,
+        "github.com",
+        "PR_7",
+        "aaa",
+        Event::RequestChanges,
+        " Two things.\n",
+        &comments,
+    )
+    .unwrap();
+
+    assert_eq!(
+        url,
+        "https://github.com/acme/app/pull/7#pullrequestreview-1"
+    );
+    let asked = host.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].1.contains("addPullRequestReview(input:$input)"));
+    assert_eq!(
+        asked[0].2,
+        json!({ "input": {
+            "pullRequestId": "PR_7",
+            "commitOID": "aaa",
+            "event": "REQUEST_CHANGES",
+            "body": "Two things.",
+            "threads": [
+                { "path": "greet.txt", "line": 3, "side": "RIGHT", "startLine": 2, "startSide": "RIGHT", "body": "Why two lines?" },
+                { "path": "greet.txt", "line": 2, "side": "LEFT", "body": "Keep it?" },
+            ],
+        }})
+    );
+}
+
+#[test]
+fn an_approval_needs_no_text() {
+    let host = Played::new(
+        r#"{"data":{"addPullRequestReview":{"pullRequestReview":{"url":"https://r/2"}}}}"#,
+    );
+    pull_request::submit(
+        &host,
+        "github.com",
+        "PR_7",
+        "aaa",
+        Event::Approve,
+        "  ",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        host.asked.borrow()[0].2,
+        json!({ "input": { "pullRequestId": "PR_7", "commitOID": "aaa", "event": "APPROVE", "threads": [] }})
+    );
+}
+
+#[test]
+fn a_reply_and_a_resolution_name_their_thread() {
+    let host = Played::new(r#"{"data":{"x":{}}}"#);
+    pull_request::reply(&host, "github.com", "T1", "Done.\n").unwrap();
+    pull_request::resolve(&host, "github.com", "T1", true).unwrap();
+    pull_request::resolve(&host, "github.com", "T1", false).unwrap();
+
+    let asked = host.asked.borrow();
+    assert!(asked[0].1.contains("addPullRequestReviewThreadReply"));
+    assert_eq!(
+        asked[0].2,
+        json!({ "input": { "pullRequestReviewThreadId": "T1", "body": "Done." }})
+    );
+    assert!(asked[1].1.contains("{resolveReviewThread"));
+    assert!(asked[2].1.contains("{unresolveReviewThread"));
+    assert_eq!(asked[2].2, json!({ "input": { "threadId": "T1" }}));
+}
+
+#[test]
+fn what_github_refuses_to_take_is_said() {
+    let host = Played::new(
+        r#"{"data":{"addPullRequestReview":null},"errors":[{"message":"Can not approve your own pull request"}]}"#,
+    );
+    let error = pull_request::submit(&host, "github.com", "PR_7", "aaa", Event::Approve, "", &[])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Can not approve your own pull request"),
+        "{error}"
+    );
+
+    let host = Played::new(r#"{"data":null,"errors":[{"message":"Resource not accessible"}]}"#);
+    assert!(pull_request::reply(&host, "github.com", "T1", "x").is_err());
+    assert!(pull_request::resolve(&host, "github.com", "T1", true).is_err());
 }
 
 /// Two throwaway repositories: one stands for GitHub, with a pull
@@ -360,6 +473,21 @@ fn a_pull_request_s_commits_are_fetched_out_of_the_user_s_branches() {
     assert_eq!(
         review.key(Range::All),
         "refs/scry/pull/7/base...refs/scry/pull/7/head"
+    );
+
+    // What GitHub shows of the file: the change and three lines around
+    // it, which is all of this small file.
+    assert_eq!(
+        pull_request::hunks(&git, &review.merge_base, &fetched.head, "greet.txt").unwrap(),
+        [Hunk {
+            old: (1, 2),
+            new: (1, 3)
+        }]
+    );
+    assert!(
+        pull_request::hunks(&git, &review.merge_base, &fetched.head, "other.txt")
+            .unwrap()
+            .is_empty()
     );
 
     // Already there, at the commits GitHub names: the network is not
