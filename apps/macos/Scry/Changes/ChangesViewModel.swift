@@ -1711,7 +1711,7 @@ final class ChangesViewModel {
 
     /// Esc: closes the composer, after asking when text was typed.
     func cancelComment() {
-        guard let composer else { return }
+        guard composer != nil else { return }
         if !holdsTypedComment() { discardComment() }
     }
 
