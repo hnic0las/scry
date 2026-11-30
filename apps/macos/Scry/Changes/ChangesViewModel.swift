@@ -25,10 +25,33 @@ protocol ChangesSource: Sendable {
     /// In a review's range: the lines the file at `index` adds or changes
     /// that a later commit of the branch changes again.
     func changedLater(index: UInt32) -> [LaterLines]
+    /// Noise rules can be kept for this change: it is read from a
+    /// repository.
+    func keepsNoiseRules() -> Bool
+    /// The user's rules, each with how many files of the last list it
+    /// names.
+    func noiseRules() -> [NoiseRule]
+    /// The files of the last list `pattern` names, by path.
+    func noiseMatches(pattern: String) -> [String]
+    /// The patterns to offer for the file at `path`.
+    func noiseProposals(path: String) -> NoiseProposals
+    func addNoiseRule(pattern: String) throws
+    func removeNoiseRule(pattern: String) throws
 }
 
 extension ChangesSource {
     func changedLater(index: UInt32) -> [LaterLines] { [] }
+
+    func keepsNoiseRules() -> Bool { false }
+    func noiseRules() -> [NoiseRule] { [] }
+    func noiseMatches(pattern: String) -> [String] { [] }
+
+    func noiseProposals(path: String) -> NoiseProposals {
+        NoiseProposals(first: path, file: path, folder: nil, kind: nil, extension: nil)
+    }
+
+    func addNoiseRule(pattern: String) throws {}
+    func removeNoiseRule(pattern: String) throws {}
 
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
@@ -318,6 +341,28 @@ final class ChangesViewModel {
     var filterText = ""
     /// Goes up when the filter field must take the focus.
     private(set) var filterFocusRequest = 0
+    /// "Hide noise": the noise files leave the list for a group at its
+    /// end. Remembered per repository, and per review.
+    var hidesNoise = false {
+        didSet {
+            guard hidesNoise != oldValue else { return }
+            var kept = defaults.dictionary(forKey: Self.hidesNoiseKey) as? [String: Bool] ?? [:]
+            kept[noiseKey] = hidesNoise ? true : nil
+            defaults.set(kept, forKey: Self.hidesNoiseKey)
+            if !hidesNoise { openNoise = nil }
+        }
+    }
+    /// The category of hidden files that shows its files: one at a time.
+    private(set) var openNoise: NoiseCategory?
+    /// The user's rules for this repository.
+    private(set) var noiseRules: [NoiseRule] = []
+    /// Rules can be kept: the change is read from a repository.
+    private(set) var keepsNoiseRules = false
+    /// The rule being written, in its popover.
+    var ruleDraft: RuleDraft?
+    private(set) var ruleError: String?
+
+    static let hidesNoiseKey = "changesHidesNoise"
 
     init(
         source: ChangesSource,
@@ -356,6 +401,7 @@ final class ChangesViewModel {
         header = source.header()
         layout = defaults.string(forKey: Self.layoutKey).flatMap(Layout.init) ?? .unified
         listMode = defaults.string(forKey: Self.listModeKey).flatMap(ListMode.init) ?? .folders
+        hidesNoise = (defaults.dictionary(forKey: Self.hidesNoiseKey) as? [String: Bool])?[noiseKey] ?? false
     }
 
     /// The file to show first, by its path, when the change was opened
@@ -369,10 +415,14 @@ final class ChangesViewModel {
     func load() async {
         let source = source
         do {
-            let read = try await Task.detached { try source.files() }.value
+            let (read, rules, keeps) = try await Task.detached {
+                (try source.files(), source.noiseRules(), source.keepsNoiseRules())
+            }.value
             await review?.refreshProgress()
             let files = derive(read)
             self.files = files
+            noiseRules = rules
+            keepsNoiseRules = keeps
             listError = nil
             arrived = [:]
             let kept = selected.flatMap { old in
@@ -408,8 +458,11 @@ final class ChangesViewModel {
     @discardableResult
     func refresh() async -> Bool {
         let source = source
-        guard let read = try? await Task.detached(operation: { try source.files() }).value else { return false }
+        guard
+            let (read, rules) = try? await Task.detached(operation: { (try source.files(), source.noiseRules()) }).value
+        else { return false }
         let fresh = derive(read)
+        noiseRules = rules
         guard fresh != files else { return false }
         let before = Dictionary(files.map { ($0.path, $0.contentId) }, uniquingKeysWith: { first, _ in first })
         var arrived = arrived.filter { path, _ in fresh.contains { $0.path == path } }
@@ -489,14 +542,21 @@ final class ChangesViewModel {
     /// Files can be marked viewed: not the copies git difftool hands over.
     var canMarkViewed: Bool { !header.reduced && !header.gitDir.isEmpty }
 
-    var viewedCount: Int { files.count { $0.viewed == .viewed } }
+    /// The files to read: all of them, or those that are not hidden as
+    /// noise.
+    private var counted: [ChangesFile] { hidesNoise ? files.filter { $0.noise == nil } : files }
 
-    /// "7 of 13 viewed".
-    var viewedSummary: String { "\(viewedCount) of \(files.count) viewed" }
+    var viewedCount: Int { counted.count { $0.viewed == .viewed } }
+
+    /// "7 of 13 viewed", "4 of 9 viewed · 9 hidden".
+    var viewedSummary: String {
+        let viewed = "\(viewedCount) of \(counted.count) viewed"
+        return hidesNoise && noiseCount > 0 ? "\(viewed) · \(noiseCount) hidden" : viewed
+    }
 
     /// The share of the files that are viewed, from 0 to 1.
     var viewedShare: Double {
-        files.isEmpty ? 0 : Double(viewedCount) / Double(files.count)
+        counted.isEmpty ? 0 : Double(viewedCount) / Double(counted.count)
     }
 
     /// Marks `file` viewed with the content it has in the list, or
@@ -551,6 +611,10 @@ final class ChangesViewModel {
     /// The files the list shows: all of them, or those whose path holds
     /// what the filter field says, whatever the case.
     var visibleFiles: [ChangesFile] {
+        filtered(counted)
+    }
+
+    private func filtered(_ files: [ChangesFile]) -> [ChangesFile] {
         let wanted = filterText.trimmingCharacters(in: .whitespaces)
         guard !wanted.isEmpty else { return files }
         return files.filter { $0.path.localizedCaseInsensitiveContains(wanted) }
@@ -561,6 +625,178 @@ final class ChangesViewModel {
     /// Puts the focus in the filter field.
     func focusFilter() {
         filterFocusRequest += 1
+    }
+
+    // MARK: Noise
+
+    /// A kind of hidden files, at the end of the list.
+    struct NoiseGroup: Identifiable, Equatable {
+        let category: NoiseCategory
+        let files: [ChangesFile]
+        let open: Bool
+        var id: NoiseCategory { category }
+        var title: String { ChangesViewModel.noiseTitle(category) }
+    }
+
+    /// A rule being written: from a file, or from nothing.
+    struct RuleDraft: Equatable {
+        /// The file "Hide files like this one" was asked on; `nil` for
+        /// "Add a Rule…".
+        var file: ChangesFile?
+        var pattern: String
+        var proposals: NoiseProposals?
+    }
+
+    static let noiseCategories: [NoiseCategory] = [
+        .lock, .generated, .vendored, .testData, .unchanged, .binary, .rule,
+    ]
+
+    nonisolated static func noiseTitle(_ category: NoiseCategory) -> String {
+        switch category {
+        case .lock: "Lock files"
+        case .generated: "Generated"
+        case .vendored: "Vendored"
+        case .testData: "Test data"
+        case .unchanged: "Renames with no change"
+        case .binary: "Binary"
+        case .rule: "Your rules"
+        }
+    }
+
+    /// What tells one repository's switch, or one review's, from another.
+    private var noiseKey: String {
+        guard let info = review?.info else { return header.root }
+        return "\(header.root)\n\(info.base)...\(info.branch)"
+    }
+
+    /// The switch shows where a file is noise or a rule can be written.
+    var offersNoise: Bool { !header.singleFile && (noiseCount > 0 || keepsNoiseRules) }
+
+    var noiseCount: Int { files.count { $0.noise != nil } }
+
+    /// "9 files are noise", "9 hidden"; empty when no file is.
+    var noiseSummary: String {
+        let count = noiseCount
+        if count == 0 { return hidesNoise ? "none here" : "" }
+        if hidesNoise { return "\(count) hidden" }
+        return count == 1 ? "1 file is noise" : "\(count) files are noise"
+    }
+
+    /// The kinds of hidden files that have some, in their order, the
+    /// filter field narrowing them too; "Your rules" is always there
+    /// where rules can be kept, to write one.
+    var noiseGroups: [NoiseGroup] {
+        guard hidesNoise else { return [] }
+        let hidden = filtered(files.filter { $0.noise != nil })
+        return Self.noiseCategories.compactMap { category in
+            let members = hidden.filter { $0.noise?.category == category }
+            guard !members.isEmpty || (category == .rule && keepsNoiseRules) else { return nil }
+            return NoiseGroup(category: category, files: members, open: openNoise == category)
+        }
+    }
+
+    func toggleNoise() {
+        guard offersNoise else { return }
+        hidesNoise.toggle()
+    }
+
+    /// Shows a category's files, and hides those of the one that was
+    /// open; or hides its own.
+    func toggle(_ category: NoiseCategory) {
+        openNoise = openNoise == category ? nil : category
+    }
+
+    /// The second line of a noise file: why it is one.
+    func noiseReason(_ file: ChangesFile) -> String? {
+        guard file.viewed != .changedSince else { return nil }
+        return file.noise?.reason
+    }
+
+    /// "Hide files like this one": only where rules can be kept.
+    func canHide(like file: ChangesFile) -> Bool {
+        keepsNoiseRules && !file.submodule && file.noise?.category != .rule
+    }
+
+    func hide(like file: ChangesFile) {
+        guard canHide(like: file) else { return }
+        let proposals = source.noiseProposals(path: file.path)
+        ruleError = nil
+        ruleDraft = RuleDraft(file: file, pattern: proposals.first, proposals: proposals)
+    }
+
+    /// "Add a Rule…", under "Your rules".
+    func addRule() {
+        guard keepsNoiseRules else { return }
+        ruleError = nil
+        ruleDraft = RuleDraft(file: nil, pattern: "", proposals: nil)
+    }
+
+    /// The files the pattern being written names in this change.
+    var ruleMatches: [String] {
+        guard let pattern = ruleDraft?.pattern.trimmingCharacters(in: .whitespaces), !pattern.isEmpty else {
+            return []
+        }
+        return source.noiseMatches(pattern: pattern)
+    }
+
+    /// "Matches 2 files in this review: CHANGELOG.md, docs/offline.md."
+    var ruleMatchesText: String {
+        let matches = ruleMatches
+        let place = review == nil ? "change" : "review"
+        guard !matches.isEmpty else { return "Matches no file in this \(place)." }
+        let shown = matches.prefix(3).joined(separator: ", ")
+        let more = matches.count > 3 ? ", and \(matches.count - 3) more" : ""
+        return "Matches \(Self.count(matches.count, "file")) in this \(place): \(shown)\(more)."
+    }
+
+    /// "Hide 2 Files", "Add the Rule" when it names none here.
+    var ruleConfirmTitle: String {
+        let count = ruleMatches.count
+        return count == 0 ? "Add the Rule" : count == 1 ? "Hide 1 File" : "Hide \(count) Files"
+    }
+
+    var canSaveRule: Bool {
+        !(ruleDraft?.pattern.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+    }
+
+    /// Keeps the rule and turns the switch on: what it names is hidden.
+    func saveRule() async {
+        guard canSaveRule, let pattern = ruleDraft?.pattern.trimmingCharacters(in: .whitespaces) else { return }
+        do {
+            try source.addNoiseRule(pattern: pattern)
+        } catch {
+            ruleError = error.message
+            return
+        }
+        ruleDraft = nil
+        hidesNoise = true
+        await reloadNoise()
+    }
+
+    func remove(_ rule: NoiseRule) async {
+        do {
+            try source.removeNoiseRule(pattern: rule.pattern)
+            ruleError = nil
+        } catch {
+            ruleError = error.message
+            return
+        }
+        await reloadNoise()
+    }
+
+    /// Reads the list again after a rule changed; the file on screen
+    /// stays.
+    private func reloadNoise() async {
+        let source = source
+        guard
+            let (read, rules) = try? await Task.detached(operation: { (try source.files(), source.noiseRules()) }).value
+        else { return }
+        let fresh = derive(read)
+        noiseRules = rules
+        files = fresh
+        if let old = selected, let same = fresh.first(where: { $0.path == old.path && $0.group == old.group }) {
+            selected = same
+        }
     }
 
     // MARK: The review's range
@@ -1229,6 +1465,7 @@ final class ChangesViewModel {
         if canGoToNextFile { shortcuts.append(.nextFile) }
         if canMarkViewed, selected != nil { shortcuts.append(.viewed) }
         if !header.singleFile { shortcuts.append(.filterFiles) }
+        if offersNoise { shortcuts.append(.hideNoise) }
         if review != nil {
             shortcuts.append(.reviewRange)
             if canGoToPreviousCommit { shortcuts.append(.previousCommit) }

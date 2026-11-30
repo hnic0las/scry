@@ -57,6 +57,7 @@ To read a change, in any repository:
 | Scry | ⌥⌘L | Unified or split |
 | Scry | ⌥⌘V | Marks the file viewed and goes to the next one that is not |
 | Scry | ⌥⌘F | Filters the list of files by part of a path |
+| Scry | ⇧⌥⌘F | Hides the noise of a change, or shows it again |
 | Scry | ⌥⌘K, ⌥⌘← and ⌥⌘→ | In a review: the range of commits, and the previous and next commit |
 | Scry | ⌘Y, ⌥⌘B | The file's history, and blame |
 | Scry | ⌃⌘E on selected lines | Explain: your Claude Code session open in the repository says what the lines do and why they changed |
@@ -142,6 +143,7 @@ Each of these gets its own view:
 - **Blame** (⌥⌘B): who last wrote each line and when, beside the code; a click on a line opens the history on its commit.
 - **Explain the selected lines** (⌃⌘E): click line numbers to select whole lines, and your Claude Code session says what they do and why they changed. The explanation stays with its lines, and says so when they changed after it was written. Nothing is written to your files.
 - **Review a branch** (⇧⌘R, the Review button of a recent repository, or `git scry diff main...topic`): the branch's own commits against its base, which git suggests and you can change. Read **all changes** at once, **one commit**, or a **range** of them (shift-click), from the Range section above the files; ⌥⌘← and ⌥⌘→ step through the commits. "Viewed" is kept per range: a ring beside each commit says whether it is read, and a file viewed in every commit that touched it counts as viewed in all changes. In one commit, a line that a later commit of the branch changes again is dimmed, with "changed again in a1b2c3d" to go there. Nothing leaves your Mac.
+- **Hide noise** (⇧⌥⌘F): a switch under the filter leaves out of the list the files you rarely have to read: lock files, generated code (marked `linguist-generated` in `.gitattributes`, a "do not edit" header, minified files, an Xcode project file), vendored code (`linguist-vendored`, `vendor/`, `node_modules/`, `Pods/`), data files among tests, renames with no change and binaries. Nothing is guessed and nothing is hidden silently: each file says why ("test data: JSON under Tests/"), the hidden files stay listed by kind at the end of the list, and the counts say how many are hidden. **Hide Files Like This One…**, in a file's menu, adds a pattern of your own, as in `.gitignore`; your rules are kept per repository under its git folder, on your Mac.
 - **`git difftool`** opens Scry too, in a reduced window: git hands over two files and nothing else, so it has no list, no history and no blame.
 - Read only: the diff viewer never stages, commits or changes a file.
 
@@ -183,7 +185,7 @@ Scry's merges are checked against `git merge-file` on generated conflicts, line 
 
 - **Suggest for a whole file** and **Ask** on a conflict, and Explain and Suggest with other models: your own Claude API key, a local model, Apple's on-device model. Every proposal keeps its source, is checked by code and is accepted by you; no agent stages, commits, pushes or posts.
 - **More files merged well**: storyboards and `.xib` files; migrations both sides added (Django, Alembic, Rails `schema.rb`), which leave two heads without any text conflict; `.strings` in UTF-16, Android `strings.xml`, `.po`, `.resx`; `CHANGELOG.md`, where both sides add at the top; running `npm install` or `yarn install` directly to repair their lockfiles.
-- **More in the review of a branch**: hiding generated files, lockfiles and test data with a reason for each; private comments on lines; a first review by your Claude Code session.
+- **More in the review of a branch**: private comments on lines; a first review by your Claude Code session.
 - **Pull requests**: reading and reviewing GitHub pull requests on the same screens, with built-in checks such as secret scanning.
 - **Editing the whole file**, not only conflicts.
 - **Other front ends**: the core holds all the logic and is built and tested on macOS, Linux and Windows, so another app could use it.

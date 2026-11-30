@@ -134,6 +134,8 @@ struct ChangesFileArea: View {
             if !viewModel.header.singleFile {
                 Button(Shortcut.filterFiles.title) { viewModel.focusFilter() }
                     .keyboardShortcut(Shortcut.filterFiles)
+                Button(Shortcut.hideNoise.title) { viewModel.toggleNoise() }
+                    .keyboardShortcut(Shortcut.hideNoise)
             }
             if viewModel.review != nil {
                 Button(Shortcut.reviewRange.title) { viewModel.focusRange() }
@@ -397,12 +399,16 @@ struct ChangesSidebar: View {
                     }
                     FileFilterBar(viewModel: viewModel)
                         .padding(.top, 6)
+                    if viewModel.offersNoise {
+                        NoiseSwitch(viewModel: viewModel)
+                            .padding(.top, 4)
+                    }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             Rectangle().fill(Theme.Surfaces.hairline).frame(height: 1)
-            if viewModel.visibleFiles.isEmpty, viewModel.isFiltering {
+            if viewModel.visibleFiles.isEmpty, viewModel.isFiltering, viewModel.noiseGroups.allSatisfy(\.files.isEmpty) {
                 Text("No file matches “\(viewModel.filterText)”")
                     .font(Metrics.callout)
                     .foregroundStyle(Theme.Surfaces.textTertiary)
@@ -452,13 +458,23 @@ struct ChangesSidebar: View {
                                         arrival: viewModel.arrived[file.path],
                                         depth: depth, underFolder: viewModel.listMode == .folders,
                                         elsewhere: viewModel.viewedElsewhere(file),
+                                        reason: viewModel.noiseReason(file),
                                         derived: viewModel.derivedViewed.contains(file.path),
                                         select: { Task { await viewModel.select(file) } },
                                         toggleViewed: viewModel.canMarkViewed ? { viewModel.toggleViewed(file) } : nil
                                     )
+                                    .contextMenu {
+                                        if viewModel.canHide(like: file) {
+                                            Button("Hide Files Like This One…") { viewModel.hide(like: file) }
+                                        }
+                                    }
+                                    .popover(isPresented: viewModel.ruleDraftShown(for: file), arrowEdge: .trailing) {
+                                        NoiseRulePopover(viewModel: viewModel)
+                                    }
                                 }
                             }
                         }
+                        if viewModel.hidesNoise { NoiseSection(viewModel: viewModel) }
                     }
                     .padding(.bottom, 8)
                 }
@@ -698,6 +714,8 @@ struct ChangesFileRow: View {
     var underFolder = false
     /// "viewed in All changes", for a file of one commit of a review.
     var elsewhere: String?
+    /// "lock file: known name", for a noise file.
+    var reason: String?
     /// Viewed because every commit that touched it was.
     var derived = false
     var select: () -> Void = {}
@@ -710,7 +728,8 @@ struct ChangesFileRow: View {
 
     private var detail: String {
         // What was read elsewhere comes in place of the folder.
-        elsewhere ?? ChangesViewModel.detail(file, arrival: arrival, folder: !underFolder)
+        // Why it is noise too: the folder is in the row's tooltip.
+        elsewhere ?? reason ?? ChangesViewModel.detail(file, arrival: arrival, folder: !underFolder)
     }
 
     /// Not beside "changed since viewed", which needs the line: the file
@@ -739,7 +758,7 @@ struct ChangesFileRow: View {
                                     .font(Metrics.caption)
                                     .foregroundStyle(marked ? Theme.States.needsReview : Theme.Surfaces.textSecondary)
                                     .lineLimit(1)
-                                    .truncationMode(file.viewed == .changedSince ? .tail : .head)
+                                    .truncationMode(file.viewed == .changedSince || elsewhere != nil || reason != nil ? .tail : .head)
                                 if showsTag { PartlyStagedTag() }
                             }
                         }

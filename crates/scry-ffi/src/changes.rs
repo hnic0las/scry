@@ -10,6 +10,7 @@ use scry_core::file_blame::Target;
 use scry_core::git::{GitCli, GitError};
 use scry_core::history;
 use scry_core::line_asks::LineStore;
+use scry_core::noise;
 use scry_core::operation;
 use scry_core::overview;
 use scry_core::syntax::Language;
@@ -108,6 +109,55 @@ pub struct ChangesFile {
     /// the file changed.
     pub content_id: String,
     pub viewed: ViewedState,
+    /// Why the file is noise, which "Hide noise" leaves out of the list;
+    /// `None` for a file to read.
+    #[uniffi(default = None)]
+    pub noise: Option<FileNoise>,
+}
+
+/// The kinds of noise, in the order they are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum NoiseCategory {
+    Lock,
+    Generated,
+    Vendored,
+    TestData,
+    /// Renamed, moved or given another mode, with the same content.
+    Unchanged,
+    Binary,
+    /// One of the user's rules.
+    Rule,
+}
+
+/// Why a file is noise.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FileNoise {
+    pub category: NoiseCategory,
+    /// "lock file: known name", "your rule: *.md".
+    pub reason: String,
+}
+
+/// One of the user's rules for this repository.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NoiseRule {
+    pub pattern: String,
+    /// How many files of the last list it names.
+    pub files: u32,
+}
+
+/// The patterns "Hide files like this one" offers for a file.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NoiseProposals {
+    /// The one proposed first.
+    pub first: String,
+    /// The file alone.
+    pub file: String,
+    /// The folder it is in; `None` at the root.
+    pub folder: Option<String>,
+    /// Every file with its extension; `None` for a name without one.
+    pub kind: Option<String>,
+    /// ".md", with `kind`.
+    pub extension: Option<String>,
 }
 
 /// Where a file stands with its "Viewed" mark.
@@ -374,6 +424,7 @@ pub(crate) struct Asked {
 struct Listed {
     file: diff::ChangedFile,
     id: diff::ContentId,
+    noise: Option<noise::Noise>,
 }
 
 /// A git to compare files outside a repository with: where it runs does
@@ -655,6 +706,21 @@ impl ChangeSet {
             }
         };
         let marks = self.marks();
+        let mut found = match &self.source {
+            Source::Repository {
+                git, root, scope, ..
+            } => noise::classify(
+                git,
+                root,
+                &scope.comparison,
+                &files,
+                self.rules()
+                    .as_ref()
+                    .map_or(&[][..], |rules| rules.patterns()),
+            ),
+            _ => vec![None; files.len()],
+        }
+        .into_iter();
         let listed: Vec<Listed> = files
             .into_iter()
             .map(|file| {
@@ -670,7 +736,11 @@ impl ChangeSet {
                     },
                     _ => diff::ContentId::default(),
                 };
-                Listed { file, id }
+                Listed {
+                    file,
+                    id,
+                    noise: found.next().flatten(),
+                }
             })
             .collect();
         let infos = listed
@@ -822,6 +892,73 @@ impl ChangeSet {
                     .unwrap_or_default(),
             })
             .collect()
+    }
+}
+
+#[uniffi::export]
+impl ChangeSet {
+    /// Whether noise rules can be kept for this change: it is read from
+    /// a repository.
+    pub fn keeps_noise_rules(&self) -> bool {
+        self.rules().is_some()
+    }
+
+    /// The user's rules for this repository, each with how many files of
+    /// the last list it names.
+    pub fn noise_rules(&self) -> Vec<NoiseRule> {
+        let Some(rules) = self.rules() else {
+            return Vec::new();
+        };
+        let listed = self.lock();
+        rules
+            .patterns()
+            .iter()
+            .map(|pattern| NoiseRule {
+                pattern: pattern.clone(),
+                files: listed
+                    .iter()
+                    .filter(|listed| noise::matches(pattern, &listed.file.path))
+                    .count() as u32,
+            })
+            .collect()
+    }
+
+    /// The files of the last list `pattern` names, by path.
+    pub fn noise_matches(&self, pattern: String) -> Vec<String> {
+        self.lock()
+            .iter()
+            .filter(|listed| !listed.file.submodule && noise::matches(&pattern, &listed.file.path))
+            .map(|listed| listed.file.path.clone())
+            .collect()
+    }
+
+    /// The patterns to offer for the file at `path`.
+    pub fn noise_proposals(&self, path: String) -> NoiseProposals {
+        let proposals = noise::Proposals::of(&path);
+        NoiseProposals {
+            first: proposals.first().to_string(),
+            file: proposals.file,
+            folder: proposals.folder,
+            kind: proposals.kind.as_ref().map(|(pattern, _)| pattern.clone()),
+            extension: proposals.kind.map(|(_, extension)| extension),
+        }
+    }
+
+    /// Adds a rule for this repository; the next list follows it.
+    pub fn add_noise_rule(&self, pattern: String) -> Result<(), ScryError> {
+        let Some(mut rules) = self.rules() else {
+            return Err(ScryError::Refused {
+                message: String::from("Rules need a git repository to be kept in."),
+            });
+        };
+        rules.add(&pattern).map_err(failed)
+    }
+
+    pub fn remove_noise_rule(&self, pattern: String) -> Result<(), ScryError> {
+        let Some(mut rules) = self.rules() else {
+            return Ok(());
+        };
+        rules.remove(&pattern).map_err(failed)
     }
 }
 
@@ -1036,6 +1173,17 @@ impl ChangeSet {
         }
     }
 
+    /// The user's noise rules for this repository, read again; `None`
+    /// without a repository to keep them in.
+    fn rules(&self) -> Option<noise::Rules> {
+        match &self.source {
+            Source::Repository { git_dir, .. } if !git_dir.as_os_str().is_empty() => {
+                Some(noise::Rules::load(git_dir))
+            }
+            _ => None,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Vec<Listed>> {
         // The list is replaced whole: a panic elsewhere leaves it usable.
         self.files
@@ -1060,6 +1208,18 @@ fn changed_file(index: usize, listed: &Listed, state: viewed::State) -> ChangesF
             viewed::State::Viewed => ViewedState::Viewed,
             viewed::State::ChangedSince => ViewedState::ChangedSince,
         },
+        noise: listed.noise.as_ref().map(|noise| FileNoise {
+            category: match noise.category {
+                noise::Category::Lock => NoiseCategory::Lock,
+                noise::Category::Generated => NoiseCategory::Generated,
+                noise::Category::Vendored => NoiseCategory::Vendored,
+                noise::Category::TestData => NoiseCategory::TestData,
+                noise::Category::Unchanged => NoiseCategory::Unchanged,
+                noise::Category::Binary => NoiseCategory::Binary,
+                noise::Category::Rule => NoiseCategory::Rule,
+            },
+            reason: noise.reason.clone(),
+        }),
         ..listed_file(index, &listed.file)
     }
 }
@@ -1070,6 +1230,7 @@ pub(crate) fn listed_file(index: usize, file: &diff::ChangedFile) -> ChangesFile
     ChangesFile {
         content_id: String::new(),
         viewed: ViewedState::NotViewed,
+        noise: None,
         index: index as u32,
         path: file.path.clone(),
         old_path: file.old_path.clone(),
@@ -1223,6 +1384,61 @@ mod tests {
             assert!(status.unwrap().success(), "git {args:?}");
         }
         dir
+    }
+
+    /// A change's noise comes with its reason; a rule added for the
+    /// repository names more of it at the next list, and is kept under
+    /// the git folder.
+    #[test]
+    fn a_change_set_tells_noise_and_keeps_the_user_s_rules() {
+        let dir = repository(&[("a.rs", "fn main() {}\n")]);
+        fs::write(dir.path().join("a.rs"), "fn main() { run() }\n").unwrap();
+        fs::write(dir.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(dir.path().join("NOTES.md"), "# Notes\n").unwrap();
+
+        let path = dir.path().display().to_string();
+        let changes = ChangeSet::open(path, false, None, Vec::new()).unwrap();
+        let noise = |files: &[ChangesFile], path: &str| {
+            files
+                .iter()
+                .find(|file| file.path == path)
+                .and_then(|file| file.noise.clone())
+        };
+        let files = changes.files().unwrap();
+        assert_eq!(
+            noise(&files, "Cargo.lock"),
+            Some(FileNoise {
+                category: NoiseCategory::Lock,
+                reason: String::from("lock file: known name"),
+            })
+        );
+        assert_eq!(noise(&files, "a.rs"), None);
+        assert_eq!(noise(&files, "NOTES.md"), None);
+        assert!(changes.keeps_noise_rules());
+        assert!(changes.noise_rules().is_empty());
+
+        let proposals = changes.noise_proposals(String::from("NOTES.md"));
+        assert_eq!(proposals.first, "*.md");
+        assert_eq!(proposals.extension.as_deref(), Some(".md"));
+        assert_eq!(changes.noise_matches(proposals.first.clone()), ["NOTES.md"]);
+
+        changes.add_noise_rule(proposals.first).unwrap();
+        let files = changes.files().unwrap();
+        assert_eq!(
+            noise(&files, "NOTES.md").map(|noise| noise.reason),
+            Some(String::from("your rule: *.md"))
+        );
+        assert_eq!(
+            changes.noise_rules(),
+            [NoiseRule {
+                pattern: String::from("*.md"),
+                files: 1
+            }]
+        );
+        assert!(dir.path().join(".git/scry/noise.json").exists());
+
+        changes.remove_noise_rule(String::from("*.md")).unwrap();
+        assert_eq!(noise(&changes.files().unwrap(), "NOTES.md"), None);
     }
 
     /// The window gets, from any folder of the repository, what is

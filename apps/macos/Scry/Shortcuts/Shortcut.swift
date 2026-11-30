@@ -215,6 +215,11 @@ extension Shortcut {
         id: "filterFiles", title: "Filter the files", section: .changes, key: .character("f"),
         modifiers: [.option, .command], note: "By part of a path", hint: "Filter"
     )
+    static let hideNoise = Shortcut(
+        id: "hideNoise", title: "Hide or show noise", section: .changes, key: .character("f"),
+        modifiers: [.shift, .option, .command],
+        note: "Lock files, generated and vendored code, test data, binaries, your rules", hint: "Noise"
+    )
     static let reviewRange = Shortcut(
         id: "reviewRange", title: "Choose the range of a review", section: .changes, key: .character("k"),
         modifiers: [.option, .command], note: "All changes, one commit, or shift-click for several", hint: "Range"
@@ -279,7 +284,7 @@ extension Shortcut {
         applyEdit, cancelEdit,
         openFile, refresh, continueOperation,
         previousChange, nextChange, previousFile, nextFile, changesLayout, viewed, refreshChanges,
-        blame, explainLines, history, olderPoint, newerPoint, pinPoint, filterFiles, reviewRange,
+        blame, explainLines, history, olderPoint, newerPoint, pinPoint, filterFiles, hideNoise, reviewRange,
         goBack, goForward,
         openRepository, openConflictedFile, reviewBranch, keyboardShortcuts,
         confirmSheet, cancelSheet,

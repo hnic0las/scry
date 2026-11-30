@@ -88,7 +88,53 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
     func files() throws -> [ChangesFile] {
         listed += 1
         if let failure { throw failure }
-        return list
+        // A rule names what nothing else did.
+        return list.map { file in
+            guard file.noise == nil, let rule = rules.first(where: { Self.names($0, file.path) }) else { return file }
+            var file = file
+            file.noise = FileNoise(category: .rule, reason: "your rule: \(rule)")
+            return file
+        }
+    }
+
+    /// Rules can be kept, and which are.
+    var keepsRules = false
+    var rules: [String] = []
+
+    /// "*.md" names every file that ends so; anything else, one path.
+    static func names(_ pattern: String, _ path: String) -> Bool {
+        pattern.hasPrefix("*") ? path.hasSuffix(pattern.dropFirst()) : pattern == path || pattern == "/" + path
+    }
+
+    func keepsNoiseRules() -> Bool { keepsRules }
+
+    func noiseRules() -> [NoiseRule] {
+        rules.map { rule in
+            NoiseRule(pattern: rule, files: UInt32(list.count { Self.names(rule, $0.path) }))
+        }
+    }
+
+    func noiseMatches(pattern: String) -> [String] {
+        list.map(\.path).filter { Self.names(pattern, $0) }
+    }
+
+    func noiseProposals(path: String) -> NoiseProposals {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        let end = name.contains(".") ? "." + (name.split(separator: ".").last.map(String.init) ?? "") : nil
+        let folder = path.contains("/") ? "/" + path.dropLast(name.count) : nil
+        return NoiseProposals(
+            first: end.map { "*" + $0 } ?? "/" + path, file: path.contains("/") ? path : "/" + path,
+            folder: folder, kind: end.map { "*" + $0 }, extension: end
+        )
+    }
+
+    func addNoiseRule(pattern: String) throws {
+        if let failure { throw failure }
+        if !rules.contains(pattern) { rules.append(pattern) }
+    }
+
+    func removeNoiseRule(pattern: String) throws {
+        rules.removeAll { $0 == pattern }
     }
 
     func fileDiff(index: UInt32, allMarks: Bool) throws -> FileDiffInfo {
@@ -102,14 +148,16 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
     static func file(
         _ index: UInt32, _ path: String, _ state: ChangeState = .modified, group: ChangeGroup? = .notStaged,
         added: UInt32? = 1, removed: UInt32? = 1, oldPath: String? = nil, binary: Bool = false,
-        partlyStaged: Bool = false, content: String = "1", viewed: ViewedState = .notViewed
+        partlyStaged: Bool = false, content: String = "1", viewed: ViewedState = .notViewed,
+        noise: (NoiseCategory, String)? = nil
     ) -> ChangesFile {
         let url = URL(fileURLWithPath: path)
         let directory = path.contains("/") ? String(path.dropLast(url.lastPathComponent.count)) : ""
         return ChangesFile(
             index: index, path: path, oldPath: oldPath, name: url.lastPathComponent, directory: directory,
             state: state, binary: binary, submodule: false, added: added, removed: removed, group: group,
-            partlyStaged: partlyStaged, contentId: content, viewed: viewed
+            partlyStaged: partlyStaged, contentId: content, viewed: viewed,
+            noise: noise.map { FileNoise(category: $0.0, reason: $0.1) }
         )
     }
 
