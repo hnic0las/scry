@@ -7,7 +7,8 @@
 #   cd conflicts/rebase && git mergetool
 #
 # It also builds the Atlas repositories (make-atlas-conflicts.sh): an
-# interactive rebase, a simple rebase and a merge over many languages.
+# interactive rebase, a simple rebase and a merge over many languages, and
+# a merge stopped on a Jupyter notebook (make-notebook-conflicts.sh).
 #
 # git mergetool opens the Scry app when Scry is your merge tool (Scry ›
 # Settings), and otherwise runs this checkout's git-scry in the terminal.
@@ -84,3 +85,6 @@ done
 
 # Larger repositories, over many languages.
 "$workspace/scripts/make-atlas-conflicts.sh"
+
+# A notebook both branches ran and edited.
+"$workspace/scripts/make-notebook-conflicts.sh"
