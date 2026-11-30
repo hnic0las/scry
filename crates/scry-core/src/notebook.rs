@@ -48,7 +48,9 @@ pub struct Settled {
     /// another execution count: one side's are kept, or none.
     pub outputs: usize,
     /// Cells whose outputs were cleared: their source is merged from both
-    /// sides, or still in conflict, so neither side's outputs are its own.
+    /// sides, so neither side's outputs are its own. A cell left in
+    /// conflict is not counted: cleared too, it gets one side's outputs
+    /// back when resolved as that side has it.
     pub cleared: usize,
     /// Cells whose source both sides changed on different lines.
     pub sources: usize,
@@ -70,6 +72,28 @@ pub struct NotebookMerge {
     pub settled: Settled,
     /// Cells in the merged notebook.
     pub cells: usize,
+    /// What each side's run left in the code cells listed in `conflicts`,
+    /// whose outputs are cleared: given back by `View::file` to a cell
+    /// resolved as one side has it.
+    pub ran: Vec<Ran>,
+}
+
+/// A code cell left in conflict, as each side ran it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    /// The cell's position in the merged notebook, from 0.
+    pub cell: usize,
+    pub id: Option<String>,
+    pub ours: RanSide,
+    pub theirs: RanSide,
+}
+
+/// One side's source of a cell, with what running it left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RanSide {
+    pub source: String,
+    pub outputs: Value,
+    pub execution_count: Value,
 }
 
 /// Merges three texts line by line as `git merge-file --zdiff3` does, and
@@ -147,6 +171,19 @@ pub fn merge(
             })
         })
         .collect();
+    let ran = cells
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cell)| {
+            let [ours, theirs] = merger.block_of(cell)?.ran.clone()?;
+            Some(Ran {
+                cell: index,
+                id: cell.get("id").and_then(Value::as_str).map(String::from),
+                ours,
+                theirs,
+            })
+        })
+        .collect();
     let count = cells.len();
     root.insert(String::from("cells"), Value::Array(cells));
 
@@ -168,6 +205,7 @@ pub fn merge(
         conflicts,
         settled: merger.settled,
         cells: count,
+        ran,
     })
 }
 
@@ -251,6 +289,9 @@ pub struct View {
     comment: &'static str,
     indent: String,
     final_break: bool,
+    /// Each conflict's sides as the cells have them: ours, base, theirs.
+    sides: Vec<[Option<String>; 3]>,
+    ran: Vec<Ran>,
 }
 
 /// A part of a conflicted cell's source.
@@ -426,7 +467,23 @@ impl View {
             comment,
             indent: indent_of(text),
             final_break: text.ends_with('\n'),
+            sides,
+            ran: Vec::new(),
         })
+    }
+
+    /// The view with what each side's run left in its conflicted cells
+    /// (`NotebookMerge::ran`), for `file` to give back.
+    pub fn with_ran(mut self, ran: Vec<Ran>) -> View {
+        self.ran = ran;
+        self
+    }
+
+    /// A conflict's source lines on one side, as the cell has them (a
+    /// markdown cell's without the view's comment sign).
+    pub fn side(&self, conflict: usize, ours: bool) -> Option<&str> {
+        let [ours_side, _, theirs_side] = self.sides.get(conflict)?;
+        if ours { ours_side } else { theirs_side }.as_deref()
     }
 
     /// The notebook as code, with markers of `marker_size`.
@@ -472,6 +529,24 @@ impl View {
             }
             if source.ends_with('\n') {
                 source.pop();
+            }
+            // Resolved as one side has it: that side's run is its own.
+            let id = cell.get("id").and_then(Value::as_str);
+            let side = self
+                .ran
+                .iter()
+                .find(|ran| ran.cell == *index && ran.id.as_deref() == id)
+                .and_then(|ran| {
+                    [&ran.ours, &ran.theirs]
+                        .into_iter()
+                        .find(|side| side.source == source)
+                });
+            if let (true, Some(side)) = (code, side) {
+                cell.insert(String::from("outputs"), side.outputs.clone());
+                cell.insert(
+                    String::from("execution_count"),
+                    side.execution_count.clone(),
+                );
             }
             cell.insert(
                 String::from("source"),
@@ -537,6 +612,8 @@ struct Merger<'a, 'b> {
 struct Block {
     text: String,
     preview: String,
+    /// For a code cell: ours and theirs as each ran it.
+    ran: Option<[RanSide; 2]>,
 }
 
 /// A cell of one version.
@@ -682,6 +759,7 @@ impl Merger<'_, '_> {
         }
 
         let base_source = base.map(|base| base.source.as_str());
+        let blocks = self.blocks.len();
         let from = if ours.source == theirs.source {
             From::Both
         } else if base_source == Some(theirs.source.as_str()) {
@@ -690,7 +768,23 @@ impl Merger<'_, '_> {
             cell.insert(String::from("source"), source_of(theirs));
             From::Theirs
         } else {
-            self.source(&mut cell, base_source, ours, theirs)?
+            let from = self.source(&mut cell, base_source, ours, theirs)?;
+            // Left in conflict: what each side ran is kept beside it.
+            if kind == "code"
+                && self.blocks.len() > blocks
+                && let Some(block) = self.blocks.last_mut()
+            {
+                let side = |cell: &Cell| {
+                    let (outputs, execution_count) = cell.ran();
+                    RanSide {
+                        source: cell.source.clone(),
+                        outputs,
+                        execution_count,
+                    }
+                };
+                block.ran = Some([side(ours), side(theirs)]);
+            }
+            from
         };
 
         if kind == "code" {
@@ -718,7 +812,9 @@ impl Merger<'_, '_> {
                     let empty = |ran: &(Value, Value)| {
                         ran.0.as_array().is_none_or(Vec::is_empty) && ran.1.is_null()
                     };
-                    if !empty(&ours_ran) || !empty(&theirs_ran) {
+                    // A cell left in conflict is not counted: it gets a
+                    // side's run back when resolved as that side.
+                    if self.blocks.len() == blocks && (!empty(&ours_ran) || !empty(&theirs_ran)) {
                         self.settled.cleared += 1;
                     }
                     None
@@ -787,6 +883,7 @@ impl Merger<'_, '_> {
                     .unwrap_or("")
                     .trim()
                     .to_string(),
+                ran: None,
             });
             return Ok(From::Mixed);
         }
@@ -1210,7 +1307,7 @@ mod tests {
                 preview: String::from("x = 2"),
             }]
         );
-        assert_eq!(merge.settled.cleared, 1);
+        assert_eq!(merge.settled.cleared, 0);
         assert!(merge.text.contains(
             "   \"source\": [\n<<<<<<< ours\n    \"x = 2\\n\",\n    \"print(x)\\n\",\n||||||| base\n"
         ));
@@ -1293,6 +1390,29 @@ mod tests {
              >>>>>>> theirs\n\
              \n"
         );
+    }
+
+    #[test]
+    fn a_cell_resolved_as_one_side_has_it_gets_that_side_s_outputs_back() {
+        let base = notebook(&[("a", "x = 1\nprint(x)", Some(1), "1")]);
+        let ours = notebook(&[("a", "x = 2\nprint(x)", Some(5), "2")]);
+        let theirs = notebook(&[("a", "x = 3\nprint(x)", Some(9), "3")]);
+        let merge = merged(&base, &ours, &theirs, Outputs::Ours);
+        assert_eq!(merge.ran.len(), 1);
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7)
+            .unwrap()
+            .with_ran(merge.ran.clone());
+        assert_eq!(view.side(0, true), Some("x = 2\nprint(x)\n"));
+        let saved = |resolution: &str| cells(&view.file(&[resolution]).unwrap())[0].clone();
+
+        let as_theirs = saved("x = 3\nprint(x)\n");
+        assert_eq!(as_theirs["execution_count"], 9);
+        assert_eq!(as_theirs["outputs"], cells(&theirs)[0]["outputs"]);
+        assert_eq!(saved("x = 2\nprint(x)\n")["execution_count"], 5);
+        // Another source than either side ran: to run again.
+        let typed = saved("x = 4\nprint(x)\n");
+        assert_eq!(typed["execution_count"], Value::Null);
+        assert_eq!(typed["outputs"], json!([]));
     }
 
     #[test]

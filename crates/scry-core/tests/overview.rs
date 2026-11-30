@@ -2035,6 +2035,11 @@ fn a_notebook_is_merged_cell_by_cell_then_resolved_in_the_editor() {
     let mut direct = scry_core::session::open_file(&git, &repo.path().join("study.ipynb")).unwrap();
     assert!(direct.shows_notebook());
     assert_eq!(direct.conflict_count(), 1);
+    // Each side's last commit is found from the cell's lines in the file.
+    let operation = scry_core::operation::current(&git).unwrap().unwrap();
+    let commits = scry_core::blame::conflict_commits(&git, &operation, "study.ipynb", &direct);
+    assert_eq!(commits[0].ours.as_ref().unwrap().subject, "main");
+    assert_eq!(commits[0].theirs.as_ref().unwrap().subject, "feature");
     assert_eq!(
         direct.conflict(0).ours.text,
         "df = pd.read_csv(\"data.csv\", sep=\";\")\n"
@@ -2067,7 +2072,7 @@ fn a_notebook_is_merged_cell_by_cell_then_resolved_in_the_editor() {
     assert_eq!(merge.conflicts.len(), 1);
     assert_eq!(merge.conflicts[0].cell, 2);
     assert_eq!(merge.settled.outputs, 2);
-    assert_eq!(merge.settled.cleared, 1);
+    assert_eq!(merge.settled.cleared, 0);
 
     let events = overview
         .apply(
@@ -2127,8 +2132,9 @@ fn a_notebook_is_merged_cell_by_cell_then_resolved_in_the_editor() {
         cells[1]["source"],
         serde_json::json!(["df = pd.read_csv(\"new.csv\")\n", "df.head()"])
     );
-    assert_eq!(cells[1]["outputs"], serde_json::json!([]));
-    assert_eq!(cells[1]["execution_count"], serde_json::Value::Null);
+    // Resolved as theirs has it: what theirs ran is the cell's own again.
+    assert_eq!(cells[1]["outputs"][0]["text"][0], "feature rows\n");
+    assert_eq!(cells[1]["execution_count"], 5);
     let found = file(&mut overview, &git, "study.ipynb");
     assert_eq!(found.state, State::Resolved);
     assert_eq!(found.review, None);

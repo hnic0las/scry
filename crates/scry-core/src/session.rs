@@ -627,6 +627,11 @@ impl MergeSession {
         self.notebook.is_some()
     }
 
+    /// The notebook the session shows as code.
+    pub(crate) fn notebook(&self) -> Option<&notebook::View> {
+        self.notebook.as_ref()
+    }
+
     /// Whether the merged text parses; `NotChecked` without a language,
     /// when no reference version of the file parses, or while a conflict has
     /// no choice.
@@ -1801,22 +1806,26 @@ fn open_notebook(
     }
     let segments = conflict::parse_with_marker_size(text, marker_size).ok()?;
     conflict::conflicts(&segments).next()?;
+    // Merged even for a file already in its cells' form: the merge tells
+    // what each side ran in the cells left.
+    let merged = merge_notebook(
+        git,
+        path,
+        &format!("./{name}"),
+        text,
+        notebook::Outputs::default(),
+    )
+    .ok();
     let view = match notebook::View::of(text, &segments, marker_size) {
         Some(view) => view,
         None => {
-            let merged = merge_notebook(
-                git,
-                path,
-                &format!("./{name}"),
-                text,
-                notebook::Outputs::default(),
-            )
-            .ok()?;
+            let merged = merged.as_ref()?;
             let segments = conflict::parse_with_marker_size(&merged.text, marker_size).ok()?;
             notebook::View::of(&merged.text, &segments, marker_size)?
         }
     };
-    notebook_session(view, path, text)
+    let ran = merged.map(|merged| merged.ran).unwrap_or_default();
+    notebook_session(view.with_ran(ran), path, text)
 }
 
 /// `open_notebook` for the files `git mergetool` passed: the three
@@ -1834,30 +1843,34 @@ fn load_notebook(
     }
     let segments = conflict::parse_with_marker_size(merged, marker_size).ok()?;
     conflict::conflicts(&segments).next()?;
+    let cells = (|| {
+        // No base: both sides added the file.
+        let base = fs::read_to_string(&files.base).unwrap_or_default();
+        let versions = [
+            base.as_str(),
+            &fs::read_to_string(&files.local).ok()?,
+            &fs::read_to_string(&files.remote).ok()?,
+        ];
+        merge_cells(
+            git,
+            &files.merged,
+            marker_size,
+            versions,
+            (ours, theirs),
+            notebook::Outputs::default(),
+        )
+        .ok()
+    })();
     let view = match notebook::View::of(merged, &segments, marker_size) {
         Some(view) => view,
         None => {
-            // No base: both sides added the file.
-            let base = fs::read_to_string(&files.base).unwrap_or_default();
-            let versions = [
-                base.as_str(),
-                &fs::read_to_string(&files.local).ok()?,
-                &fs::read_to_string(&files.remote).ok()?,
-            ];
-            let cells = merge_cells(
-                git,
-                &files.merged,
-                marker_size,
-                versions,
-                (ours, theirs),
-                notebook::Outputs::default(),
-            )
-            .ok()?;
+            let cells = cells.as_ref()?;
             let segments = conflict::parse_with_marker_size(&cells.text, marker_size).ok()?;
             notebook::View::of(&cells.text, &segments, marker_size)?
         }
     };
-    notebook_session(view, &files.merged, merged)
+    let ran = cells.map(|cells| cells.ran).unwrap_or_default();
+    notebook_session(view.with_ran(ran), &files.merged, merged)
 }
 
 /// The session on a notebook's `view`, saved to `path`, which holds

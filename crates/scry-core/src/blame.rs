@@ -39,10 +39,6 @@ pub fn conflict_commits(
     file: &str,
     session: &MergeSession,
 ) -> Vec<ConflictCommits> {
-    // A notebook shown as code has other lines than the file git blames.
-    if session.shows_notebook() {
-        return vec![ConflictCommits::default(); session.conflict_count()];
-    }
     let mut commits = Commits::default();
     let ours = side_commits(
         git,
@@ -91,6 +87,9 @@ fn side_commits(
         SideRole::RevertedCommit => format!("{}^", side.commit.id),
         _ => side.commit.id.clone(),
     };
+    if let Some(view) = session.notebook() {
+        return notebook_commits(git, &revision, file, session, view, pane, commits);
+    }
     let text = session.side_text(pane);
     // git before 2.41 (the one Xcode 15 and 16 ship) refuses `--contents`
     // with a revision: the revision's own file is blamed instead, and each
@@ -124,6 +123,49 @@ fn side_commits(
                 None => file_commit
                     .get_or_insert_with(|| last_commit_of_file(git, &revision, file).ok().flatten())
                     .clone(),
+            };
+            commits.read(git, &id?)
+        })
+        .collect()
+}
+
+/// `side_commits` for a notebook shown as code, whose lines are not the
+/// file's: the revision's own file is blamed, and each conflict's source
+/// lines found in it among the strings of the JSON, the first place they
+/// occur.
+fn notebook_commits(
+    git: &dyn Git,
+    revision: &str,
+    file: &str,
+    session: &MergeSession,
+    view: &crate::notebook::View,
+    pane: Pane,
+    commits: &mut Commits,
+) -> Vec<Option<LineCommit>> {
+    let blamed = blame_revision(git, revision, file).unwrap_or_default();
+    // Each line of the file as the source line it holds, if it is one: a
+    // cell's last line has no line break, the others end with one.
+    let sources: Vec<String> = blamed
+        .texts
+        .iter()
+        .map(|line| {
+            serde_json::from_str::<String>(line.trim().trim_end_matches(','))
+                .map(|text| text.strip_suffix('\n').unwrap_or(&text).to_string())
+                .unwrap_or_else(|_| String::from("\0"))
+        })
+        .collect();
+    let mut file_commit: Option<Option<String>> = None;
+    (0..session.conflict_count())
+        .map(|index| {
+            let side = view.side(index, matches!(pane, Pane::Ours)).unwrap_or("");
+            let wanted: Vec<&str> = side.lines().collect();
+            let id = if wanted.is_empty() {
+                file_commit
+                    .get_or_insert_with(|| last_commit_of_file(git, revision, file).ok().flatten())
+                    .clone()
+            } else {
+                find_block(&sources, &wanted, 1)
+                    .and_then(|start| newest(&blamed, start, start + wanted.len() - 1))
             };
             commits.read(git, &id?)
         })
