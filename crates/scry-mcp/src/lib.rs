@@ -6,6 +6,7 @@
 //! Over standard input and output only: no port, no socket. The server and
 //! the app share no connection; the repository is their only channel.
 
+mod branch_review;
 mod protocol;
 mod tools;
 

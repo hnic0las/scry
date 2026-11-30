@@ -1,7 +1,7 @@
 //! `git scry wait`: prints the asks the user makes in Scry for an agent
 //! (Explain on a conflict, or on lines selected in the Changes window,
-//! with or without an operation in progress), so the agent answers them through the MCP
-//! server. Scry's Claude Code plugin runs `wait --follow` as a monitor:
+//! and the review of a range of a branch, with or without an operation
+//! in progress), so the agent answers them through the MCP server. Scry's Claude Code plugin runs `wait --follow` as a monitor:
 //! each line it prints reaches the user's session.
 
 use std::path::PathBuf;
@@ -35,8 +35,14 @@ pub fn run(follow: bool) -> ExitCode {
     // process ends, even killed with its session: Scry then sees nobody
     // watching at once. Without it Scry says nobody watches, and the
     // asks are printed all the same.
-    let presence = asks::Presence::start(&git_dir, &std::process::id().to_string()).ok();
-    let mut watch = Watch::new(&git_dir);
+    let id = std::process::id().to_string();
+    let presence = asks::Presence::start(&git_dir, &id).ok();
+    // Several sessions may watch one repository: each ask is printed in
+    // one of them, claimed under this watcher's presence.
+    let mut watch = match presence {
+        Some(_) => Watch::new(&git_dir).claiming(&id),
+        None => Watch::new(&git_dir),
+    };
     let mut last_beat = Instant::now();
     loop {
         if last_beat.elapsed() >= asks::BEAT {

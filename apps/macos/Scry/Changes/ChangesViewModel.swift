@@ -48,6 +48,18 @@ protocol ChangesSource: Sendable {
     func editComment(id: String, text: String) throws
     func deleteComment(id: String) throws
     func setCommentDone(id: String, done: Bool) throws
+    /// Where the agent's review of the branch stands.
+    func agentReview() -> AgentReview
+    /// The agent's findings on the file at `index`, each where it shows.
+    func fileFindings(index: UInt32) -> [PlacedFinding]
+    /// Asks the agent to review this range, `range` in the window's
+    /// words; gives the ask's id.
+    func askReview(range: String) throws -> String
+    func cancelReview() throws
+    /// Keeps a finding as a comment of the user's; gives the comment's id.
+    func keepFinding(id: String) throws -> String
+    func dismissFindings(ids: [String]) throws
+    func restoreFinding(id: String) throws
 }
 
 extension ChangesSource {
@@ -75,6 +87,25 @@ extension ChangesSource {
     func editComment(id: String, text: String) throws {}
     func deleteComment(id: String) throws {}
     func setCommentDone(id: String, done: Bool) throws {}
+
+    func agentReview() -> AgentReview {
+        AgentReview(available: false, watching: false, askedAt: nil, askedRange: nil, answer: nil, findings: [])
+    }
+
+    func fileFindings(index: UInt32) -> [PlacedFinding] { [] }
+
+    func askReview(range: String) throws -> String {
+        throw ScryError.Refused(message: "The agent reviews a range of a branch's review.")
+    }
+
+    func cancelReview() throws {}
+
+    func keepFinding(id: String) throws -> String {
+        throw ScryError.Refused(message: "This finding is no longer in the review.")
+    }
+
+    func dismissFindings(ids: [String]) throws {}
+    func restoreFinding(id: String) throws {}
 
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
@@ -407,11 +438,34 @@ final class ChangesViewModel {
     var asksToDiscardComment = false
     /// The comment Delete was asked on: the window asks first.
     var commentToDelete: LineComment?
-    /// The inspector lists the comments marked done too.
-    var showsDoneComments = false
     private(set) var commentError: String?
     /// The comment to show once its file is read.
     @ObservationIgnored private var commentToShow: String?
+
+    /// Where the agent's review of the branch stands, as last read.
+    private(set) var agentReview: AgentReview?
+    /// When `agentReview` was read: the waiting time counts from it.
+    private(set) var reviewNow = Date()
+    /// The agent's findings on the open file, each where it shows.
+    private(set) var fileFindings: [PlacedFinding] = [] {
+        didSet { groupFindings() }
+    }
+    /// Those the code shows, by the line they show under: the pending
+    /// ones, and the dismissed ones when asked.
+    private(set) var findingsUnder: [CommentPlace: [PlacedFinding]] = [:]
+    /// The dismissed findings are back in the code and the list, dimmed.
+    var showsDismissedFindings = false {
+        didSet { groupFindings() }
+    }
+    /// What the inspector's list is narrowed to.
+    var itemFilter = ItemFilter.all
+    /// The comment or finding last gone to, which the next one follows.
+    private(set) var itemShown: String?
+    /// Why the last ask of a review, or what was done with a finding,
+    /// failed.
+    private(set) var reviewError: String?
+    /// The finding to show once its file is read.
+    @ObservationIgnored private var findingToShow: String?
 
     init(
         source: ChangesSource,
@@ -604,7 +658,7 @@ final class ChangesViewModel {
     /// Noise that leaves the list: a file with a comment to deal with
     /// never does.
     private func isHiddenNoise(_ file: ChangesFile) -> Bool {
-        file.noise != nil && openComments[file.path] == nil
+        file.noise != nil && openComments[file.path] == nil && pendingFindings[file.path] == nil
     }
 
     var viewedCount: Int { counted.count { $0.viewed == .viewed } }
@@ -770,10 +824,11 @@ final class ChangesViewModel {
     /// The second line of a noise file: why it is one.
     func noiseReason(_ file: ChangesFile) -> String? {
         guard file.viewed != .changedSince, let reason = file.noise?.reason else { return nil }
-        guard openComments[file.path] != nil else { return reason }
+        let comment = openComments[file.path] != nil
+        guard comment || pendingFindings[file.path] != nil else { return reason }
         // "lock file · kept: it has a comment".
         let kind = reason.split(separator: ":").first.map(String.init) ?? reason
-        return "\(kind) · kept: it has a comment"
+        return "\(kind) · kept: it has a \(comment ? "comment" : "finding")"
     }
 
     /// "Hide files like this one": only where rules can be kept.
@@ -1334,9 +1389,11 @@ final class ChangesViewModel {
     /// What shows under a row of the diff.
     struct RowCards: Equatable {
         var comments: [PlacedComment] = []
+        /// The agent's findings, before the comments.
+        var findings: [PlacedFinding] = []
         /// The new comment's composer.
         var composer = false
-        var isEmpty: Bool { comments.isEmpty && !composer }
+        var isEmpty: Bool { comments.isEmpty && findings.isEmpty && !composer }
     }
 
     /// Comments can be written on the open file: a text file in a review.
@@ -1350,7 +1407,8 @@ final class ChangesViewModel {
     /// What shows under the row `row` of the layout on screen: the
     /// comments whose last line it holds, and the composer of a new one.
     func cards(underRow row: Int) -> RowCards? {
-        guard keepsComments, !commentsUnder.isEmpty || composer != nil, let diff else { return nil }
+        guard keepsComments, !commentsUnder.isEmpty || !findingsUnder.isEmpty || composer != nil, let diff
+        else { return nil }
         let (old, new): (UInt32?, UInt32?)
         if layout == .unified {
             guard diff.unified.indices.contains(row) else { return nil }
@@ -1364,6 +1422,7 @@ final class ChangesViewModel {
             guard let number else { continue }
             let place = CommentPlace(oldSide: oldSide, line: Int(number))
             cards.comments += commentsUnder[place] ?? []
+            cards.findings += findingsUnder[place] ?? []
             if let composer, composer.id == nil, composer.oldSide == oldSide, composer.lines.upperBound == place.line {
                 cards.composer = true
             }
@@ -1504,35 +1563,127 @@ final class ChangesViewModel {
         if placed != fileComments { fileComments = placed }
     }
 
-    /// One line of the inspector's list.
-    struct ListedComment: Identifiable, Equatable {
-        let comment: LineComment
+    /// What the inspector's list is narrowed to.
+    enum ItemFilter: String, CaseIterable, Sendable {
+        /// What waits for the user: comments not done, pending findings.
+        case all
+        /// The user's comments not done.
+        case mine
+        /// The agent's findings: pending, and dismissed when shown.
+        case findings
+        /// The comments marked done.
+        case done
+    }
+
+    /// One line of the inspector's list: a comment of the user's, or a
+    /// finding of the agent.
+    struct ReviewItem: Identifiable, Equatable {
+        enum Kind: Equatable {
+            case comment(LineComment)
+            case finding(ReviewFinding)
+        }
+
+        let kind: Kind
         /// Its file is in the range on screen.
         let reachable: Bool
-        var id: String { comment.id }
+
+        var id: String {
+            switch kind {
+            case .comment(let comment): comment.id
+            case .finding(let finding): finding.id
+            }
+        }
+
+        var path: String {
+            switch kind {
+            case .comment(let comment): comment.path
+            case .finding(let finding): finding.path
+            }
+        }
+
+        var first: UInt32 {
+            switch kind {
+            case .comment(let comment): comment.first
+            case .finding(let finding): finding.first
+            }
+        }
+
+        var last: UInt32 {
+            switch kind {
+            case .comment(let comment): comment.last
+            case .finding(let finding): finding.last
+            }
+        }
+
+        var text: String {
+            switch kind {
+            case .comment(let comment): comment.text
+            case .finding(let finding): finding.text
+            }
+        }
+
         /// "SyncEngine.swift:14–16".
         var label: String {
-            let name = URL(fileURLWithPath: comment.path).lastPathComponent
-            return comment.first == comment.last
-                ? "\(name):\(comment.first)" : "\(name):\(comment.first)–\(comment.last)"
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            return first == last ? "\(name):\(first)" : "\(name):\(first)–\(last)"
+        }
+
+        /// "draft", "done", "pending", "dismissed"; "not in this range"
+        /// for one whose file the range does not change.
+        var state: String {
+            switch kind {
+            case .comment(let comment): comment.done ? "done" : reachable ? "draft" : "not in this range"
+            case .finding(let finding):
+                finding.state == .dismissed ? "dismissed" : reachable ? "pending" : "not in this range"
+            }
         }
     }
 
-    /// The review's comments for the inspector: those to deal with, and
-    /// the done ones when asked.
-    var listedComments: [ListedComment] {
-        let paths = Set(files.map(\.path))
-        return reviewComments
-            .filter { showsDoneComments || !$0.done }
-            .map { ListedComment(comment: $0, reachable: paths.contains($0.path)) }
+    /// The comments and findings for the inspector, in reading order:
+    /// the files as listed, then the lines.
+    var reviewItems: [ReviewItem] {
+        let places = Dictionary(files.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let comments = reviewComments
+            .filter { comment in
+                switch itemFilter {
+                case .all, .mine: !comment.done
+                case .findings: false
+                case .done: comment.done
+                }
+            }
+            .map { ReviewItem(kind: .comment($0), reachable: places[$0.path] != nil) }
+        let findings = (agentReview?.findings ?? [])
+            .filter { finding in
+                switch (itemFilter, finding.state) {
+                case (.all, .pending), (.findings, .pending): true
+                case (.findings, .dismissed): showsDismissedFindings
+                default: false
+                }
+            }
+            .map { ReviewItem(kind: .finding($0), reachable: places[$0.path] != nil) }
+        // Stable: a comment and a finding on the same lines keep this
+        // order, the finding first.
+        return (findings + comments).enumerated()
+            .sorted { one, other in
+                let (a, b) = (one.element, other.element)
+                let (placeA, placeB) = (places[a.path] ?? Int.max, places[b.path] ?? Int.max)
+                if placeA != placeB { return placeA < placeB }
+                if a.path != b.path { return a.path < b.path }
+                if a.first != b.first { return a.first < b.first }
+                return one.offset < other.offset
+            }
+            .map(\.element)
     }
 
+    /// The user's comments to deal with.
+    var mineCount: Int { reviewComments.count { !$0.done } }
     var doneCommentCount: Int { reviewComments.count { $0.done } }
 
     /// A click on a comment in the inspector: opens its file and scrolls
     /// to it.
     func show(_ comment: LineComment) async {
         guard composer == nil else { return }
+        itemShown = comment.id
         if selected?.path == comment.path, let placed = fileComments.first(where: { $0.comment.id == comment.id }) {
             scroll(to: placed)
             return
@@ -1543,9 +1694,11 @@ final class ChangesViewModel {
     }
 
     private func scroll(to placed: PlacedComment) {
+        scroll(toLine: placed.last, oldSide: placed.comment.oldSide)
+    }
+
+    private func scroll(toLine number: UInt32, oldSide old: Bool) {
         guard let diff else { return }
-        let number = placed.last
-        let old = placed.comment.oldSide
         lineRow = layout == .unified
             ? diff.unified.firstIndex { (old ? $0.old : $0.new) == number }
             : diff.rows.firstIndex { (old ? $0.old : $0.new) == number }
@@ -1555,6 +1708,244 @@ final class ChangesViewModel {
     /// "12 min ago", from when a comment was written.
     func age(of comment: LineComment) -> String {
         ExplainBlock.relative(comment.edited ?? comment.created, now: now())
+    }
+
+    // MARK: The agent's review
+
+    /// How long a review waits, with a session watching, before Scry
+    /// says no answer came.
+    static let reviewPatience: TimeInterval = 600
+
+    /// What the "Agent review" block shows.
+    enum ReviewState: Equatable {
+        case notAsked(watching: Bool)
+        /// Asked, a session watching.
+        case waiting(seconds: Int, range: String)
+        /// Asked, nobody watching: the ask waits for a session.
+        case noSession(range: String)
+        /// Asked ten minutes ago, a session watching, and nothing came.
+        case noAnswer
+        case answered(AgentReviewAnswer)
+        /// Claude Code could not review: the problem it met.
+        case failed(AgentReviewAnswer)
+        /// The branch moved since the answer.
+        case stale(AgentReviewAnswer)
+    }
+
+    /// The agent can be asked for a review: this is a range of a
+    /// branch's review, with Explain on in Settings.
+    var canReviewWithAgent: Bool {
+        keepsComments && InspectorViewModel.explainEnabled(in: defaults)
+    }
+
+    var reviewState: ReviewState? {
+        guard canReviewWithAgent, let agentReview, agentReview.available else { return nil }
+        if let asked = agentReview.askedAt {
+            let range = agentReview.askedRange ?? ""
+            guard agentReview.watching else { return .noSession(range: range) }
+            let waited = max(reviewNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
+            return waited >= Self.reviewPatience ? .noAnswer : .waiting(seconds: Int(waited), range: range)
+        }
+        guard let answer = agentReview.answer else { return .notAsked(watching: agentReview.watching) }
+        if answer.failed { return .failed(answer) }
+        return answer.stale ? .stale(answer) : .answered(answer)
+    }
+
+    /// A review is asked and not answered yet.
+    var reviewIsAsked: Bool { agentReview?.askedAt != nil }
+
+    /// "Claude Code is reviewing · 2 min", for the status bar.
+    var reviewingNote: String? {
+        guard case .waiting(let seconds, _) = reviewState else { return nil }
+        return seconds < 60 ? "Claude Code is reviewing" : "Claude Code is reviewing · \(seconds / 60) min"
+    }
+
+    /// "All changes: 7 commits, 10 files", what a review would read.
+    var reviewScope: String {
+        let count = files.count == 1 ? "1 file" : "\(files.count) files"
+        guard let review, range == .all else { return "\(rangeLabel): \(count)" }
+        return "\(rangeLabel): \(review.commitsText), \(count)"
+    }
+
+    /// The range on screen in the window's words: "Commit 2 of 7".
+    private var rangeLabel: String { range.label(of: review?.commitCount ?? 0) }
+
+    /// Reads where the agent's review stands again: the window does it
+    /// every second, since the agent answers from outside.
+    func refreshAgentReview() async {
+        guard canReviewWithAgent else {
+            agentReview = nil
+            return
+        }
+        let source = source
+        let read = await Task.detached { source.agentReview() }.value
+        reviewNow = now()
+        guard read != agentReview else { return }
+        let changed = read.findings != agentReview?.findings
+        agentReview = read
+        if changed, let selected, diff != nil { await readFindings(of: selected, asked: request) }
+    }
+
+    private func readFindings(of file: ChangesFile, asked: Int) async {
+        let source = source
+        let placed = await Task.detached { source.fileFindings(index: file.index) }.value
+        guard request == asked else { return }
+        if placed != fileFindings { fileFindings = placed }
+    }
+
+    private func groupFindings() {
+        let shown = fileFindings.filter {
+            $0.finding.state == .pending || (showsDismissedFindings && $0.finding.state == .dismissed)
+        }
+        let grouped = Dictionary(grouping: shown) {
+            CommentPlace(oldSide: $0.finding.oldSide, line: Int($0.last))
+        }
+        if grouped != findingsUnder { findingsUnder = grouped }
+    }
+
+    /// How many pending findings each file has, by path.
+    var pendingFindings: [String: Int] {
+        Dictionary(
+            (agentReview?.findings ?? []).filter { $0.state == .pending }.map { ($0.path, 1) },
+            uniquingKeysWith: +
+        )
+    }
+
+    var pendingFindingCount: Int { agentReview?.findings.count { $0.state == .pending } ?? 0 }
+    var dismissedFindingCount: Int { agentReview?.findings.count { $0.state == .dismissed } ?? 0 }
+
+    /// "6 findings on All changes: 1 high, 3 medium, 2 low." What the
+    /// agent found, whatever was done with it since.
+    var findingsSummary: String {
+        guard let agentReview, let answer = agentReview.answer else { return "" }
+        let findings = agentReview.findings
+        guard !findings.isEmpty else { return "No finding on \(answer.range)." }
+        let count = findings.count == 1 ? "1 finding" : "\(findings.count) findings"
+        let severities: [(FindingSeverity, String)] = [(.high, "high"), (.medium, "medium"), (.low, "low")]
+        let parts = severities.compactMap { severity, word -> String? in
+            let found = findings.count { $0.severity == severity }
+            return found == 0 ? nil : "\(found) \(word)"
+        }
+        return "\(count) on \(answer.range): \(parts.joined(separator: ", "))."
+    }
+
+    /// ⌃⌘P and Review with Claude: asks the agent to review the range on
+    /// screen.
+    func reviewWithAgent() async {
+        guard canReviewWithAgent, !reviewIsAsked else { return }
+        do {
+            _ = try source.askReview(range: rangeLabel)
+            reviewError = nil
+        } catch {
+            reviewError = error.message
+        }
+        await refreshAgentReview()
+    }
+
+    func cancelReview() async {
+        await changeFindings { try self.source.cancelReview() }
+    }
+
+    /// Keep as My Comment: the finding becomes a private draft.
+    func keep(_ finding: ReviewFinding) async {
+        guard composer == nil else { return }
+        await changeFindings {
+            let comment = try self.source.keepFinding(id: finding.id)
+            // The next and previous keys go on from the comment it became.
+            if self.itemShown == finding.id { self.itemShown = comment }
+        }
+        await reloadComments()
+    }
+
+    func dismiss(_ finding: ReviewFinding) async {
+        await changeFindings { try self.source.dismissFindings(ids: [finding.id]) }
+    }
+
+    func restore(_ finding: ReviewFinding) async {
+        await changeFindings { try self.source.restoreFinding(id: finding.id) }
+    }
+
+    func dismissPendingFindings() async {
+        let pending = (agentReview?.findings ?? []).filter { $0.state == .pending }.map(\.id)
+        guard !pending.isEmpty else { return }
+        await changeFindings { try self.source.dismissFindings(ids: pending) }
+    }
+
+    private func changeFindings(_ action: () throws -> Void) async {
+        do {
+            try action()
+            reviewError = nil
+        } catch {
+            reviewError = error.message
+        }
+        await refreshAgentReview()
+    }
+
+    /// The finding ⌥⌘Y keeps and ⌥⌘⌫ dismisses: the one last gone to,
+    /// the pending one on the selected lines, or the file's only one.
+    var findingInHand: PlacedFinding? {
+        let pending = fileFindings.filter { $0.finding.state == .pending }
+        if let selection {
+            let onLines = pending.first { placed in
+                placed.finding.oldSide == selectsOldSide && (Int(placed.first)...Int(placed.last)).overlaps(selection)
+            }
+            if let onLines { return onLines }
+        }
+        if let shown = pending.first(where: { $0.finding.id == itemShown }) { return shown }
+        return pending.count == 1 ? pending[0] : nil
+    }
+
+    func keepFindingInHand() async {
+        guard let placed = findingInHand else { return }
+        await keep(placed.finding)
+    }
+
+    func dismissFindingInHand() async {
+        guard let placed = findingInHand else { return }
+        await dismiss(placed.finding)
+    }
+
+    /// A click on an item of the inspector's list: opens its file and
+    /// scrolls to it.
+    func show(_ item: ReviewItem) async {
+        switch item.kind {
+        case .comment(let comment): await show(comment)
+        case .finding(let finding): await show(finding)
+        }
+    }
+
+    func show(_ finding: ReviewFinding) async {
+        guard composer == nil else { return }
+        itemShown = finding.id
+        if selected?.path == finding.path, let placed = fileFindings.first(where: { $0.finding.id == finding.id }) {
+            scroll(toLine: placed.last, oldSide: finding.oldSide)
+            return
+        }
+        guard let file = files.first(where: { $0.path == finding.path }) else { return }
+        findingToShow = finding.id
+        await select(file)
+    }
+
+    /// ⇧⌥⌘↓ and ⇧⌥⌘↑: the next comment or finding of the inspector's
+    /// list, or the previous one, around its ends.
+    func stepItem(forward: Bool) async {
+        let items = reviewItems.filter(\.reachable)
+        guard !items.isEmpty, composer == nil else { return }
+        let next: Int
+        if let at = items.firstIndex(where: { $0.id == itemShown }) {
+            next = (at + (forward ? 1 : items.count - 1)) % items.count
+        } else {
+            next = forward ? 0 : items.count - 1
+        }
+        await show(items[next])
+    }
+
+    var canStepItems: Bool { reviewItems.contains(where: \.reachable) && composer == nil }
+
+    /// Shows a review and findings given at once, for previews.
+    func showNow(agentReview: AgentReview, fileFindings: [PlacedFinding]) {
+        self.agentReview = agentReview
+        self.fileFindings = fileFindings
     }
 
     // MARK: Inspector
@@ -1778,6 +2169,15 @@ final class ChangesViewModel {
         if canMarkViewed, selected != nil { shortcuts.append(.viewed) }
         if canComment, selection != nil, composer == nil { shortcuts.append(.commentLines) }
         if commentInHand != nil, composer == nil { shortcuts.append(.markCommentDone) }
+        if canReviewWithAgent, !reviewIsAsked { shortcuts.append(.reviewWithClaude) }
+        if findingInHand != nil, composer == nil {
+            shortcuts.append(.keepFinding)
+            shortcuts.append(.dismissFinding)
+        }
+        if canStepItems {
+            shortcuts.append(.previousItem)
+            shortcuts.append(.nextItem)
+        }
         if !header.singleFile { shortcuts.append(.filterFiles) }
         if offersNoise { shortcuts.append(.hideNoise) }
         if review != nil {
@@ -1847,6 +2247,7 @@ final class ChangesViewModel {
         facts = nil
         later = []
         fileComments = []
+        fileFindings = []
         composer = nil
         commentError = nil
         if let file { arrived[file.path] = nil }
@@ -1884,6 +2285,13 @@ final class ChangesViewModel {
             }
         }
         commentToShow = nil
+        if canReviewWithAgent, case .text = result {
+            await readFindings(of: file, asked: asked)
+            if let id = findingToShow, let placed = fileFindings.first(where: { $0.finding.id == id }) {
+                scroll(toLine: placed.last, oldSide: placed.finding.oldSide)
+            }
+        }
+        findingToShow = nil
         if review != nil, range != .all, case .text = result {
             let found = await Task.detached { source.changedLater(index: file.index) }.value
             if request == asked { later = found }

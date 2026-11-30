@@ -67,7 +67,7 @@ struct CommentsTests {
         #expect(cards?.comments.map(\.comment.id) == ["c1"])
         #expect(cards?.composer == false)
         #expect(viewModel.openComments == ["Sources/Sync/SyncEngine.swift": 1])
-        #expect(viewModel.listedComments.map(\.label) == ["SyncEngine.swift:3–5"])
+        #expect(viewModel.reviewItems.map(\.label) == ["SyncEngine.swift:3–5"])
         #expect(viewModel.age(of: source.comments[0]) == "12 minutes ago")
     }
 
@@ -126,10 +126,12 @@ struct CommentsTests {
         #expect(source.comments[0].done)
         #expect(viewModel.commentInHand == nil)
         #expect(viewModel.openComments == ["Sources/Sync/SyncQueue.swift": 1])
-        #expect(viewModel.listedComments.map(\.id) == ["c2"])
-        #expect(viewModel.doneCommentCount == 1)
-        viewModel.showsDoneComments = true
-        #expect(viewModel.listedComments.map(\.id) == ["c1", "c2"])
+        #expect(viewModel.reviewItems.map(\.id) == ["c2"])
+        #expect(viewModel.doneCommentCount == 1 && viewModel.mineCount == 1)
+        viewModel.itemFilter = .done
+        #expect(viewModel.reviewItems.map(\.id) == ["c1"])
+        #expect(viewModel.reviewItems.map(\.state) == ["done"])
+        viewModel.itemFilter = .all
 
         await viewModel.setDone(viewModel.reviewComments[0], false)
         #expect(!source.comments[0].done)
@@ -165,7 +167,7 @@ struct CommentsTests {
         ))
         let viewModel = await model(source)
         #expect(viewModel.selected?.path == "Sources/Sync/SyncEngine.swift")
-        #expect(viewModel.listedComments.map(\.reachable) == [true, false])
+        #expect(viewModel.reviewItems.map(\.reachable) == [true, false])
 
         let scrolls = viewModel.scrollRequest
         await viewModel.show(source.comments[0])

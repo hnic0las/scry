@@ -35,6 +35,7 @@ use scry_core::words;
 uniffi::setup_scaffolding!();
 
 mod agent;
+mod agent_review;
 mod branch_review;
 mod changes;
 mod cli_command;
@@ -44,6 +45,9 @@ mod line_explain;
 pub use agent::{
     AgentSetup, AgentSetupState, agent_setup, allow_plugin_tools, install_plugin,
     remove_old_server, uninstall_plugin,
+};
+pub use agent_review::{
+    AgentReview, AgentReviewAnswer, FindingSeverity, FindingState, PlacedFinding, ReviewFinding,
 };
 pub use branch_review::{
     BranchChoice, BranchCommit, BranchOptions, BranchProgress, BranchRange, BranchReview,

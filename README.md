@@ -59,6 +59,8 @@ To read a change, in any repository:
 | Scry | ⌥⌘F | Filters the list of files by part of a path |
 | Scry | ⇧⌥⌘F | Hides the noise of a change, or shows it again |
 | Scry | ⌥⌘C, ⌥⌘R | In a review: comments the selected lines, and marks a comment done |
+| Scry | ⌃⌘P, ⌥⌘Y, ⌥⌘⌫ | In a review: Review with Claude, then keeps the finding as your comment, or dismisses it |
+| Scry | ⇧⌥⌘↓ and ⇧⌥⌘↑ | In a review: next and previous comment or finding |
 | Scry | ⌥⌘K, ⌥⌘← and ⌥⌘→ | In a review: the range of commits, and the previous and next commit |
 | Scry | ⌘Y, ⌥⌘B | The file's history, and blame |
 | Scry | ⌃⌘E on selected lines | Explain: your Claude Code session open in the repository says what the lines do and why they changed |
@@ -77,14 +79,14 @@ In a repository with a merge, rebase, cherry-pick or revert in progress:
 | Scry | ⌃⌘G on a conflict | Suggest: that session proposes a resolution, for you to accept, edit or reject |
 | Scry | ⌘/ | Every keyboard shortcut |
 
-Two more commands are for the plugin, not for you to run: `git scry mcp` (Scry's MCP server) and `git scry wait` (prints each Explain or Suggest you ask for in Scry).
+Two more commands are for the plugin, not for you to run: `git scry mcp` (Scry's MCP server) and `git scry wait` (prints each Explain, Suggest or review you ask for in Scry).
 
 ## Settings
 
 - **CLI**: the `git scry` command (Install git scry), Scry as git's merge tool (Use Scry as git's Merge Tool, Stop Using Scry) and as git's diff tool (Use Scry as git's Diff Tool), each with the command git runs for each file.
 - **Agent**:
-  - **Claude Code**: whether Claude Code and Scry's plugin are installed, with Install Scry's Plugin, Turn On Scry's Plugin, Uninstall from Claude Code, and the two commands to copy. Installing also adds to Claude Code's user settings (`~/.claude/settings.json`) the rules that let the plugin's read tools, `explain` and `suggest` run without asking, so Explain and Suggest are never stopped by a question; `resolve`, which writes your files, still asks. Uninstalling removes those rules. Warnings, each with its button: an earlier Scry's `scry` server, registered with `claude mcp add`, which made Claude Code show Scry twice (Remove the Earlier Server); the plugin's tools not allowed yet (Allow Scry's Tools); the plugin unable to find Scry (move Scry to Applications, or install the `git scry` command).
-  - **Explain and Suggest**: the switch "Explain and suggest with Claude Code", on by default. Off, there is no Explain or Suggest anywhere in Scry; answers already received are hidden, not deleted.
+  - **Claude Code**: whether Claude Code and Scry's plugin are installed, with Install Scry's Plugin, Turn On Scry's Plugin, Uninstall from Claude Code, and the two commands to copy. Installing also adds to Claude Code's user settings (`~/.claude/settings.json`) the rules that let the plugin's read tools, `explain`, `suggest` and `findings` run without asking, so Explain, Suggest and Review with Claude are never stopped by a question; `resolve`, which writes your files, still asks. Uninstalling removes those rules. Warnings, each with its button: an earlier Scry's `scry` server, registered with `claude mcp add`, which made Claude Code show Scry twice (Remove the Earlier Server); the plugin's tools not allowed yet (Allow Scry's Tools); the plugin unable to find Scry (move Scry to Applications, or install the `git scry` command).
+  - **Explain and Suggest**: the switch "Explain and suggest with Claude Code", on by default. Off, there is no Explain, Suggest or Review with Claude anywhere in Scry; answers already received are hidden, not deleted.
 - **Appearance**: the merge editor's layout, three columns or the sides above the result.
 
 <p align="center"><img src=".github/screenshots/settings-agent-light.png" width="520" alt="Scry › Settings › Agent: Scry's plugin installed in Claude Code, and the Explain switch"></p>
@@ -146,6 +148,7 @@ Each of these gets its own view:
 - **Review a branch** (⇧⌘R, the Review button of a recent repository, or `git scry diff main...topic`): the branch's own commits against its base, which git suggests and you can change. Read **all changes** at once, **one commit**, or a **range** of them (shift-click), from the Range section above the files; ⌥⌘← and ⌥⌘→ step through the commits. "Viewed" is kept per range: a ring beside each commit says whether it is read, and a file viewed in every commit that touched it counts as viewed in all changes. In one commit, a line that a later commit of the branch changes again is dimmed, with "changed again in a1b2c3d" to go there. Nothing leaves your Mac.
 - **Hide noise** (⇧⌥⌘F): a switch under the filter leaves out of the list the files you rarely have to read: lock files, generated code (marked `linguist-generated` in `.gitattributes`, a "do not edit" header, minified files, an Xcode project file), vendored code (`linguist-vendored`, `vendor/`, `node_modules/`, `Pods/`), data files among tests, renames with no change and binaries. Nothing is guessed and nothing is hidden silently: each file says why ("test data: JSON under Tests/"), the hidden files stay listed by kind at the end of the list, and the counts say how many are hidden. **Hide Files Like This One…**, in a file's menu, adds a pattern of your own, as in `.gitignore`; your rules are kept per repository under its git folder, on your Mac.
 - **Private comments** in a review: select lines by their numbers, then Comment (⌥⌘C). The comment is a draft in Markdown, kept on your Mac under the repository's git folder and posted nowhere. It shows under its lines, with Edit, Delete and Mark Done (⌥⌘R); the inspector lists the review's comments and the file list counts them. A comment follows its lines from one range of the review to another; when they changed, it stays where they were, marked Outdated, with the text it was written on. In one commit, a comment on a line that a later commit changes again is warned about before it is saved.
+- **Review with Claude** (⌃⌘P) in a review: your Claude Code session open in the repository reads the range on screen and proposes findings, each with a severity (high, medium, low). A finding shows under its lines with the agent's dashed strip, as a proposal: Keep as My Comment (⌥⌘Y) makes it a private draft of yours, which you can edit; Dismiss (⌥⌘⌫) takes it away, and a later review does not bring it back. The inspector says where the review stands (asked, queued until a session opens, answered, about an earlier branch once the branch moved) and lists comments and findings together, in reading order (⇧⌥⌘↓ and ⇧⌥⌘↑ walk it). You keep reading while it runs. The agent posts nothing and changes no file.
 - **`git difftool`** opens Scry too, in a reduced window: git hands over two files and nothing else, so it has no list, no history and no blame.
 - Read only: the diff viewer never stages, commits or changes a file.
 
@@ -319,7 +322,7 @@ The CI's `app` job does the same on GitHub's `xcode-27` image, after `scripts/bu
 - `crates/scry-core`: all state and logic, shared by every front end. No platform-specific code.
 - `crates/git-scry`: the `git-scry` command-line binary.
 - `crates/scry-mcp`: the MCP server `git-scry mcp` runs, its protocol written by hand.
-- `.claude-plugin/marketplace.json` and `plugins/git-scry`: the Claude Code plugin (the server through `bin/git-scry-mcp`, which finds the app's `git-scry`; the `resolve` skill; the `asks` monitor, `git-scry wait --follow` through `bin/git-scry-watch`, and the `scry-explainer` and `scry-resolver` agents that answer it in the background).
+- `.claude-plugin/marketplace.json` and `plugins/git-scry`: the Claude Code plugin (the server through `bin/git-scry-mcp`, which finds the app's `git-scry`; the `resolve` skill; the `asks` monitor, `git-scry wait --follow` through `bin/git-scry-watch`, and the `scry-explainer`, `scry-resolver` and `scry-reviewer` agents that answer it in the background).
 - `crates/scry-ffi`: the core exposed to Swift through UniFFI.
 - `apps/macos`: the SwiftUI app (standard Xcode project).
 

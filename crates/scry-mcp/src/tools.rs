@@ -67,7 +67,7 @@ pub struct Resolution {
 
 /// The tools, with git run from the folder the server was started in.
 pub struct Tools {
-    git: GitCli,
+    pub(crate) git: GitCli,
     /// Kept across calls, as the app keeps it: the store of reviews is
     /// pruned only when the operation moves to another step. Made at the
     /// first call inside a repository.
@@ -919,7 +919,7 @@ fn nobody_asked_lines(path: &str, id: &str) -> String {
     )
 }
 
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as u64)
@@ -1023,7 +1023,7 @@ fn last_change(commit: Option<&LineCommit>) -> String {
 
 /// `text` between fences longer than any run of backticks in it, so it
 /// reads back exactly; a missing final line break is said.
-fn fenced(text: &str) -> String {
+pub(crate) fn fenced(text: &str) -> String {
     if text.is_empty() {
         return String::from("(empty)\n");
     }
@@ -1046,7 +1046,7 @@ fn section(text: &mut String, title: &str, lines: &[String]) {
     }
 }
 
-fn plural(count: usize, noun: &str) -> String {
+pub(crate) fn plural(count: usize, noun: &str) -> String {
     match count {
         1 => format!("1 {noun}"),
         _ => format!("{count} {noun}s"),

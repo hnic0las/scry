@@ -914,6 +914,10 @@ pub struct LineComment {
     pub created: u64,
     pub edited: Option<u64>,
     pub done: bool,
+    /// The agent whose finding it was kept from ("claude-code 2.1.330");
+    /// `None` when the user wrote it.
+    #[uniffi(default = None)]
+    pub from: Option<String>,
 }
 
 /// A comment where it shows in the file on screen.
@@ -939,10 +943,11 @@ fn line_comment(comment: &comments::Comment) -> LineComment {
         created: comment.created,
         edited: comment.edited,
         done: comment.done,
+        from: comment.from.clone(),
     }
 }
 
-fn millis() -> u64 {
+pub(crate) fn millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as u64)
@@ -965,7 +970,41 @@ impl ChangeSet {
         }
     }
 
-    fn changed_comments(&self) -> Result<Comments, ScryError> {
+    /// What the agent's review needs: `None` outside a review.
+    pub(crate) fn reviewed(&self) -> Option<crate::agent_review::Reviewed> {
+        match &self.source {
+            Source::Repository {
+                git,
+                git_dir,
+                scope,
+                review: Some((review, _)),
+                ..
+            } if !git_dir.as_os_str().is_empty() => Some(crate::agent_review::Reviewed {
+                git: git.clone(),
+                git_dir: git_dir.clone(),
+                review: review.clone(),
+                comparison: scope.comparison.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The file at `index` of the last list.
+    pub(crate) fn listed_file(&self, index: u32) -> Option<diff::ChangedFile> {
+        self.lock()
+            .get(index as usize)
+            .map(|listed| listed.file.clone())
+    }
+
+    pub(crate) fn read_file(
+        &self,
+        file: &diff::ChangedFile,
+        marks: Marks,
+    ) -> Result<diff::FileDiff, ScryError> {
+        self.read(file, marks)
+    }
+
+    pub(crate) fn changed_comments(&self) -> Result<Comments, ScryError> {
         self.comments().ok_or_else(|| ScryError::Refused {
             message: String::from("Comments are written in the review of a branch."),
         })

@@ -143,6 +143,83 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         comments[at].done = done
     }
 
+    /// Where the agent's review stands, and what was asked of it.
+    var review = AgentReview(
+        available: true, watching: true, askedAt: nil, askedRange: nil, answer: nil, findings: []
+    )
+    /// The findings whose lines are not found again.
+    var outdatedFindings: Set<String> = []
+    private(set) var reviewAsks: [String] = []
+
+    func agentReview() -> AgentReview { review }
+
+    func fileFindings(index: UInt32) -> [PlacedFinding] {
+        guard let file = list.first(where: { $0.index == index }) else { return [] }
+        return review.findings.filter { $0.path == file.path }.map {
+            PlacedFinding(finding: $0, first: $0.first, last: $0.last, outdated: outdatedFindings.contains($0.id))
+        }
+    }
+
+    func askReview(range: String) throws -> String {
+        if let failure { throw failure }
+        reviewAsks.append(range)
+        review.askedAt = askTime
+        review.askedRange = range
+        return "R\(reviewAsks.count)"
+    }
+
+    func cancelReview() throws {
+        review.askedAt = nil
+        review.askedRange = nil
+    }
+
+    /// The agent answers with `findings`.
+    func answerReview(_ findings: [ReviewFinding], at: UInt64 = 1_000_000, stale: Bool = false, failed: String? = nil) {
+        review.answer = AgentReviewAnswer(
+            by: "claude-code 2.1.330", byName: "Claude Code", at: at, range: review.askedRange ?? "All changes",
+            text: failed ?? "", failed: failed != nil, stale: stale
+        )
+        review.findings = findings
+        review.askedAt = nil
+        review.askedRange = nil
+    }
+
+    static func finding(
+        _ id: String, _ path: String, _ first: UInt32, _ last: UInt32? = nil,
+        severity: FindingSeverity = .medium, text: String = "Is this right?"
+    ) -> ReviewFinding {
+        ReviewFinding(
+            id: id, path: path, oldSide: false, first: first, last: last ?? first,
+            on: (first...(last ?? first)).map { "line \($0)" }, severity: severity, text: text, state: .pending
+        )
+    }
+
+    private func setState(_ id: String, _ state: FindingState) {
+        guard let at = review.findings.firstIndex(where: { $0.id == id }) else { return }
+        review.findings[at].state = state
+    }
+
+    func keepFinding(id: String) throws -> String {
+        guard let finding = review.findings.first(where: { $0.id == id }) else {
+            throw ScryError.Refused(message: "This finding is no longer in the review.")
+        }
+        let comment = "c\(comments.count + 1)"
+        comments.append(LineComment(
+            id: comment, path: finding.path, oldSide: finding.oldSide, first: finding.first, last: finding.last,
+            on: finding.on, text: finding.text, created: 1_000_000, edited: nil, done: false,
+            from: review.answer?.by
+        ))
+        setState(id, .kept)
+        return comment
+    }
+
+    func dismissFindings(ids: [String]) throws {
+        if let failure { throw failure }
+        ids.forEach { setState($0, .dismissed) }
+    }
+
+    func restoreFinding(id: String) throws { setState(id, .pending) }
+
     /// Rules can be kept, and which are.
     var keepsRules = false
     var rules: [String] = []

@@ -217,12 +217,15 @@ fn an_agent_connects_and_lists_the_tools() {
             "resolve",
             "lines",
             "explain",
-            "suggest"
+            "suggest",
+            "review",
+            "review_file",
+            "findings"
         ]
     );
     for tool in tools.as_array().unwrap() {
-        let read_only =
-            !["resolve", "explain", "suggest"].contains(&tool["name"].as_str().unwrap());
+        let read_only = !["resolve", "explain", "suggest", "findings"]
+            .contains(&tool["name"].as_str().unwrap());
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{tool}");
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
     }
@@ -1491,4 +1494,207 @@ fn selected_lines_are_read_and_explained_outside_an_operation() {
         refused.starts_with("Nobody asked in Scry to explain the lines"),
         "{refused}"
     );
+}
+
+/// A review asked in Scry on a range of a branch: `review` lists its
+/// commits and files, `review_file` numbers one file's change, and
+/// `findings` keeps the answer with the text of each finding's lines.
+/// Findings that cannot be placed are refused together, and the answer
+/// closes the ask.
+#[test]
+fn a_review_asked_in_scry_is_read_and_answered() {
+    use scry_core::agent_review::{ReviewAsk, ReviewStore, Severity};
+    use scry_core::comments::Side;
+    use scry_core::git::Git;
+
+    let repo = Repo::new();
+    repo.commit(&[("Sources/a.swift", BASE), ("gone.txt", "old\nlines\n")]);
+    repo.ok(&["switch", "--quiet", "-c", "feature"]);
+    repo.commit(&[("Sources/a.swift", THEIRS), ("Package.resolved", "{}\n")]);
+    repo.ok(&["rm", "--quiet", "gone.txt"]);
+    repo.ok(&[
+        "commit",
+        "--quiet",
+        "-m",
+        "Drop gone",
+        "-m",
+        "Because nothing reads it.",
+    ]);
+    repo.ok(&["switch", "--quiet", "main"]);
+    fs::write(repo.path().join("CLAUDE.md"), "Rules.\n").unwrap();
+    fs::create_dir_all(repo.path().join(".claude/rules")).unwrap();
+    fs::write(
+        repo.path().join(".claude/rules/swift.md"),
+        "---\npaths:\n  - \"*.swift\"\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join(".claude/rules/web.md"),
+        "---\npaths:\n  - \"html/**\"\n---\n",
+    )
+    .unwrap();
+    let git = repo.cli(&repo.path());
+    let sha = |name: &str| git.run(&["rev-parse", name]).unwrap().trim().to_string();
+    let store = ReviewStore::new(&repo.path().join(".git"));
+    let ask_ = ReviewAsk {
+        id: String::from("R1a2b3c4d"),
+        branch: String::from("feature"),
+        base: String::from("main"),
+        range: String::from("All changes"),
+        old: sha("main"),
+        new: sha("feature"),
+        tip: sha("feature"),
+        merge_base: sha("main"),
+        at: 10,
+    };
+    store.ask("main...feature", ask_).unwrap();
+
+    let mut server = connected(&repo);
+    let shown = text(&mut server, "review", json!({ "id": "R1a2b3c4d" }));
+    assert!(
+        shown.starts_with(
+            "The user asked in Scry for a review of feature against main: All changes.\n\n2 commits, oldest first:\n"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains(" Ann: Drop gone\n"), "{shown}");
+    assert!(shown.contains("\n3 files changed:\n"), "{shown}");
+    assert!(shown.contains("  Sources/a.swift (modified, +"), "{shown}");
+    assert!(shown.contains("  gone.txt (deleted, +0 -2)\n"), "{shown}");
+    assert!(
+        shown.contains("  Package.resolved (added, +1 -0) · noise (lock file"),
+        "{shown}"
+    );
+
+    let file = text(
+        &mut server,
+        "review_file",
+        json!({ "id": "R1a2b3c4d", "path": "Sources/a.swift" }),
+    );
+    assert!(
+        file.starts_with("Sources/a.swift in All changes.\n"),
+        "{file}"
+    );
+    assert!(file.contains("     2 -     let x = 1\n"), "{file}");
+    assert!(file.contains("     2 +     let x = 3\n"), "{file}");
+    let gone = text(
+        &mut server,
+        "review_file",
+        json!({ "id": "R1a2b3c4d", "path": "gone.txt" }),
+    );
+    assert!(gone.contains("The file is deleted"), "{gone}");
+    let whole = text(
+        &mut server,
+        "review_file",
+        json!({ "id": "R1a2b3c4d", "path": "Sources/a.swift", "whole": true }),
+    );
+    assert!(
+        whole.starts_with("Sources/a.swift in All changes, every line.\n"),
+        "{whole}"
+    );
+    assert!(whole.contains("     6   let b = 2\n"), "{whole}");
+    assert!(!whole.contains("   ...\n"), "{whole}");
+    assert!(
+        shown.contains("      Because nothing reads it.\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("The project's instructions that bear on these files.")
+            && shown.contains("\n  CLAUDE.md\n")
+            && shown.contains("\n  .claude/rules/swift.md (about Sources/a.swift)\n")
+            && !shown.contains("web.md"),
+        "{shown}"
+    );
+    assert!(gone.contains("     1 - old\n"), "{gone}");
+
+    let (refused, is_error) = call(
+        &mut server,
+        "findings",
+        json!({ "id": "R1a2b3c4d", "findings": [
+            { "path": "Sources/a.swift", "line": 2, "severity": "high", "text": "x is now 3: callers expecting 1 break." },
+            { "path": "Sources/a.swift", "line": 900, "severity": "low", "text": "No such line in this file." },
+            { "path": "elsewhere.txt", "line": 1, "severity": "urgent", "text": "Not a file of the review." },
+        ] }),
+    );
+    assert!(is_error);
+    assert!(refused.starts_with("Nothing was kept."), "{refused}");
+    assert!(
+        refused.contains("finding 2: Sources/a.swift has no lines 900 to 900"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("finding 3: elsewhere.txt is not a file this review changes"),
+        "{refused}"
+    );
+    assert!(!refused.contains("finding 1"), "{refused}");
+    assert!(store.answer("main...feature").is_none());
+
+    let kept = text(
+        &mut server,
+        "findings",
+        json!({ "id": "R1a2b3c4d", "summary": "A constant changes.", "findings": [
+            { "path": "gone.txt", "line": 1, "end_line": 2, "severity": "low", "text": "Is gone.txt still read by the installer?" },
+            { "path": "Sources/a.swift", "line": 2, "severity": "high", "text": "x is now 3: callers expecting 1 break." },
+            { "path": "Sources/a.swift", "line": 2, "severity": "high", "text": "x is now 3: callers expecting 1 break." },
+        ] }),
+    );
+    assert_eq!(
+        kept,
+        "Kept 2 findings: Scry shows them to the user, who keeps or dismisses each."
+    );
+    let answer = store.answer("main...feature").unwrap();
+    assert_eq!(answer.by, "claude-code 2.1");
+    assert_eq!(
+        (answer.id.as_str(), answer.text.as_str()),
+        ("R1a2b3c4d", "A constant changes.")
+    );
+    // In the files' order, each with the text of its lines.
+    let found: Vec<(&str, Side, usize, usize)> = answer
+        .findings
+        .iter()
+        .map(|one| (one.path.as_str(), one.side, one.first, one.last))
+        .collect();
+    assert!(
+        found.contains(&("Sources/a.swift", Side::New, 2, 2)),
+        "{found:?}"
+    );
+    assert!(found.contains(&("gone.txt", Side::Old, 1, 2)), "{found:?}");
+    let on_a = answer
+        .findings
+        .iter()
+        .find(|one| one.path == "Sources/a.swift")
+        .unwrap();
+    assert_eq!(on_a.on, ["    let x = 3"]);
+    assert_eq!(on_a.severity, Severity::High);
+    assert!(store.open_asks().is_empty());
+
+    // Answered: the ask is closed.
+    let (closed, is_error) = call(&mut server, "review", json!({ "id": "R1a2b3c4d" }));
+    assert!(is_error);
+    assert!(
+        closed.starts_with("Nobody asked in Scry for the review R1a2b3c4d"),
+        "{closed}"
+    );
+
+    // An ask the agent could not review.
+    let mut again = store.asked("main...feature").ask.unwrap();
+    again.id = String::from("R00000002");
+    store.ask("main...feature", again).unwrap();
+    let (refused, is_error) = call(
+        &mut server,
+        "findings",
+        json!({ "id": "R00000002", "failed": true, "findings": [] }),
+    );
+    assert!(
+        is_error && refused.contains("summary says why"),
+        "{refused}"
+    );
+    let kept = text(
+        &mut server,
+        "findings",
+        json!({ "id": "R00000002", "failed": true, "summary": "The range could not be read.", "findings": [] }),
+    );
+    assert!(kept.starts_with("Kept why you could not review"), "{kept}");
+    let answer = store.answer("main...feature").unwrap();
+    assert!(answer.failed && answer.findings.is_empty());
 }

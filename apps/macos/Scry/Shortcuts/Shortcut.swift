@@ -23,6 +23,7 @@ struct Shortcut: Identifiable, Equatable, Sendable {
         case rightArrow
         case `return`
         case escape
+        case delete
     }
 
     struct Modifiers: OptionSet, Sendable {
@@ -62,6 +63,7 @@ struct Shortcut: Identifiable, Equatable, Sendable {
         case .rightArrow: text += "→"
         case .return: text += "↩"
         case .escape: text += "esc"
+        case .delete: text += "⌫"
         }
         return text
     }
@@ -204,6 +206,28 @@ extension Shortcut {
         modifiers: [.option, .command], note: "The comment on the selected lines, or the file's only one",
         hint: "Done"
     )
+    static let reviewWithClaude = Shortcut(
+        id: "reviewWithClaude", title: "Review with Claude", section: .changes, key: .character("p"),
+        modifiers: [.control, .command], note: "In a review: Claude Code proposes findings on the range on screen",
+        hint: "Review"
+    )
+    static let keepFinding = Shortcut(
+        id: "keepFinding", title: "Keep the finding as my comment", section: .changes, key: .character("y"),
+        modifiers: [.option, .command], note: "The finding on the selected lines, or the file's only one",
+        hint: "Keep"
+    )
+    static let dismissFinding = Shortcut(
+        id: "dismissFinding", title: "Dismiss the finding", section: .changes, key: .delete,
+        modifiers: [.option, .command], hint: "Dismiss"
+    )
+    static let nextItem = Shortcut(
+        id: "nextItem", title: "Next comment or finding", section: .changes, key: .downArrow,
+        modifiers: [.shift, .option, .command], hint: "Next comment"
+    )
+    static let previousItem = Shortcut(
+        id: "previousItem", title: "Previous comment or finding", section: .changes, key: .upArrow,
+        modifiers: [.shift, .option, .command], hint: "Previous comment"
+    )
     static let history = Shortcut(
         id: "history", title: "History of the file", section: .changes, key: .character("y"),
         modifiers: [.command], note: "Again for the changed files", hint: "History"
@@ -293,7 +317,8 @@ extension Shortcut {
         applyEdit, cancelEdit,
         openFile, refresh, continueOperation,
         previousChange, nextChange, previousFile, nextFile, changesLayout, viewed, refreshChanges,
-        blame, explainLines, commentLines, markCommentDone, history, olderPoint, newerPoint, pinPoint, filterFiles, hideNoise, reviewRange,
+        blame, explainLines, commentLines, markCommentDone,
+        reviewWithClaude, keepFinding, dismissFinding, previousItem, nextItem, history, olderPoint, newerPoint, pinPoint, filterFiles, hideNoise, reviewRange,
         goBack, goForward,
         openRepository, openConflictedFile, reviewBranch, keyboardShortcuts,
         confirmSheet, cancelSheet,

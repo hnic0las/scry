@@ -97,7 +97,7 @@ struct ChangesFileArea: View {
             ChangesStatusBar(
                 status: viewModel.status, live: live ?? viewModel.header.live,
                 updatedAt: live == nil ? viewModel.updatedAt : updatedAt,
-                language: viewModel.language, watching: viewModel.watching
+                language: viewModel.language, watching: viewModel.watching, reviewing: viewModel.reviewingNote
             )
         }
         // Blame is the window's: a file shown again follows it.
@@ -122,6 +122,14 @@ struct ChangesFileArea: View {
             guard viewModel.pollsExplanations, viewModel.canExplainLines else { return }
             while !Task.isCancelled {
                 await viewModel.refreshExplanations()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        // So does a review asked of it.
+        .task(id: viewModel.canReviewWithAgent) {
+            guard viewModel.pollsExplanations, viewModel.canReviewWithAgent else { return }
+            while !Task.isCancelled {
+                await viewModel.refreshAgentReview()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -151,6 +159,21 @@ struct ChangesFileArea: View {
                 Button(Shortcut.markCommentDone.title) { Task { await viewModel.markCommentDone() } }
                     .keyboardShortcut(Shortcut.markCommentDone)
                     .disabled(viewModel.commentInHand == nil || viewModel.composer != nil)
+            }
+            if viewModel.canReviewWithAgent {
+                Button(Shortcut.reviewWithClaude.title) { Task { await viewModel.reviewWithAgent() } }
+                    .keyboardShortcut(Shortcut.reviewWithClaude)
+                    .disabled(viewModel.reviewIsAsked)
+                Button(Shortcut.keepFinding.title) { Task { await viewModel.keepFindingInHand() } }
+                    .keyboardShortcut(Shortcut.keepFinding)
+                    .disabled(viewModel.findingInHand == nil || viewModel.composer != nil)
+                Button(Shortcut.dismissFinding.title) { Task { await viewModel.dismissFindingInHand() } }
+                    .keyboardShortcut(Shortcut.dismissFinding)
+                    .disabled(viewModel.findingInHand == nil || viewModel.composer != nil)
+            }
+            if viewModel.keepsComments {
+                // Not key equivalents: see `ItemStepKeys`.
+                ItemStepKeys { forward in Task { await viewModel.stepItem(forward: forward) } }
             }
             if !viewModel.header.singleFile {
                 Button(Shortcut.filterFiles.title) { viewModel.focusFilter() }
@@ -481,6 +504,7 @@ struct ChangesSidebar: View {
                                         elsewhere: viewModel.viewedElsewhere(file),
                                         reason: viewModel.noiseReason(file),
                                         comments: viewModel.openComments[file.path] ?? 0,
+                                        findings: viewModel.pendingFindings[file.path] ?? 0,
                                         derived: viewModel.derivedViewed.contains(file.path),
                                         select: { Task { await viewModel.select(file) } },
                                         toggleViewed: viewModel.canMarkViewed ? { viewModel.toggleViewed(file) } : nil
@@ -740,6 +764,8 @@ struct ChangesFileRow: View {
     var reason: String?
     /// Its comments not done.
     var comments = 0
+    /// The agent's findings on it that wait for the user.
+    var findings = 0
     /// Viewed because every commit that touched it was.
     var derived = false
     var select: () -> Void = {}
@@ -788,6 +814,7 @@ struct ChangesFileRow: View {
                         }
                     }
                     Spacer(minLength: 4)
+                    if findings > 0 { FindingCount(count: findings) }
                     if comments > 0 { CommentCount(count: comments) }
                     ChangesCounts(added: file.added, removed: file.removed)
                 }
@@ -955,6 +982,8 @@ struct ChangesStatusBar: View {
     /// Whether a Claude Code session watches the repository; `nil` where
     /// it does not matter.
     var watching: Bool?
+    /// "Claude Code is reviewing · 2 min", while a review is asked.
+    var reviewing: String?
 
     /// How long "updated just now" stays after a refresh.
     static let fresh: TimeInterval = 5
@@ -974,6 +1003,13 @@ struct ChangesStatusBar: View {
                     }
                     .help("Scry reads the files again when they change on disk")
                 }
+            }
+            if let reviewing {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkle").foregroundStyle(Theme.Provenance.agent)
+                    Text(reviewing).monospacedDigit()
+                }
+                .help("The findings arrive in the inspector when it is done")
             }
             if let watching {
                 Presence(watching: watching)

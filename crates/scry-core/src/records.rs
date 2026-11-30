@@ -63,6 +63,10 @@ pub enum AskKind {
     Explain,
     /// A resolution to propose, which the user accepts or not in Scry.
     Resolve,
+    /// A review of a range of a branch, by the agent: kept apart
+    /// ([`crate::agent_review`]), never with a stop, and here only so
+    /// `git scry wait` prints it as the others.
+    Review,
 }
 
 impl AskKind {
@@ -71,6 +75,7 @@ impl AskKind {
         match self {
             AskKind::Explain => "explain",
             AskKind::Resolve => "resolve",
+            AskKind::Review => "review",
         }
     }
 
@@ -81,6 +86,7 @@ impl AskKind {
         match self {
             AskKind::Explain => conflict.to_string(),
             AskKind::Resolve => format!("resolve:{conflict}"),
+            AskKind::Review => format!("review:{conflict}"),
         }
     }
 }

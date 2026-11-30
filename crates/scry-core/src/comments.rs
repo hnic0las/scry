@@ -43,6 +43,10 @@ pub struct Comment {
     pub edited: Option<u64>,
     #[serde(default)]
     pub done: bool,
+    /// The agent whose finding it was kept from; `None` when the user
+    /// wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// Where a comment shows in a version of its file.
@@ -61,31 +65,34 @@ impl Comment {
     /// Its lines where they were win; moved, the place nearest to where
     /// they were.
     pub fn place(&self, lines: &[String]) -> Place {
-        let count = self.on.len();
-        let found = |start: usize| {
-            count > 0 && start + count <= lines.len() && lines[start..start + count] == self.on[..]
-        };
-        let was = self.first.saturating_sub(1);
-        if found(was) {
-            return Place::At {
-                first: self.first,
-                last: self.last,
-            };
-        }
-        let nearest = (0..lines.len())
-            .filter(|start| found(*start))
-            .min_by_key(|start| start.abs_diff(was));
-        match nearest {
-            Some(start) => Place::At {
-                first: start + 1,
-                last: start + count,
-            },
-            None => {
-                let end = lines.len().max(1);
-                Place::Outdated {
-                    first: self.first.clamp(1, end),
-                    last: self.last.clamp(1, end),
-                }
+        place(self.first, self.last, &self.on, lines)
+    }
+}
+
+/// Where what was written on lines `first..=last`, whose text was `on`,
+/// shows among `lines`: a comment, or an agent's finding.
+pub fn place(first: usize, last: usize, on: &[String], lines: &[String]) -> Place {
+    let count = on.len();
+    let found = |start: usize| {
+        count > 0 && start + count <= lines.len() && lines[start..start + count] == on[..]
+    };
+    let was = first.saturating_sub(1);
+    if found(was) {
+        return Place::At { first, last };
+    }
+    let nearest = (0..lines.len())
+        .filter(|start| found(*start))
+        .min_by_key(|start| start.abs_diff(was));
+    match nearest {
+        Some(start) => Place::At {
+            first: start + 1,
+            last: start + count,
+        },
+        None => {
+            let end = lines.len().max(1);
+            Place::Outdated {
+                first: first.clamp(1, end),
+                last: last.clamp(1, end),
             }
         }
     }
@@ -142,6 +149,21 @@ impl Comments {
         text: &str,
         now: u64,
     ) -> io::Result<String> {
+        self.add_from(path, side, first, on, text, now, None)
+    }
+
+    /// The same, for a comment kept from a finding of the agent `from`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_from(
+        &mut self,
+        path: &str,
+        side: Side,
+        first: usize,
+        on: Vec<String>,
+        text: &str,
+        now: u64,
+        from: Option<String>,
+    ) -> io::Result<String> {
         let mut made = String::new();
         self.change(|comments| {
             // The time, and a place among those of the same instant.
@@ -163,6 +185,7 @@ impl Comments {
                 created: now,
                 edited: None,
                 done: false,
+                from,
             });
         })?;
         Ok(made)
@@ -236,6 +259,7 @@ mod tests {
             created: 1,
             edited: None,
             done: false,
+            from: None,
         }
     }
 

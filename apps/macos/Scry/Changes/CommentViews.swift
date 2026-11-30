@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// What shows under a row of the diff: the comments written on its
-/// lines, and the composer of a new one. Across the code area, never in
+/// What shows under a row of the diff: the agent's findings on its
+/// lines, the comments written on them, and the composer of a new one. Across the code area, never in
 /// a gutter.
 struct CommentCardsRow: View {
     @Bindable var viewModel: ChangesViewModel
@@ -19,6 +19,9 @@ struct CommentCardsRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            ForEach(cards.findings, id: \.finding.id) { placed in
+                FindingCard(viewModel: viewModel, placed: placed)
+            }
             if cards.composer {
                 CommentComposer(viewModel: viewModel)
             }
@@ -148,6 +151,13 @@ struct CommentCard: View {
         comment.first == comment.last ? "line \(comment.first)" : "lines \(comment.first)–\(comment.last)"
     }
 
+    /// " · from a finding by claude-code", for a comment kept from one.
+    private var origin: String {
+        guard let from = comment.from else { return "" }
+        let name = from.split(separator: " ").first.map(String.init) ?? from
+        return " · from a finding by \(name)"
+    }
+
     var body: some View {
         Group {
             if comment.done { done } else { open }
@@ -165,7 +175,7 @@ struct CommentCard: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                 Text("Private draft").font(Metrics.captionBold).lineLimit(1).fixedSize()
-                Text("You · \(viewModel.age(of: comment)) · \(placed.outdated ? "was on \(lines)" : lines)")
+                Text("You · \(viewModel.age(of: comment)) · \(placed.outdated ? "was on \(lines)" : lines)\(origin)")
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .monospacedDigit()
@@ -254,71 +264,114 @@ struct CommentCard: View {
     }
 }
 
-/// The inspector's list of the review's comments: a click goes to one.
+/// The inspector's one list of a review: the user's comments and the
+/// agent's findings together, in reading order. A click goes to one.
 struct CommentsSection: View {
     @Bindable var viewModel: ChangesViewModel
 
     var body: some View {
-        let listed = viewModel.listedComments
-        let done = viewModel.doneCommentCount
+        let items = viewModel.reviewItems
+        let findings = viewModel.pendingFindingCount
+        let hasFindings = !(viewModel.agentReview?.findings.isEmpty ?? true)
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Comments · \(viewModel.reviewComments.count - done)")
-                    .font(Metrics.captionBold)
-                    .foregroundStyle(Theme.Surfaces.textSecondary)
-                    .monospacedDigit()
-                Spacer()
-                if done > 0 {
-                    Toggle("Done · \(done)", isOn: $viewModel.showsDoneComments)
-                        .toggleStyle(.button)
-                        .controlSize(.mini)
-                        .help("List the comments marked done too")
+            Text(hasFindings
+                ? "Comments and findings · \(viewModel.mineCount + findings)"
+                : "Comments · \(viewModel.mineCount)")
+                .font(Metrics.captionBold)
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+                .monospacedDigit()
+            if hasFindings || viewModel.doneCommentCount > 0 {
+                HStack(spacing: 4) {
+                    chip(.all, "All")
+                    chip(.mine, "Mine · \(viewModel.mineCount)")
+                    if hasFindings { chip(.findings, "Findings · \(findings)") }
+                    if viewModel.doneCommentCount > 0 { chip(.done, "Done · \(viewModel.doneCommentCount)") }
+                    Spacer(minLength: 0)
                 }
             }
-            if listed.isEmpty {
-                Text(viewModel.reviewComments.isEmpty
-                    ? "Select lines by their numbers, then Comment (\(Shortcut.commentLines.keys)). Comments are private drafts: nothing is posted."
-                    : "Every comment is done.")
+            if items.isEmpty {
+                Text(empty)
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(listed) { one in
-                        Button { Task { await viewModel.show(one.comment) } } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: one.comment.done ? "checkmark" : "lock")
-                                        .font(.system(size: 10))
-                                    Text(one.label)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 4)
-                                    Text(one.comment.done ? "done" : one.reachable ? "draft" : "not in this range")
-                                        .font(Metrics.caption)
-                                }
-                                .foregroundStyle(Theme.Surfaces.textSecondary)
-                                Text(CommentCard.rendered(one.comment.text))
-                                    .font(Metrics.callout)
-                                    .foregroundStyle(Theme.Surfaces.text)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!one.reachable)
-                        .opacity(one.reachable ? 1 : 0.6)
-                        .help(one.reachable ? "Go to this comment" : "Its file does not change in the range on screen")
+                    ForEach(items) { item in
+                        row(item)
                     }
                 }
                 .background(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).fill(Theme.Surfaces.pane))
                 .overlay(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).stroke(Theme.Surfaces.hairline))
             }
         }
+    }
+
+    private var empty: String {
+        switch viewModel.itemFilter {
+        case .findings: "No finding waits for you."
+        case .done: "No comment is marked done."
+        case .all, .mine:
+            viewModel.reviewComments.isEmpty
+                ? "Select lines by their numbers, then Comment (\(Shortcut.commentLines.keys)). Comments are private drafts: nothing is posted."
+                : "Every comment is done."
+        }
+    }
+
+    private func chip(_ filter: ChangesViewModel.ItemFilter, _ title: String) -> some View {
+        let on = viewModel.itemFilter == filter
+        return Button { viewModel.itemFilter = filter } label: {
+            Text(title)
+                .font(Metrics.caption)
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(on ? Theme.Surfaces.text : Theme.Surfaces.textSecondary)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
+                .background(Capsule().fill(on ? Theme.Interaction.selection : Color.clear))
+                .overlay(Capsule().stroke(Theme.Surfaces.controlBorder))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func row(_ item: ChangesViewModel.ReviewItem) -> some View {
+        Button { Task { await viewModel.show(item) } } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    switch item.kind {
+                    case .comment(let comment):
+                        Image(systemName: comment.done ? "checkmark" : "lock").font(.system(size: 10))
+                    case .finding(let finding):
+                        Image(systemName: "sparkle")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.Provenance.agent)
+                        SeverityBadge(severity: finding.severity)
+                    }
+                    Text(item.label)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(item.state).font(Metrics.caption).lineLimit(1).fixedSize()
+                }
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+                Text(CommentCard.rendered(item.text))
+                    .font(Metrics.callout)
+                    .foregroundStyle(Theme.Surfaces.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(item.id == viewModel.itemShown ? Theme.Interaction.selection.opacity(0.5) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!item.reachable)
+        .opacity(item.reachable ? 1 : 0.6)
+        .help(item.reachable ? "Go to it in the code" : "Its file does not change in the range on screen")
     }
 }
 

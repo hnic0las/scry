@@ -3,11 +3,13 @@
 //! and the few methods a server offering tools answers. Moving to an SDK
 //! later replaces this module only; the tools stay plain functions.
 
+use scry_core::agent_review;
 use scry_core::git::GitCli;
 use serde_json::{Value, json};
 
 use scry_core::resolution::CandidateKind;
 
+use crate::branch_review::{self, Proposed};
 use crate::tools::{self, Resolution, Resolve, Tools};
 
 /// The protocol versions this server speaks, newest first: it uses
@@ -21,7 +23,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 /// What the server tells the agent about itself when it connects.
-const INSTRUCTIONS: &str = "Scry's view of the merge, rebase, cherry-pick or revert in progress in this repository: start with overview, then conflicts(path), then conflict(path, id), and resolve(path, id, ...) to write a conflict's resolution with a reason. When git scry wait prints \"Scry asks: explain <path> <id>\", read that conflict and answer with explain(path, id, text), or explain(path, id, text, failed: true) saying why you could not. When the id starts with L, the ask is about lines the user selected in Scry's Changes window, with or without an operation in progress: read them with lines(path, id) and answer with explain the same way. When it prints \"Scry asks: resolve <path> <id>\", read that conflict and propose a resolution with suggest(path, id, pick or text, reason): nothing is written, the user accepts it in Scry or not; or suggest(path, id, reason, failed: true) saying why you could not. Conflict ids come from the content: they survive other conflicts being resolved. Prefer picking a candidate to writing text. Never stage, commit or continue the operation: the user reviews each resolution in Scry first.";
+const INSTRUCTIONS: &str = "Scry's view of the merge, rebase, cherry-pick or revert in progress in this repository: start with overview, then conflicts(path), then conflict(path, id), and resolve(path, id, ...) to write a conflict's resolution with a reason. When git scry wait prints \"Scry asks: explain <path> <id>\", read that conflict and answer with explain(path, id, text), or explain(path, id, text, failed: true) saying why you could not. When the id starts with L, the ask is about lines the user selected in Scry's Changes window, with or without an operation in progress: read them with lines(path, id) and answer with explain the same way. When it prints \"Scry asks: resolve <path> <id>\", read that conflict and propose a resolution with suggest(path, id, pick or text, reason): nothing is written, the user accepts it in Scry or not; or suggest(path, id, reason, failed: true) saying why you could not. When it prints \"Scry asks: review <branches> <id>\" (an id starting with R), the user asked for a review of a range of a branch, with or without an operation in progress: read it with review(id), each file's change with review_file(id, path), and answer once with findings(id, findings); each finding is a proposal the user keeps or dismisses in Scry, and nothing is posted. Conflict ids come from the content: they survive other conflicts being resolved. Prefer picking a candidate to writing text. Never stage, commit or continue the operation: the user reviews each resolution in Scry first.";
 
 /// The candidates `resolve` can pick, as their ids.
 fn picks() -> Vec<&'static str> {
@@ -130,11 +132,28 @@ impl Server {
                 let by = self.client.as_deref().unwrap_or("an MCP client");
                 self.tools.suggest(&path, &id, suggestion, by)
             }),
+            "review" => text(&arguments, "id").and_then(|id| self.tools.review(&id)),
+            "review_file" => text(&arguments, "id").and_then(|id| {
+                let path = text(&arguments, "path")?;
+                let whole = match arguments.get("whole") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(whole)) => *whole,
+                    Some(other) => {
+                        return Err(format!("whole must be true or false, not {other}."));
+                    }
+                };
+                self.tools.review_file(&id, &path, whole)
+            }),
+            "findings" => text(&arguments, "id").and_then(|id| {
+                let (proposed, summary, failed) = findings(&arguments)?;
+                let by = self.client.as_deref().unwrap_or("an MCP client");
+                self.tools.findings(&id, proposed, &summary, failed, by)
+            }),
             _ => {
                 return Err((
                     INVALID_PARAMS,
                     format!(
-                        "Unknown tool {name}: the tools are overview, conflicts, conflict, lines, resolve, explain and suggest"
+                        "Unknown tool {name}: the tools are overview, conflicts, conflict, lines, resolve, explain, suggest, review, review_file and findings"
                     ),
                 ));
             }
@@ -172,6 +191,10 @@ fn definitions() -> Value {
     let path = json!({
         "type": "string",
         "description": "The file's path from the repository root, as overview lists it.",
+    });
+    let review_id = json!({
+        "type": "string",
+        "description": "The ask's id, as git scry wait printed it (R1a2b3c4d).",
     });
     json!([
         {
@@ -366,6 +389,105 @@ fn definitions() -> Value {
                 "openWorldHint": false,
             },
         },
+        {
+            "name": "review",
+            "title": "A review asked in Scry",
+            "description": "The review the user asked for in Scry (git scry wait prints \"Scry asks: review <branches> <id>\"): the branch, its base, the range, its commits with their messages, the files it changes, with those Scry counts as noise, and the project's instructions that bear on them. Works with no merge in progress. Then read files with review_file and answer with findings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": review_id },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "review_file",
+            "title": "One file of a review",
+            "description": "The change of one file in the review the user asked for, each line numbered as findings name it, with unchanged lines around each change.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": review_id,
+                    "path": {
+                        "type": "string",
+                        "description": "The file's path from the repository root, as review lists it.",
+                    },
+                    "whole": {
+                        "type": "boolean",
+                        "description": "true for every line of the file as the range leaves it, changes marked, instead of the changes with a few lines around: what the change sits in.",
+                    },
+                },
+                "required": ["id", "path"],
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "findings",
+            "title": "Answer a review",
+            "description": "Answers the review the user asked for in Scry, once, with everything found: Scry shows each finding under its lines as a proposal, and the user keeps it as a private comment or dismisses it. Nothing is posted anywhere and no file is written. The answer closes the ask: give all findings in one call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": review_id,
+                    "findings": {
+                        "type": "array",
+                        "maxItems": agent_review::MAX_FINDINGS,
+                        "description": "What a careful reviewer would raise, most files first; empty when nothing is worth raising.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {
+                                    "type": "string",
+                                    "description": "A file the review changes, as review lists it.",
+                                },
+                                "line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "The first line it is about, by review_file's numbers.",
+                                },
+                                "end_line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "The last line, when it is about several.",
+                                },
+                                "severity": {
+                                    "type": "string",
+                                    "enum": ["high", "medium", "low"],
+                                    "description": "high: a bug, a loss of data or a security problem that will happen; medium: likely wrong or risky; low: worth a look.",
+                                },
+                                "text": {
+                                    "type": "string",
+                                    "minLength": branch_review::FINDING_LENGTH.start(),
+                                    "maxLength": branch_review::FINDING_LENGTH.end(),
+                                    "description": "For the user, in Markdown: what is wrong, when it happens, and what to do, in 1 to 4 sentences.",
+                                },
+                            },
+                            "required": ["path", "line", "severity", "text"],
+                            "additionalProperties": false,
+                        },
+                    },
+                    "summary": {
+                        "type": "string",
+                        "maxLength": branch_review::MAX_SUMMARY,
+                        "description": "One or two sentences on the whole change, or nothing; with failed, why you could not review.",
+                    },
+                    "failed": {
+                        "type": "boolean",
+                        "description": "true when you could not review (the range could not be read), with summary and no findings: Scry shows summary as the problem you met.",
+                    },
+                },
+                "required": ["id", "findings"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        },
     ])
 }
 
@@ -452,6 +574,70 @@ fn explanation(arguments: &Value) -> Result<(String, bool), String> {
         ));
     }
     Ok((text, failed))
+}
+
+/// `findings`' arguments: the findings, what is said of the whole change,
+/// and whether that says why there is no review.
+fn findings(arguments: &Value) -> Result<(Vec<Proposed>, String, bool), String> {
+    let failed = match arguments.get("failed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(failed)) => *failed,
+        Some(other) => return Err(format!("failed must be true or false, not {other}.")),
+    };
+    let summary = match arguments.get("summary") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(summary)) => summary.clone(),
+        Some(other) => return Err(format!("summary must be a string, not {other}.")),
+    };
+    if summary.chars().count() > branch_review::MAX_SUMMARY {
+        return Err(format!(
+            "summary has {} characters: give {} at most.",
+            summary.chars().count(),
+            branch_review::MAX_SUMMARY
+        ));
+    }
+    let listed = match arguments.get("findings") {
+        Some(Value::Array(listed)) => listed,
+        _ => {
+            return Err(String::from(
+                "Missing findings: a list is required, empty when nothing is worth raising.",
+            ));
+        }
+    };
+    let mut proposed = Vec::new();
+    for (at, one) in listed.iter().enumerate() {
+        let wrong = |why: String| format!("finding {}: {why}", at + 1);
+        let Some(fields) = one.as_object() else {
+            return Err(wrong(String::from("an object is required.")));
+        };
+        const KNOWN: [&str; 5] = ["path", "line", "end_line", "severity", "text"];
+        if let Some(unknown) = fields.keys().find(|key| !KNOWN.contains(&key.as_str())) {
+            return Err(wrong(format!(
+                "no field {unknown}. Its fields: {}.",
+                KNOWN.join(", ")
+            )));
+        }
+        let line = |name: &str| -> Result<Option<usize>, String> {
+            match one.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|line| usize::try_from(line).ok())
+                    .filter(|line| *line > 0)
+                    .map(Some)
+                    .ok_or_else(|| wrong(format!("{name} is a line number, from 1."))),
+            }
+        };
+        proposed.push(Proposed {
+            path: text(one, "path").map_err(wrong)?,
+            line: line("line")?
+                .ok_or_else(|| wrong(String::from("Missing line: a line number is required.")))?,
+            end_line: line("end_line")?,
+            severity: text(one, "severity").map_err(wrong)?,
+            text: text(one, "text").map_err(wrong)?,
+        });
+    }
+    Ok((proposed, summary, failed))
 }
 
 /// `suggest`'s resolution (`resolve`'s arguments without `replace`), or

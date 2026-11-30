@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::agent_review::ReviewStore;
 use crate::git::{Git, GitError};
 use crate::line_asks::LineStore;
 use crate::records::{Ask, AskKind, OpenAsk, Store};
@@ -62,12 +63,27 @@ pub struct Watch {
     reviews: PathBuf,
     /// The asks about lines of the Changes window.
     lines: LineStore,
+    /// The reviews of a branch asked of the agent.
+    reviews_asked: ReviewStore,
     seen: Option<Signature>,
     /// The asks already printed, by stop folder, file, kind, conflict and
     /// time: the same ask is printed once, an ask made again is printed
     /// again.
     printed: BTreeSet<(PathBuf, String, &'static str, String, u64)>,
+    /// The folder of the presence files, and of the claims.
+    watchers: PathBuf,
+    claims: PathBuf,
+    /// This watcher's presence id, when it claims the asks it prints.
+    id: Option<String>,
+    /// The asks another watcher claimed, with who: taken over when that
+    /// watcher is gone.
+    deferred: Vec<String>,
 }
+
+/// How long a claim is kept after its ask is no longer open, and how
+/// long one just made may read as empty.
+const CLAIM_KEPT: Duration = Duration::from_secs(60);
+const CLAIM_BEING_WRITTEN: Duration = Duration::from_secs(5);
 
 impl Watch {
     /// Watches the asks of the repository whose git folder is `git_dir`.
@@ -75,32 +91,55 @@ impl Watch {
         Watch {
             reviews: git_dir.join("scry").join("review"),
             lines: LineStore::new(git_dir),
+            reviews_asked: ReviewStore::new(git_dir),
             seen: None,
             printed: BTreeSet::new(),
+            watchers: watchers(git_dir),
+            claims: git_dir.join("scry").join("claims"),
+            id: None,
+            deferred: Vec::new(),
         }
+    }
+
+    /// The same watch, which claims each ask before returning it, as the
+    /// watcher whose presence id is `id`: with several Claude Code
+    /// sessions watching one repository, an ask is returned to one of
+    /// them only. An ask claimed by a watcher that is gone is taken over.
+    pub fn claiming(mut self, id: &str) -> Watch {
+        self.id = Some(id.to_string());
+        self
     }
 
     /// The asks of the stop `git` is at that this watch has not returned
     /// yet, oldest first; the first call returns the ones already waiting.
     pub fn poll(&mut self, git: &dyn Git) -> Result<Vec<OpenAsk>, GitError> {
         let signature = self.signature();
-        if self.seen.as_ref() == Some(&signature) {
+        // An ask left to a watcher that is gone since is read again.
+        let orphaned = self
+            .deferred
+            .iter()
+            .any(|claimer| !alive(&self.watchers, claimer));
+        if self.seen.as_ref() == Some(&signature) && !orphaned {
             return Ok(Vec::new());
         }
-        // Whether asks were made about lines (`true`) or about conflicts.
-        let any_ask = |of_lines: bool| {
+        // Whether asks were made in `folder`; `None` for the stops'.
+        let any_ask = |folder: Option<&Path>| {
             signature.iter().any(|(file, _, _)| {
-                (file.parent() == Some(self.lines.folder())) == of_lines
-                    && file
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("asks-"))
+                let apart = [self.lines.folder(), self.reviews_asked.folder()];
+                let here = match folder {
+                    Some(folder) => file.parent() == Some(folder),
+                    None => !file.parent().is_some_and(|parent| apart.contains(&parent)),
+                };
+                here && file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("asks-"))
             })
         };
         let mut open = Vec::new();
         // The stop is read (three `git` runs) only when a conflict was
         // asked about.
-        if any_ask(false) {
+        if any_ask(None) {
             let store = Store::open(git)?;
             let folder = store.folder().to_path_buf();
             open.extend(
@@ -110,7 +149,26 @@ impl Watch {
                     .map(|open| (folder.clone(), open)),
             );
         }
-        if any_ask(true) {
+        if any_ask(Some(self.reviews_asked.folder())) {
+            // A review of a branch: its file is the review's two
+            // branches, its id starts with R.
+            let folder = self.reviews_asked.folder().to_path_buf();
+            open.extend(
+                self.reviews_asked
+                    .open_asks()
+                    .into_iter()
+                    .map(|(review, ask)| {
+                        let ask = Ask {
+                            conflict: ask.id,
+                            kind: AskKind::Review,
+                            at: ask.at,
+                            edited: None,
+                        };
+                        (folder.clone(), OpenAsk { path: review, ask })
+                    }),
+            );
+        }
+        if any_ask(Some(self.lines.folder())) {
             // Lines of the Changes window: an Explain like the others,
             // told apart by its id.
             let folder = self.lines.folder().to_path_buf();
@@ -126,19 +184,93 @@ impl Watch {
         }
         self.seen = Some(signature);
         open.sort_by(|a, b| (a.1.ask.at, &a.1.path).cmp(&(b.1.ask.at, &b.1.path)));
-        Ok(open
-            .into_iter()
-            .filter(|(folder, open)| {
-                self.printed.insert((
-                    folder.clone(),
-                    open.path.clone(),
-                    open.ask.kind.word(),
-                    open.ask.conflict.clone(),
-                    open.ask.at,
-                ))
-            })
-            .map(|(_, open)| open)
-            .collect())
+        self.deferred.clear();
+        let mut new = Vec::new();
+        let mut claimed = BTreeSet::new();
+        for (folder, open) in open {
+            let key = (
+                folder,
+                open.path.clone(),
+                open.ask.kind.word(),
+                open.ask.conflict.clone(),
+                open.ask.at,
+            );
+            let name = claim_name(&key);
+            claimed.insert(name.clone());
+            if self.printed.contains(&key) || !self.claim(&name) {
+                continue;
+            }
+            self.printed.insert(key);
+            new.push(open);
+        }
+        self.forget_claims(&claimed);
+        Ok(new)
+    }
+
+    /// Whether the ask whose claim is `name` is this watcher's to return:
+    /// always when it does not claim; else when it claims it first, or
+    /// after a watcher that is gone.
+    fn claim(&mut self, name: &str) -> bool {
+        let Some(id) = self.id.clone() else {
+            return true;
+        };
+        let file = self.claims.join(name);
+        let make = || -> bool {
+            fs::create_dir_all(&self.claims).is_ok()
+                && fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file)
+                    .and_then(|mut made| io::Write::write_all(&mut made, id.as_bytes()))
+                    .is_ok()
+        };
+        if make() {
+            return true;
+        }
+        let claimer = fs::read_to_string(&file).unwrap_or_default();
+        let claimer = claimer.trim();
+        if claimer == id {
+            return true;
+        }
+        // A claim just made may not say whose it is yet.
+        let young = claimer.is_empty()
+            && fs::metadata(&file)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|made| made.elapsed().is_ok_and(|age| age < CLAIM_BEING_WRITTEN));
+        if young || alive(&self.watchers, claimer) {
+            self.deferred.push(claimer.to_string());
+            return false;
+        }
+        // Its watcher is gone. Renaming takes the claim from one watcher
+        // only, when several see it gone together.
+        let taken = self.claims.join(format!("{name}.taken-{id}"));
+        if fs::rename(&file, &taken).is_ok() {
+            let _ = fs::remove_file(&taken);
+            if make() {
+                return true;
+            }
+        }
+        let claimer = fs::read_to_string(&file).unwrap_or_default();
+        self.deferred.push(claimer.trim().to_string());
+        false
+    }
+
+    /// Removes the claims of asks no longer open, once old enough that
+    /// no watcher is about to read the ask they are for.
+    fn forget_claims(&self, open: &BTreeSet<String>) {
+        if self.id.is_none() {
+            return;
+        }
+        for entry in fs::read_dir(&self.claims).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|made| made.elapsed().is_ok_and(|age| age > CLAIM_KEPT));
+            if old && !open.contains(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Every asks and answers file of every stop and of the lines, with
@@ -149,7 +281,10 @@ impl Watch {
             .flatten()
             .filter_map(|stop| Some(stop.ok()?.path()));
         stops
-            .chain([self.lines.folder().to_path_buf()])
+            .chain([
+                self.lines.folder().to_path_buf(),
+                self.reviews_asked.folder().to_path_buf(),
+            ])
             .filter_map(|folder| fs::read_dir(folder).ok())
             .flatten()
             .filter_map(|entry| {
@@ -162,6 +297,34 @@ impl Watch {
                 Some((entry.path(), metadata.modified().ok(), metadata.len()))
             })
             .collect()
+    }
+}
+
+/// The name of the claim of one ask: asked again, it is another ask.
+fn claim_name(key: &(PathBuf, String, &'static str, String, u64)) -> String {
+    let seed = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        key.0.display(),
+        key.1,
+        key.2,
+        key.3,
+        key.4
+    );
+    format!("{:016x}", crate::diff::fnv(seed.as_bytes()))
+}
+
+/// Whether the watcher `id` still runs: its presence file is there and
+/// held, or beat lately when the lock cannot be tried.
+fn alive(watchers: &Path, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let path = watchers.join(id);
+    match held(&path) {
+        Some(held) => held,
+        None => fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|beat| beat.elapsed().is_ok_and(|since| since <= GONE_AFTER)),
     }
 }
 
@@ -467,5 +630,102 @@ mod tests {
         let lines: Vec<String> = watch.poll(&git).unwrap().iter().map(line).collect();
         assert_eq!(lines, ["Scry asks: explain \"src/a b.rs\" L0000abcd"]);
         assert!(watch.poll(&git).unwrap().is_empty());
+    }
+
+    /// A review asked of the agent is printed with the review's two
+    /// branches and its id, once, and no longer once answered.
+    #[test]
+    fn a_review_asked_of_the_agent_is_printed() {
+        use crate::agent_review::{ReviewAnswer, ReviewAsk, ReviewStore};
+        let repo = tempfile::tempdir().unwrap();
+        let git = crate::git::GitCli::new(repo.path().to_path_buf());
+        git.run(&["init", "--quiet"]).unwrap();
+        let git_dir = git_dir(&git).unwrap();
+        let store = ReviewStore::new(&git_dir);
+        let mut watch = Watch::new(&git_dir);
+        assert!(watch.poll(&git).unwrap().is_empty());
+
+        let ask = ReviewAsk {
+            id: String::from("R1a2b3c4d"),
+            branch: String::from("feature/topic"),
+            base: String::from("main"),
+            range: String::from("All changes"),
+            old: String::from("aaa"),
+            new: String::from("bbb"),
+            tip: String::from("bbb"),
+            merge_base: String::from("aaa"),
+            at: 10,
+        };
+        store.ask("main...feature/topic", ask.clone()).unwrap();
+        let open = watch.poll(&git).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            line(&open[0]),
+            "Scry asks: review main...feature/topic R1a2b3c4d"
+        );
+        assert!(watch.poll(&git).unwrap().is_empty());
+
+        store
+            .give(
+                "main...feature/topic",
+                &ReviewAnswer {
+                    id: ask.id.clone(),
+                    by: String::from("claude-code 2.1.330"),
+                    at: 20,
+                    range: ask.range.clone(),
+                    tip: ask.tip.clone(),
+                    merge_base: ask.merge_base.clone(),
+                    text: String::new(),
+                    failed: false,
+                    findings: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(Watch::new(&git_dir).poll(&git).unwrap().is_empty());
+    }
+
+    /// With two sessions watching, an ask is returned to one of them;
+    /// when that one is gone before the answer, the other takes it; an
+    /// ask made again is a new one to claim.
+    #[test]
+    fn an_ask_is_returned_to_one_watcher_only() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = crate::git::GitCli::new(repo.path().to_path_buf());
+        git.run(&["init", "--quiet"]).unwrap();
+        let git_dir = git_dir(&git).unwrap();
+        let ask = |at: u64| crate::line_asks::LineAsk {
+            id: String::from("L0000abcd"),
+            first: 1,
+            last: 1,
+            lines: vec![String::from("a")],
+            what: String::new(),
+            excerpt: String::new(),
+            target: crate::file_blame::Target::WorkingCopy,
+            at,
+        };
+        let store = LineStore::new(&git_dir);
+        let first_here = Presence::start(&git_dir, "1").unwrap();
+        let _second_here = Presence::start(&git_dir, "2").unwrap();
+        let mut first = Watch::new(&git_dir).claiming("1");
+        let mut second = Watch::new(&git_dir).claiming("2");
+
+        store.ask("a.rs", ask(5), &[]).unwrap();
+        assert_eq!(first.poll(&git).unwrap().len(), 1);
+        assert!(second.poll(&git).unwrap().is_empty());
+        assert!(second.poll(&git).unwrap().is_empty());
+        assert!(first.poll(&git).unwrap().is_empty());
+
+        // The first session closes before answering: the second takes
+        // the ask, once.
+        drop(first_here);
+        assert_eq!(second.poll(&git).unwrap().len(), 1);
+        assert!(second.poll(&git).unwrap().is_empty());
+
+        // Asked again: the second, alone, has it.
+        store.ask("a.rs", ask(9), &[]).unwrap();
+        assert_eq!(second.poll(&git).unwrap().len(), 1);
+
+        // A watch that does not claim returns every ask, as before.
+        assert_eq!(Watch::new(&git_dir).poll(&git).unwrap().len(), 1);
     }
 }

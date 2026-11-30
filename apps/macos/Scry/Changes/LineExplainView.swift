@@ -192,6 +192,10 @@ struct ChangesInspector: View {
                             cancel: {}, toggleExpanded: {}, about: .lines
                         )
                     }
+                    if let state = viewModel.reviewState {
+                        AgentReviewBlock(viewModel: viewModel, state: state)
+                            .padding(.top, 6)
+                    }
                     if viewModel.keepsComments {
                         CommentsSection(viewModel: viewModel)
                             .padding(.top, 6)

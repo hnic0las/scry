@@ -500,6 +500,144 @@ mod tests {
         assert!(plain.add_comment(0, false, 1, 1, "x".into()).is_err());
     }
 
+    /// The agent's review of a range: asked, answered from outside,
+    /// its findings placed in each range, kept as a comment or
+    /// dismissed, and stale once the branch moved.
+    #[test]
+    fn the_agent_s_findings_are_kept_or_dismissed() {
+        use crate::{FindingSeverity, FindingState};
+        use scry_core::agent_review::{Finding, ReviewAnswer, ReviewStore, Severity};
+        use scry_core::comments::Side;
+
+        let dir = repository();
+        let path = dir.path().display().to_string();
+        let review = BranchReview::open(path.clone(), "feature".into(), "main".into()).unwrap();
+        let all = review.changes(BranchRange::All);
+        all.files().unwrap();
+        let state = all.agent_review();
+        assert!(state.available && !state.watching);
+        assert!(state.asked_at.is_none() && state.answer.is_none());
+
+        let id = all.ask_review("All changes".into()).unwrap();
+        assert!(id.starts_with('R'), "{id}");
+        let state = all.agent_review();
+        assert!(state.asked_at.is_some());
+        assert_eq!(state.asked_range.as_deref(), Some("All changes"));
+
+        let store = ReviewStore::new(&dir.path().join(".git"));
+        let ask = store.open_ask(&id).unwrap().1;
+        assert_eq!(
+            (ask.branch.as_str(), ask.base.as_str()),
+            ("feature", "main")
+        );
+        assert_eq!(ask.old.len(), 40);
+        assert_eq!(ask.new, ask.tip);
+        let found = [
+            Finding::new(
+                "a.txt",
+                Side::New,
+                3,
+                vec!["THREE".into()],
+                Severity::High,
+                "Why shout?",
+            ),
+            Finding::new(
+                "a.txt",
+                Side::New,
+                1,
+                vec!["one".into()],
+                Severity::Low,
+                "One what?",
+            ),
+        ];
+        store
+            .give(
+                "main...feature",
+                &ReviewAnswer {
+                    id: id.clone(),
+                    by: String::from("claude-code 2.1.330"),
+                    at: 50,
+                    range: ask.range.clone(),
+                    tip: ask.tip.clone(),
+                    merge_base: ask.merge_base.clone(),
+                    text: String::new(),
+                    failed: false,
+                    findings: found.to_vec(),
+                },
+            )
+            .unwrap();
+
+        let state = all.agent_review();
+        assert!(state.asked_at.is_none());
+        let answer = state.answer.unwrap();
+        assert_eq!(
+            (answer.by.as_str(), answer.by_name.as_str()),
+            ("claude-code 2.1.330", "Claude Code")
+        );
+        assert!(!answer.stale && !answer.failed);
+        assert_eq!(state.findings.len(), 2);
+        assert_eq!(state.findings[0].severity, FindingSeverity::High);
+        assert!(
+            state
+                .findings
+                .iter()
+                .all(|one| one.state == FindingState::Pending)
+        );
+        let placed = all.file_findings(0);
+        assert_eq!((placed[0].first, placed[0].outdated), (3, false));
+
+        // In the first commit the line is not shouted yet: outdated.
+        let first = review.changes(BranchRange::Commit { at: 0 });
+        first.files().unwrap();
+        let placed = first.file_findings(0);
+        assert_eq!((placed[0].first, placed[0].outdated), (3, true));
+        assert_eq!((placed[1].first, placed[1].outdated), (1, false));
+
+        // Kept: a comment of the user's, from the agent; twice is once.
+        let comment = first.keep_finding(found[0].id.clone()).unwrap();
+        assert_eq!(first.keep_finding(found[0].id.clone()).unwrap(), comment);
+        let comments = all.review_comments();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].text, "Why shout?");
+        assert_eq!(comments[0].from.as_deref(), Some("claude-code 2.1.330"));
+        all.dismiss_findings(vec![found[1].id.clone()]).unwrap();
+        let states: Vec<FindingState> = all
+            .agent_review()
+            .findings
+            .iter()
+            .map(|one| one.state)
+            .collect();
+        assert_eq!(states, [FindingState::Kept, FindingState::Dismissed]);
+        all.restore_finding(found[1].id.clone()).unwrap();
+        assert_eq!(all.agent_review().findings[1].state, FindingState::Pending);
+        assert!(all.keep_finding("F00000000".into()).is_err());
+
+        // Asked again and taken back: the answer stays.
+        all.ask_review("All changes".into()).unwrap();
+        assert!(all.agent_review().asked_at.is_some());
+        all.cancel_review().unwrap();
+        let state = all.agent_review();
+        assert!(state.asked_at.is_none() && state.answer.is_some());
+
+        // The branch moves: the review is about an earlier one.
+        fs::write(dir.path().join("a.txt"), "one\ntwo\nTHREE\nfour\n").unwrap();
+        git(dir.path(), &["commit", "--quiet", "-am", "add four"]);
+        let moved = BranchReview::open(path.clone(), "feature".into(), "main".into()).unwrap();
+        assert!(
+            moved
+                .changes(BranchRange::All)
+                .agent_review()
+                .answer
+                .unwrap()
+                .stale
+        );
+
+        // Outside a review there is nothing to ask.
+        let plain = ChangeSet::open(path, false, None, Vec::new()).unwrap();
+        assert!(!plain.agent_review().available);
+        assert!(plain.ask_review("All changes".into()).is_err());
+    }
+
     #[test]
     fn viewing_a_commit_s_files_fills_its_ring() {
         let dir = repository();

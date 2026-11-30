@@ -18,6 +18,7 @@ extension Shortcut {
         case .rightArrow: .rightArrow
         case .return: .return
         case .escape: .escape
+        case .delete: .delete
         }
     }
 

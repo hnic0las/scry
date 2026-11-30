@@ -31,15 +31,20 @@ pub const MARKETPLACE_SOURCE: &str = "hnic0las/scry";
 /// plugin's.
 pub const OLD_SERVER: &str = "scry";
 
-/// The plugin's tools allowed without asking: the three that read, and
-/// `explain` and `suggest`, which write only Scry's answers under the git
-/// folder. `resolve`, which writes the user's files, still asks.
-pub const ALLOWED_TOOLS: [&str; 5] = [
+/// The plugin's tools allowed without asking: those that read, and
+/// `explain`, `suggest` and `findings`, which write only Scry's answers
+/// under the git folder. `resolve`, which writes the user's files, still
+/// asks.
+pub const ALLOWED_TOOLS: [&str; 9] = [
     "mcp__plugin_git-scry_scry__overview",
     "mcp__plugin_git-scry_scry__conflicts",
     "mcp__plugin_git-scry_scry__conflict",
     "mcp__plugin_git-scry_scry__explain",
     "mcp__plugin_git-scry_scry__suggest",
+    "mcp__plugin_git-scry_scry__lines",
+    "mcp__plugin_git-scry_scry__review",
+    "mcp__plugin_git-scry_scry__review_file",
+    "mcp__plugin_git-scry_scry__findings",
 ];
 
 /// Rules that allow every tool of the plugin's server, which the user may
@@ -501,7 +506,11 @@ mod tests {
                 "mcp__plugin_git-scry_scry__overview",
                 "mcp__plugin_git-scry_scry__conflicts",
                 "mcp__plugin_git-scry_scry__explain",
-                "mcp__plugin_git-scry_scry__suggest"
+                "mcp__plugin_git-scry_scry__suggest",
+                "mcp__plugin_git-scry_scry__lines",
+                "mcp__plugin_git-scry_scry__review",
+                "mcp__plugin_git-scry_scry__review_file",
+                "mcp__plugin_git-scry_scry__findings"
             ])
         );
         assert_eq!(value["permissions"]["deny"], serde_json::json!([]));
