@@ -195,6 +195,15 @@ extension Shortcut {
         id: "explainLines", title: "Explain the selected lines", section: .changes, key: .character("e"),
         modifiers: [.control, .command], note: "Click line numbers to select; asks Claude Code", hint: "Explain"
     )
+    static let commentLines = Shortcut(
+        id: "commentLines", title: "Comment the selected lines", section: .changes, key: .character("c"),
+        modifiers: [.option, .command], note: "In a review: a private draft, kept on this Mac", hint: "Comment"
+    )
+    static let markCommentDone = Shortcut(
+        id: "markCommentDone", title: "Mark the comment done", section: .changes, key: .character("r"),
+        modifiers: [.option, .command], note: "The comment on the selected lines, or the file's only one",
+        hint: "Done"
+    )
     static let history = Shortcut(
         id: "history", title: "History of the file", section: .changes, key: .character("y"),
         modifiers: [.command], note: "Again for the changed files", hint: "History"
@@ -284,7 +293,7 @@ extension Shortcut {
         applyEdit, cancelEdit,
         openFile, refresh, continueOperation,
         previousChange, nextChange, previousFile, nextFile, changesLayout, viewed, refreshChanges,
-        blame, explainLines, history, olderPoint, newerPoint, pinPoint, filterFiles, hideNoise, reviewRange,
+        blame, explainLines, commentLines, markCommentDone, history, olderPoint, newerPoint, pinPoint, filterFiles, hideNoise, reviewRange,
         goBack, goForward,
         openRepository, openConflictedFile, reviewBranch, keyboardShortcuts,
         confirmSheet, cancelSheet,

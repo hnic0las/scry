@@ -449,6 +449,57 @@ mod tests {
         );
     }
 
+    /// A comment written in one commit is kept for the review: it shows
+    /// on its lines there, is outdated in a range where they changed,
+    /// and is edited, marked done and deleted from any range.
+    #[test]
+    fn a_comment_is_kept_for_the_review_and_follows_its_lines() {
+        let dir = repository();
+        let path = dir.path().display().to_string();
+        let review = BranchReview::open(path.clone(), "feature".into(), "main".into()).unwrap();
+        let first = review.changes(BranchRange::Commit { at: 0 });
+        assert!(first.keeps_comments());
+        first.files().unwrap();
+        assert!(first.file_comments(0).is_empty());
+        // Nothing to write on, or nothing written.
+        assert!(first.add_comment(0, false, 3, 4, "Why?".into()).is_err());
+        assert!(first.add_comment(0, false, 3, 3, "  ".into()).is_err());
+
+        let id = first
+            .add_comment(0, false, 3, 3, "Why three?".into())
+            .unwrap();
+        let placed = first.file_comments(0);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].comment.on, ["three"]);
+        assert_eq!(
+            (placed[0].first, placed[0].last, placed[0].outdated),
+            (3, 3, false)
+        );
+
+        // The last commit shouts the line: the comment is outdated in
+        // all changes, and stays where its line was.
+        let all = review.changes(BranchRange::All);
+        all.files().unwrap();
+        let placed = all.file_comments(0);
+        assert_eq!((placed[0].first, placed[0].outdated), (3, true));
+        assert_eq!(all.review_comments().len(), 1);
+
+        all.edit_comment(id.clone(), "Why not four?".into())
+            .unwrap();
+        all.set_comment_done(id.clone(), true).unwrap();
+        let read = first.review_comments();
+        assert_eq!(read[0].text, "Why not four?");
+        assert!(read[0].done && read[0].edited.is_some());
+
+        all.delete_comment(id).unwrap();
+        assert!(first.review_comments().is_empty());
+
+        // Outside a review there is nowhere to keep one.
+        let plain = ChangeSet::open(path, false, None, Vec::new()).unwrap();
+        assert!(!plain.keeps_comments());
+        assert!(plain.add_comment(0, false, 1, 1, "x".into()).is_err());
+    }
+
     #[test]
     fn viewing_a_commit_s_files_fills_its_ring() {
         let dir = repository();

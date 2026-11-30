@@ -30,9 +30,11 @@ struct LineSelectGesture: ViewModifier {
                         }
                         .onEnded { _ in lines.model.releaseLine() }
                 )
-                .help("Click to select this line, shift-click or drag for more, then Explain (\(Shortcut.explainLines.keys))")
+                .help(lines.model.canComment
+                    ? "Click to select this line, shift-click or drag for more, then Comment (\(Shortcut.commentLines.keys))"
+                    : "Click to select this line, shift-click or drag for more, then Explain (\(Shortcut.explainLines.keys))")
                 .accessibilityAddTraits(.isButton)
-                .accessibilityHint("Selects the line, to explain it")
+                .accessibilityHint("Selects the line, to comment or explain it")
         } else {
             content
         }
@@ -72,8 +74,14 @@ struct LineMarks: ViewModifier {
                 }
                 .overlay(alignment: .trailing) {
                     if first, let selection {
-                        SelectionBar(count: selection.count) { Task { await lines.model.explainSelection() } }
-                            .padding(.trailing, 10)
+                        SelectionBar(
+                            count: selection.count,
+                            comment: lines.model.canComment && lines.model.composer == nil
+                                ? { lines.model.commentSelection() } : nil,
+                            explain: lines.model.canExplainLines
+                                ? { Task { await lines.model.explainSelection() } } : nil
+                        )
+                        .padding(.trailing, 10)
                     }
                 }
         } else {
@@ -107,23 +115,40 @@ struct ExplainStripMark: View {
 /// "9 lines · Explain ⌃⌘E", at the right of the first selected line.
 struct SelectionBar: View {
     let count: Int
-    let explain: () -> Void
+    /// `nil` outside a review, and while a comment is being written.
+    var comment: (() -> Void)?
+    /// `nil` with Explain off.
+    var explain: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 8) {
             Text(count == 1 ? "1 line" : "\(count) lines")
                 .foregroundStyle(Theme.Surfaces.textSecondary)
                 .monospacedDigit()
-            Button(action: explain) {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkle").foregroundStyle(Theme.Provenance.agent)
-                    Text("Explain").fontWeight(.medium)
-                    Text(Shortcut.explainLines.keys).foregroundStyle(Theme.Surfaces.textSecondary)
+            if let comment {
+                Button(action: comment) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bubble.left").foregroundStyle(Theme.Surfaces.textSecondary)
+                        Text("Comment").fontWeight(.medium)
+                        Text(Shortcut.commentLines.keys).foregroundStyle(Theme.Surfaces.textSecondary)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .help(Shortcut.commentLines.help("Write a private comment on these lines"))
             }
-            .buttonStyle(.plain)
-            .help(Shortcut.explainLines.help("Ask Claude Code what these lines do and why they changed"))
+            if let explain {
+                Button(action: explain) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkle").foregroundStyle(Theme.Provenance.agent)
+                        Text("Explain").fontWeight(.medium)
+                        Text(Shortcut.explainLines.keys).foregroundStyle(Theme.Surfaces.textSecondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(Shortcut.explainLines.help("Ask Claude Code what these lines do and why they changed"))
+            }
         }
         .font(Metrics.caption)
         .padding(.horizontal, 8)
@@ -166,6 +191,10 @@ struct ChangesInspector: View {
                             ask: { Task { await viewModel.explainSelection() } },
                             cancel: {}, toggleExpanded: {}, about: .lines
                         )
+                    }
+                    if viewModel.keepsComments {
+                        CommentsSection(viewModel: viewModel)
+                            .padding(.top, 6)
                     }
                     let explained = viewModel.showsExplainInspector ? viewModel.explainedLines : []
                     if !explained.isEmpty {

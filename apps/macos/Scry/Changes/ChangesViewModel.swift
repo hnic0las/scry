@@ -37,6 +37,17 @@ protocol ChangesSource: Sendable {
     func noiseProposals(path: String) -> NoiseProposals
     func addNoiseRule(pattern: String) throws
     func removeNoiseRule(pattern: String) throws
+    /// Comments can be written on this change: it is a range of a
+    /// branch's review.
+    func keepsComments() -> Bool
+    /// Every comment of the review, in the order they were written.
+    func reviewComments() -> [LineComment]
+    /// The comments on the file at `index`, each where it shows.
+    func fileComments(index: UInt32) -> [PlacedComment]
+    func addComment(index: UInt32, oldSide: Bool, first: UInt32, last: UInt32, text: String) throws -> String
+    func editComment(id: String, text: String) throws
+    func deleteComment(id: String) throws
+    func setCommentDone(id: String, done: Bool) throws
 }
 
 extension ChangesSource {
@@ -52,6 +63,18 @@ extension ChangesSource {
 
     func addNoiseRule(pattern: String) throws {}
     func removeNoiseRule(pattern: String) throws {}
+
+    func keepsComments() -> Bool { false }
+    func reviewComments() -> [LineComment] { [] }
+    func fileComments(index: UInt32) -> [PlacedComment] { [] }
+
+    func addComment(index: UInt32, oldSide: Bool, first: UInt32, last: UInt32, text: String) throws -> String {
+        throw ScryError.Refused(message: "Comments are written in the review of a branch.")
+    }
+
+    func editComment(id: String, text: String) throws {}
+    func deleteComment(id: String) throws {}
+    func setCommentDone(id: String, done: Bool) throws {}
 
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
@@ -364,6 +387,32 @@ final class ChangesViewModel {
 
     static let hidesNoiseKey = "changesHidesNoise"
 
+    /// Comments can be written: the change is a range of a review.
+    private(set) var keepsComments = false
+    /// Every comment of the review, in the order they were written.
+    private(set) var reviewComments: [LineComment] = []
+    /// The comments on the open file, each where it shows.
+    private(set) var fileComments: [PlacedComment] = [] {
+        didSet {
+            commentsUnder = Dictionary(grouping: fileComments) {
+                CommentPlace(oldSide: $0.comment.oldSide, line: Int($0.last))
+            }
+        }
+    }
+    /// The open file's comments by the line they show under.
+    private(set) var commentsUnder: [CommentPlace: [PlacedComment]] = [:]
+    /// The comment being written or edited.
+    var composer: CommentDraft?
+    /// Esc was pressed with text typed: the window asks before dropping it.
+    var asksToDiscardComment = false
+    /// The comment Delete was asked on: the window asks first.
+    var commentToDelete: LineComment?
+    /// The inspector lists the comments marked done too.
+    var showsDoneComments = false
+    private(set) var commentError: String?
+    /// The comment to show once its file is read.
+    @ObservationIgnored private var commentToShow: String?
+
     init(
         source: ChangesSource,
         defaults: UserDefaults = .standard,
@@ -415,14 +464,19 @@ final class ChangesViewModel {
     func load() async {
         let source = source
         do {
-            let (read, rules, keeps) = try await Task.detached {
-                (try source.files(), source.noiseRules(), source.keepsNoiseRules())
+            let (read, rules, keeps, comments) = try await Task.detached {
+                (
+                    try source.files(), source.noiseRules(), source.keepsNoiseRules(),
+                    source.keepsComments() ? source.reviewComments() : nil
+                )
             }.value
             await review?.refreshProgress()
             let files = derive(read)
             self.files = files
             noiseRules = rules
             keepsNoiseRules = keeps
+            keepsComments = comments != nil
+            reviewComments = comments ?? []
             listError = nil
             arrived = [:]
             let kept = selected.flatMap { old in
@@ -509,6 +563,7 @@ final class ChangesViewModel {
         restartBlame()
         // The lines moved under the selection.
         clearSelection()
+        if keepsComments { await readComments(of: file, asked: asked) }
         guard case .text(let new) = result else {
             currentChange = 0
             return
@@ -544,7 +599,13 @@ final class ChangesViewModel {
 
     /// The files to read: all of them, or those that are not hidden as
     /// noise.
-    private var counted: [ChangesFile] { hidesNoise ? files.filter { $0.noise == nil } : files }
+    private var counted: [ChangesFile] { hidesNoise ? files.filter { !isHiddenNoise($0) } : files }
+
+    /// Noise that leaves the list: a file with a comment to deal with
+    /// never does.
+    private func isHiddenNoise(_ file: ChangesFile) -> Bool {
+        file.noise != nil && openComments[file.path] == nil
+    }
 
     var viewedCount: Int { counted.count { $0.viewed == .viewed } }
 
@@ -670,9 +731,9 @@ final class ChangesViewModel {
     }
 
     /// The switch shows where a file is noise or a rule can be written.
-    var offersNoise: Bool { !header.singleFile && (noiseCount > 0 || keepsNoiseRules) }
+    var offersNoise: Bool { !header.singleFile && (files.contains { $0.noise != nil } || keepsNoiseRules) }
 
-    var noiseCount: Int { files.count { $0.noise != nil } }
+    var noiseCount: Int { files.count { isHiddenNoise($0) } }
 
     /// "9 files are noise", "9 hidden"; empty when no file is.
     var noiseSummary: String {
@@ -687,7 +748,7 @@ final class ChangesViewModel {
     /// where rules can be kept, to write one.
     var noiseGroups: [NoiseGroup] {
         guard hidesNoise else { return [] }
-        let hidden = filtered(files.filter { $0.noise != nil })
+        let hidden = filtered(files.filter { isHiddenNoise($0) })
         return Self.noiseCategories.compactMap { category in
             let members = hidden.filter { $0.noise?.category == category }
             guard !members.isEmpty || (category == .rule && keepsNoiseRules) else { return nil }
@@ -708,8 +769,11 @@ final class ChangesViewModel {
 
     /// The second line of a noise file: why it is one.
     func noiseReason(_ file: ChangesFile) -> String? {
-        guard file.viewed != .changedSince else { return nil }
-        return file.noise?.reason
+        guard file.viewed != .changedSince, let reason = file.noise?.reason else { return nil }
+        guard openComments[file.path] != nil else { return reason }
+        // "lock file · kept: it has a comment".
+        let kind = reason.split(separator: ":").first.map(String.init) ?? reason
+        return "\(kind) · kept: it has a comment"
     }
 
     /// "Hide files like this one": only where rules can be kept.
@@ -1128,11 +1192,14 @@ final class ChangesViewModel {
         case stale
     }
 
-    /// Lines can be selected to ask about them: a text file, not the
-    /// copies git difftool hands over, with Explain on in Settings.
-    var canSelectLines: Bool {
+    /// Lines can be asked about: a text file, not the copies git
+    /// difftool hands over, with Explain on in Settings.
+    var canExplainLines: Bool {
         !header.reduced && diff != nil && InspectorViewModel.explainEnabled(in: defaults)
     }
+
+    /// Lines can be selected: to ask about them, or to comment them.
+    var canSelectLines: Bool { canExplainLines || canComment }
 
     /// The lines selected are the old side's: a deleted file has no new
     /// side.
@@ -1199,7 +1266,7 @@ final class ChangesViewModel {
     /// whether a session watches: the window does it every second, since
     /// the agent answers from outside.
     func refreshExplanations() async {
-        guard canSelectLines, let selected else {
+        guard canExplainLines, let selected else {
             explanations = nil
             return
         }
@@ -1214,7 +1281,7 @@ final class ChangesViewModel {
     /// The explanations of the open file, ordered by line; none with
     /// Explain off.
     var explainedLines: [ExplainedLines] {
-        guard canSelectLines, let explanations else { return [] }
+        guard canExplainLines, let explanations else { return [] }
         return explanations.items.map { item in
             ExplainedLines(item: item, state: InspectorViewModel.explain(
                 askedAt: item.askedAt, answer: item.answer, watching: explanations.watching,
@@ -1233,7 +1300,7 @@ final class ChangesViewModel {
     /// status bar; `nil` where lines cannot be asked about, or once
     /// Settings › Agent found Scry's plugin off.
     var watching: Bool? {
-        guard canSelectLines, ClaudeCodePlugin.isOn(in: defaults), let explanations, explanations.available
+        guard canExplainLines, ClaudeCodePlugin.isOn(in: defaults), let explanations, explanations.available
         else { return nil }
         return explanations.watching
     }
@@ -1241,8 +1308,253 @@ final class ChangesViewModel {
     /// The inspector has Explain to show: lines are selected, or the
     /// file has explanations.
     var showsExplainInspector: Bool {
-        guard canSelectLines, let explanations, explanations.available else { return false }
+        guard canExplainLines, let explanations, explanations.available else { return false }
         return selection != nil || !explanations.items.isEmpty
+    }
+
+    // MARK: Comments
+
+    /// A side of the file and one of its lines.
+    struct CommentPlace: Hashable {
+        let oldSide: Bool
+        let line: Int
+    }
+
+    /// A comment being written, or edited when it has an id.
+    struct CommentDraft: Equatable {
+        var id: String?
+        var oldSide: Bool
+        var lines: ClosedRange<Int>
+        var text: String
+        /// What it held when the composer opened: esc asks only when the
+        /// text changed.
+        var start = ""
+    }
+
+    /// What shows under a row of the diff.
+    struct RowCards: Equatable {
+        var comments: [PlacedComment] = []
+        /// The new comment's composer.
+        var composer = false
+        var isEmpty: Bool { comments.isEmpty && !composer }
+    }
+
+    /// Comments can be written on the open file: a text file in a review.
+    var canComment: Bool { keepsComments && diff != nil }
+
+    /// How many comments not done each file has, by path.
+    var openComments: [String: Int] {
+        Dictionary(reviewComments.filter { !$0.done }.map { ($0.path, 1) }, uniquingKeysWith: +)
+    }
+
+    /// What shows under the row `row` of the layout on screen: the
+    /// comments whose last line it holds, and the composer of a new one.
+    func cards(underRow row: Int) -> RowCards? {
+        guard keepsComments, !commentsUnder.isEmpty || composer != nil, let diff else { return nil }
+        let (old, new): (UInt32?, UInt32?)
+        if layout == .unified {
+            guard diff.unified.indices.contains(row) else { return nil }
+            (old, new) = (diff.unified[row].old, diff.unified[row].new)
+        } else {
+            guard diff.rows.indices.contains(row) else { return nil }
+            (old, new) = (diff.rows[row].old, diff.rows[row].new)
+        }
+        var cards = RowCards()
+        for (number, oldSide) in [(old, true), (new, false)] {
+            guard let number else { continue }
+            let place = CommentPlace(oldSide: oldSide, line: Int(number))
+            cards.comments += commentsUnder[place] ?? []
+            if let composer, composer.id == nil, composer.oldSide == oldSide, composer.lines.upperBound == place.line {
+                cards.composer = true
+            }
+        }
+        return cards.isEmpty ? nil : cards
+    }
+
+    /// ⌥⌘C and the Comment button: opens the composer under the
+    /// selected lines.
+    func commentSelection() {
+        guard canComment, let selection, composer == nil else { return }
+        commentError = nil
+        composer = CommentDraft(id: nil, oldSide: selectsOldSide, lines: selection, text: "")
+    }
+
+    /// Edit, on a saved comment: its card becomes the composer.
+    func edit(_ placed: PlacedComment) {
+        guard canComment, composer == nil else { return }
+        commentError = nil
+        composer = CommentDraft(
+            id: placed.comment.id, oldSide: placed.comment.oldSide,
+            lines: Int(placed.first)...Int(placed.last), text: placed.comment.text, start: placed.comment.text
+        )
+    }
+
+    var canSaveComment: Bool {
+        !(composer?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// "lines 10–13 · new side".
+    var composerLines: String {
+        guard let composer else { return "" }
+        let lines = composer.lines.count == 1
+            ? "line \(composer.lines.lowerBound)"
+            : "lines \(composer.lines.lowerBound)–\(composer.lines.upperBound)"
+        return "\(lines) · \(composer.oldSide ? "old" : "new") side"
+    }
+
+    /// In one commit of a review, the later commit that changes the
+    /// lines being commented again: a comment there may be about code
+    /// that is already gone.
+    var composerLater: LaterLines? {
+        guard let composer, composer.id == nil, !composer.oldSide else { return nil }
+        return later.first { run in
+            let lines = Int(run.first)...Int(run.first + run.count - 1)
+            return lines.overlaps(composer.lines)
+        }
+    }
+
+    /// ⌘↩: keeps the comment, on this Mac.
+    func saveComment() async {
+        guard canSaveComment, let composer, let selected else { return }
+        do {
+            if let id = composer.id {
+                try source.editComment(id: id, text: composer.text)
+            } else {
+                _ = try source.addComment(
+                    index: selected.index, oldSide: composer.oldSide,
+                    first: UInt32(composer.lines.lowerBound), last: UInt32(composer.lines.upperBound),
+                    text: composer.text
+                )
+            }
+        } catch {
+            commentError = error.message
+            return
+        }
+        commentError = nil
+        self.composer = nil
+        clearSelection()
+        await reloadComments()
+    }
+
+    /// Esc: closes the composer, after asking when text was typed.
+    func cancelComment() {
+        guard let composer else { return }
+        if composer.text.trimmingCharacters(in: .whitespacesAndNewlines) != composer.start {
+            asksToDiscardComment = true
+        } else {
+            discardComment()
+        }
+    }
+
+    func discardComment() {
+        composer = nil
+        asksToDiscardComment = false
+        commentError = nil
+    }
+
+    func setDone(_ comment: LineComment, _ done: Bool) async {
+        await changeComment { try self.source.setCommentDone(id: comment.id, done: done) }
+    }
+
+    /// Delete, once the window asked.
+    func deleteComment() async {
+        guard let comment = commentToDelete else { return }
+        commentToDelete = nil
+        await changeComment { try self.source.deleteComment(id: comment.id) }
+    }
+
+    /// The comment ⌥⌘R marks done: the one not done on the selected
+    /// lines, or the file's only one.
+    var commentInHand: PlacedComment? {
+        let open = fileComments.filter { !$0.comment.done }
+        if let selection {
+            return open.first { placed in
+                placed.comment.oldSide == selectsOldSide && (Int(placed.first)...Int(placed.last)).overlaps(selection)
+            }
+        }
+        return open.count == 1 ? open[0] : nil
+    }
+
+    func markCommentDone() async {
+        guard composer == nil, let placed = commentInHand else { return }
+        await setDone(placed.comment, true)
+    }
+
+    private func changeComment(_ action: () throws -> Void) async {
+        do {
+            try action()
+            commentError = nil
+        } catch {
+            commentError = error.message
+        }
+        await reloadComments()
+    }
+
+    /// Reads the review's comments and the open file's again.
+    private func reloadComments() async {
+        let source = source
+        reviewComments = await Task.detached { source.reviewComments() }.value
+        if let selected { await readComments(of: selected, asked: request) }
+    }
+
+    private func readComments(of file: ChangesFile, asked: Int) async {
+        let source = source
+        let placed = await Task.detached { source.fileComments(index: file.index) }.value
+        guard request == asked else { return }
+        if placed != fileComments { fileComments = placed }
+    }
+
+    /// One line of the inspector's list.
+    struct ListedComment: Identifiable, Equatable {
+        let comment: LineComment
+        /// Its file is in the range on screen.
+        let reachable: Bool
+        var id: String { comment.id }
+        /// "SyncEngine.swift:14–16".
+        var label: String {
+            let name = URL(fileURLWithPath: comment.path).lastPathComponent
+            return comment.first == comment.last
+                ? "\(name):\(comment.first)" : "\(name):\(comment.first)–\(comment.last)"
+        }
+    }
+
+    /// The review's comments for the inspector: those to deal with, and
+    /// the done ones when asked.
+    var listedComments: [ListedComment] {
+        let paths = Set(files.map(\.path))
+        return reviewComments
+            .filter { showsDoneComments || !$0.done }
+            .map { ListedComment(comment: $0, reachable: paths.contains($0.path)) }
+    }
+
+    var doneCommentCount: Int { reviewComments.count { $0.done } }
+
+    /// A click on a comment in the inspector: opens its file and scrolls
+    /// to it.
+    func show(_ comment: LineComment) async {
+        guard composer == nil else { return }
+        if selected?.path == comment.path, let placed = fileComments.first(where: { $0.comment.id == comment.id }) {
+            scroll(to: placed)
+            return
+        }
+        guard let file = files.first(where: { $0.path == comment.path }) else { return }
+        commentToShow = comment.id
+        await select(file)
+    }
+
+    private func scroll(to placed: PlacedComment) {
+        guard let diff else { return }
+        let number = placed.last
+        let old = placed.comment.oldSide
+        lineRow = layout == .unified
+            ? diff.unified.firstIndex { (old ? $0.old : $0.new) == number }
+            : diff.rows.firstIndex { (old ? $0.old : $0.new) == number }
+        scrollRequest += 1
+    }
+
+    /// "12 min ago", from when a comment was written.
+    func age(of comment: LineComment) -> String {
+        ExplainBlock.relative(comment.edited ?? comment.created, now: now())
     }
 
     // MARK: Inspector
@@ -1325,7 +1637,7 @@ final class ChangesViewModel {
 
     /// The strip beside `line`, and its explanation's id.
     func strip(line: Int) -> (kind: ExplainStrip, id: String)? {
-        guard canSelectLines,
+        guard canExplainLines,
               let item = explanations?.items.first(where: { Int($0.first) <= line && line <= Int($0.last) })
         else { return nil }
         if item.stale || item.answer?.failed == true { return (.stale, item.id) }
@@ -1341,7 +1653,7 @@ final class ChangesViewModel {
     /// ⌃⌘E and the Explain buttons: asks about the selected lines, again
     /// when they are explained already.
     func explainSelection() async {
-        guard let selection else { return }
+        guard canExplainLines, let selection else { return }
         // The answer is read in the inspector.
         inspectorShown = true
         await ask(selection)
@@ -1352,7 +1664,7 @@ final class ChangesViewModel {
     }
 
     private func ask(_ lines: ClosedRange<Int>) async {
-        guard canSelectLines, let selected else { return }
+        guard canExplainLines, let selected else { return }
         do {
             openExplanation = try source.askLines(
                 index: selected.index, first: UInt32(lines.lowerBound), last: UInt32(lines.upperBound)
@@ -1451,7 +1763,7 @@ final class ChangesViewModel {
         shortcuts.append(.changesLayout)
         if canBlame { shortcuts.append(.blame) }
         if canShowHistory { shortcuts.append(.history) }
-        if canSelectLines, selection != nil { shortcuts.append(.explainLines) }
+        if canExplainLines, selection != nil { shortcuts.append(.explainLines) }
         if !header.reduced { shortcuts.append(.refreshChanges) }
         if canShowInspector { shortcuts.append(.toggleInspector) }
         return shortcuts
@@ -1464,6 +1776,8 @@ final class ChangesViewModel {
         if canGoToPreviousFile { shortcuts.append(.previousFile) }
         if canGoToNextFile { shortcuts.append(.nextFile) }
         if canMarkViewed, selected != nil { shortcuts.append(.viewed) }
+        if canComment, selection != nil, composer == nil { shortcuts.append(.commentLines) }
+        if commentInHand != nil, composer == nil { shortcuts.append(.markCommentDone) }
         if !header.singleFile { shortcuts.append(.filterFiles) }
         if offersNoise { shortcuts.append(.hideNoise) }
         if review != nil {
@@ -1532,6 +1846,9 @@ final class ChangesViewModel {
         self.allMarks = allMarks
         facts = nil
         later = []
+        fileComments = []
+        composer = nil
+        commentError = nil
         if let file { arrived[file.path] = nil }
         // A file reached from the keyboard is shown in the list too.
         if let group = file?.group { collapsed.remove(group) }
@@ -1560,6 +1877,13 @@ final class ChangesViewModel {
             currentChange = min(max(change, 0), diff.changes.count - 1)
         }
         scrollRequest += 1
+        if keepsComments, case .text = result {
+            await readComments(of: file, asked: asked)
+            if let id = commentToShow, let placed = fileComments.first(where: { $0.comment.id == id }) {
+                scroll(to: placed)
+            }
+        }
+        commentToShow = nil
         if review != nil, range != .all, case .text = result {
             let found = await Task.detached { source.changedLater(index: file.index) }.value
             if request == asked { later = found }

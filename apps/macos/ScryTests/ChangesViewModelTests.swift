@@ -97,6 +97,52 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         }
     }
 
+    /// Comments can be written, and which are kept.
+    var keepsCommentsHere = false
+    var comments: [LineComment] = []
+    /// The comments whose lines are not found again.
+    var outdated: Set<String> = []
+
+    func keepsComments() -> Bool { keepsCommentsHere }
+    func reviewComments() -> [LineComment] { comments }
+
+    func fileComments(index: UInt32) -> [PlacedComment] {
+        guard let file = list.first(where: { $0.index == index }) else { return [] }
+        return comments.filter { $0.path == file.path }.map {
+            PlacedComment(comment: $0, first: $0.first, last: $0.last, outdated: outdated.contains($0.id))
+        }
+    }
+
+    func addComment(index: UInt32, oldSide: Bool, first: UInt32, last: UInt32, text: String) throws -> String {
+        if let failure { throw failure }
+        guard let file = list.first(where: { $0.index == index }) else {
+            throw ScryError.Refused(message: "These lines are no longer in the file.")
+        }
+        let id = "c\(comments.count + 1)"
+        comments.append(LineComment(
+            id: id, path: file.path, oldSide: oldSide, first: first, last: last,
+            on: (first...last).map { "line \($0)" },
+            text: text.trimmingCharacters(in: .whitespacesAndNewlines), created: 1_000_000, edited: nil, done: false
+        ))
+        return id
+    }
+
+    func editComment(id: String, text: String) throws {
+        if let failure { throw failure }
+        guard let at = comments.firstIndex(where: { $0.id == id }) else { return }
+        comments[at].text = text
+        comments[at].edited = 2_000_000
+    }
+
+    func deleteComment(id: String) throws {
+        comments.removeAll { $0.id == id }
+    }
+
+    func setCommentDone(id: String, done: Bool) throws {
+        guard let at = comments.firstIndex(where: { $0.id == id }) else { return }
+        comments[at].done = done
+    }
+
     /// Rules can be kept, and which are.
     var keepsRules = false
     var rules: [String] = []

@@ -1,0 +1,324 @@
+//! The private comments of a branch's review: drafts the reviewer writes
+//! on lines of the change, kept on this machine and sent nowhere.
+//!
+//! A comment remembers the lines it was written on, by their text. When
+//! the code moves under it (a new commit, another range of the review),
+//! it follows those lines where they are found again; otherwise it is
+//! outdated and stays where they were. Comments are kept per review
+//! (`main...topic`), in one file under the git folder, so nothing is
+//! written to the working folder.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The side of the change a comment is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Side {
+    Old,
+    New,
+}
+
+/// One comment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    /// The file's path on the side the comment is on.
+    pub path: String,
+    pub side: Side,
+    /// The lines it was written on, from 1.
+    pub first: usize,
+    pub last: usize,
+    /// Their text then: what the comment follows.
+    pub on: Vec<String>,
+    /// Markdown.
+    pub text: String,
+    /// When it was written, in milliseconds since 1970.
+    pub created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited: Option<u64>,
+    #[serde(default)]
+    pub done: bool,
+}
+
+/// Where a comment shows in a version of its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// On its lines, here or where they moved to.
+    At { first: usize, last: usize },
+    /// Its lines are not found again: where they were, as far as the
+    /// file goes.
+    Outdated { first: usize, last: usize },
+}
+
+impl Comment {
+    /// Where the comment shows among `lines`, one side of its file.
+    ///
+    /// Its lines where they were win; moved, the place nearest to where
+    /// they were.
+    pub fn place(&self, lines: &[String]) -> Place {
+        let count = self.on.len();
+        let found = |start: usize| {
+            count > 0 && start + count <= lines.len() && lines[start..start + count] == self.on[..]
+        };
+        let was = self.first.saturating_sub(1);
+        if found(was) {
+            return Place::At {
+                first: self.first,
+                last: self.last,
+            };
+        }
+        let nearest = (0..lines.len())
+            .filter(|start| found(*start))
+            .min_by_key(|start| start.abs_diff(was));
+        match nearest {
+            Some(start) => Place::At {
+                first: start + 1,
+                last: start + count,
+            },
+            None => {
+                let end = lines.len().max(1);
+                Place::Outdated {
+                    first: self.first.clamp(1, end),
+                    last: self.last.clamp(1, end),
+                }
+            }
+        }
+    }
+}
+
+/// The file's content: `{"reviews": {"main...topic": [{…}]}}`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    reviews: BTreeMap<String, Vec<Comment>>,
+}
+
+/// One review's comments in one repository.
+pub struct Comments {
+    file: PathBuf,
+    review: String,
+    comments: Vec<Comment>,
+}
+
+impl Comments {
+    /// The comments of `review` (`main...topic`) in the repository whose
+    /// git folder is `git_dir`. A file missing or not understood means
+    /// no comment.
+    pub fn load(git_dir: &Path, review: &str) -> Comments {
+        let file = git_dir.join("scry").join("comments.json");
+        let comments = read(&file).reviews.remove(review).unwrap_or_default();
+        Comments {
+            file,
+            review: review.to_string(),
+            comments,
+        }
+    }
+
+    /// In the order they were written.
+    pub fn all(&self) -> &[Comment] {
+        &self.comments
+    }
+
+    /// Those on the file at `path`.
+    pub fn on<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Comment> {
+        self.comments
+            .iter()
+            .filter(move |comment| comment.path == path)
+    }
+
+    /// Writes a comment on lines `first...last` of `path`, whose text is
+    /// `on`, and gives its id.
+    pub fn add(
+        &mut self,
+        path: &str,
+        side: Side,
+        first: usize,
+        on: Vec<String>,
+        text: &str,
+        now: u64,
+    ) -> io::Result<String> {
+        let mut made = String::new();
+        self.change(|comments| {
+            // The time, and a place among those of the same instant.
+            let mut id = format!("c{now:x}");
+            let mut again = 1;
+            while comments.iter().any(|comment| comment.id == id) {
+                again += 1;
+                id = format!("c{now:x}-{again}");
+            }
+            made = id.clone();
+            comments.push(Comment {
+                id,
+                path: path.to_string(),
+                side,
+                first,
+                last: first + on.len().max(1) - 1,
+                on,
+                text: text.trim().to_string(),
+                created: now,
+                edited: None,
+                done: false,
+            });
+        })?;
+        Ok(made)
+    }
+
+    pub fn edit(&mut self, id: &str, text: &str, now: u64) -> io::Result<()> {
+        self.change(|comments| {
+            if let Some(comment) = comments.iter_mut().find(|comment| comment.id == id) {
+                comment.text = text.trim().to_string();
+                comment.edited = Some(now);
+            }
+        })
+    }
+
+    pub fn delete(&mut self, id: &str) -> io::Result<()> {
+        self.change(|comments| comments.retain(|comment| comment.id != id))
+    }
+
+    pub fn set_done(&mut self, id: &str, done: bool) -> io::Result<()> {
+        self.change(|comments| {
+            if let Some(comment) = comments.iter_mut().find(|comment| comment.id == id) {
+                comment.done = done;
+            }
+        })
+    }
+
+    /// The file is read again first: another window may have written
+    /// other comments since.
+    fn change(&mut self, change: impl FnOnce(&mut Vec<Comment>)) -> io::Result<()> {
+        let mut stored = read(&self.file);
+        let mut comments = stored.reviews.remove(&self.review).unwrap_or_default();
+        change(&mut comments);
+        if !comments.is_empty() {
+            stored.reviews.insert(self.review.clone(), comments.clone());
+        }
+        self.comments = comments;
+        if let Some(folder) = self.file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        // Written beside, then moved: a reader never sees half a file.
+        let beside = self.file.with_extension("json.new");
+        fs::write(&beside, serde_json::to_vec_pretty(&stored)?)?;
+        fs::rename(&beside, &self.file)
+    }
+}
+
+fn read(file: &Path) -> Stored {
+    fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|line| line.to_string()).collect()
+    }
+
+    fn comment(first: usize, on: &[&str]) -> Comment {
+        Comment {
+            id: String::from("c1"),
+            path: String::from("a.rs"),
+            side: Side::New,
+            first,
+            last: first + on.len() - 1,
+            on: lines(on),
+            text: String::from("Why?"),
+            created: 1,
+            edited: None,
+            done: false,
+        }
+    }
+
+    /// A comment stays on its lines, follows them when lines come or go
+    /// above, and is outdated once they changed.
+    #[test]
+    fn a_comment_follows_its_lines() {
+        let written = comment(2, &["let a = 1;", "let b = 2;"]);
+        let same = lines(&["fn main() {", "let a = 1;", "let b = 2;", "}"]);
+        assert_eq!(written.place(&same), Place::At { first: 2, last: 3 });
+
+        let pushed = lines(&["// new", "", "fn main() {", "let a = 1;", "let b = 2;", "}"]);
+        assert_eq!(written.place(&pushed), Place::At { first: 4, last: 5 });
+
+        let changed = lines(&["fn main() {", "let a = 1;", "let b = 3;", "}"]);
+        assert_eq!(
+            written.place(&changed),
+            Place::Outdated { first: 2, last: 3 }
+        );
+    }
+
+    /// Lines found twice: the comment is on those nearest to where it
+    /// was written, and on its own place when that is one of them.
+    #[test]
+    fn the_nearest_of_two_places_is_the_comment_s() {
+        let written = comment(6, &["}"]);
+        let twice = lines(&["a {", "}", "b {", "x", "y", "}", "z"]);
+        assert_eq!(written.place(&twice), Place::At { first: 6, last: 6 });
+
+        let moved = lines(&["a {", "}", "b {", "x", "y", "more", "more", "}", "z"]);
+        assert_eq!(written.place(&moved), Place::At { first: 8, last: 8 });
+    }
+
+    /// In a file that got shorter, or empty, an outdated comment stays
+    /// within the file.
+    #[test]
+    fn an_outdated_comment_stays_within_the_file() {
+        let written = comment(9, &["gone", "too"]);
+        assert_eq!(
+            written.place(&lines(&["a", "b", "c"])),
+            Place::Outdated { first: 3, last: 3 }
+        );
+        assert_eq!(written.place(&[]), Place::Outdated { first: 1, last: 1 });
+    }
+
+    /// Comments are kept per review under the git folder; they are
+    /// edited, marked done and deleted by id, and another window's
+    /// comments are kept.
+    #[test]
+    fn comments_are_kept_per_review() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut comments = Comments::load(folder.path(), "main...topic");
+        let first = comments
+            .add("a.rs", Side::New, 2, lines(&["let a = 1;"]), " Why? ", 100)
+            .unwrap();
+        let second = comments
+            .add("a.rs", Side::Old, 5, lines(&["x", "y"]), "And this?", 100)
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(comments.all()[0].text, "Why?");
+        assert_eq!((comments.all()[1].first, comments.all()[1].last), (5, 6));
+
+        // Another window writes one, in this review and in another.
+        let mut other = Comments::load(folder.path(), "main...topic");
+        other
+            .add("b.rs", Side::New, 1, lines(&["b"]), "Third", 200)
+            .unwrap();
+        Comments::load(folder.path(), "main...other")
+            .add("a.rs", Side::New, 1, lines(&["a"]), "Elsewhere", 300)
+            .unwrap();
+
+        comments.edit(&first, "Why not?", 400).unwrap();
+        comments.set_done(&second, true).unwrap();
+        let read = Comments::load(folder.path(), "main...topic");
+        assert_eq!(read.all().len(), 3);
+        assert_eq!(read.all()[0].text, "Why not?");
+        assert_eq!(read.all()[0].edited, Some(400));
+        assert!(read.all()[1].done);
+        assert_eq!(read.on("a.rs").count(), 2);
+
+        comments.delete(&first).unwrap();
+        assert_eq!(Comments::load(folder.path(), "main...topic").all().len(), 2);
+        assert_eq!(Comments::load(folder.path(), "main...other").all().len(), 1);
+        assert!(folder.path().join("scry/comments.json").exists());
+    }
+}

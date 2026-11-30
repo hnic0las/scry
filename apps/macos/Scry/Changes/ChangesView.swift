@@ -103,11 +103,23 @@ struct ChangesFileArea: View {
         // Blame is the window's: a file shown again follows it.
         .onChange(of: viewModel.blameSwitch.isOn, initial: true) { viewModel.updateBlame() }
         .background { hiddenShortcuts }
+        .confirmationDialog(
+            "Delete this comment?",
+            isPresented: Binding(
+                get: { viewModel.commentToDelete != nil },
+                set: { if !$0 { viewModel.commentToDelete = nil } }
+            )
+        ) {
+            Button("Delete", role: .destructive) { Task { await viewModel.deleteComment() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("It is a private draft: it is kept nowhere else.")
+        }
         // The agent answers from outside the app: where Explain stands on
         // the file's lines, and whether a session watches, is read every
         // second.
         .task(id: pollKey) {
-            guard viewModel.pollsExplanations, viewModel.canSelectLines else { return }
+            guard viewModel.pollsExplanations, viewModel.canExplainLines else { return }
             while !Task.isCancelled {
                 await viewModel.refreshExplanations()
                 try? await Task.sleep(for: .seconds(1))
@@ -118,7 +130,7 @@ struct ChangesFileArea: View {
     /// The file whose explanations are read: another file, or other
     /// content, starts the reading again.
     private var pollKey: String {
-        "\(viewModel.selected?.path ?? "")|\(viewModel.selected?.contentId ?? "")|\(viewModel.canSelectLines)"
+        "\(viewModel.selected?.path ?? "")|\(viewModel.selected?.contentId ?? "")|\(viewModel.canExplainLines)"
     }
 
     /// ⌃⌘E asks about the selected lines; esc clears the selection.
@@ -127,9 +139,18 @@ struct ChangesFileArea: View {
             Button("Explain the selected lines") { Task { await viewModel.explainSelection() } }
                 .keyboardShortcut(Shortcut.explainLines)
                 .disabled(viewModel.selection == nil)
-            if viewModel.selection != nil {
+            // The composer's own Cancel takes esc while it is open.
+            if viewModel.selection != nil, viewModel.composer == nil {
                 Button("Clear the selection") { viewModel.clearSelection() }
                     .keyboardShortcut(.cancelAction)
+            }
+            if viewModel.canComment {
+                Button(Shortcut.commentLines.title) { viewModel.commentSelection() }
+                    .keyboardShortcut(Shortcut.commentLines)
+                    .disabled(viewModel.selection == nil || viewModel.composer != nil)
+                Button(Shortcut.markCommentDone.title) { Task { await viewModel.markCommentDone() } }
+                    .keyboardShortcut(Shortcut.markCommentDone)
+                    .disabled(viewModel.commentInHand == nil || viewModel.composer != nil)
             }
             if !viewModel.header.singleFile {
                 Button(Shortcut.filterFiles.title) { viewModel.focusFilter() }
@@ -276,7 +297,7 @@ struct ChangesToolbar: ToolbarContent {
                 .disabled(!history.enabled)
             }
         }
-        if let viewModel, viewModel.canSelectLines {
+        if let viewModel, viewModel.canExplainLines {
             ToolbarItem {
                 // The key is the file area's: it also works with this
                 // button out of the toolbar.
@@ -459,6 +480,7 @@ struct ChangesSidebar: View {
                                         depth: depth, underFolder: viewModel.listMode == .folders,
                                         elsewhere: viewModel.viewedElsewhere(file),
                                         reason: viewModel.noiseReason(file),
+                                        comments: viewModel.openComments[file.path] ?? 0,
                                         derived: viewModel.derivedViewed.contains(file.path),
                                         select: { Task { await viewModel.select(file) } },
                                         toggleViewed: viewModel.canMarkViewed ? { viewModel.toggleViewed(file) } : nil
@@ -716,6 +738,8 @@ struct ChangesFileRow: View {
     var elsewhere: String?
     /// "lock file: known name", for a noise file.
     var reason: String?
+    /// Its comments not done.
+    var comments = 0
     /// Viewed because every commit that touched it was.
     var derived = false
     var select: () -> Void = {}
@@ -764,6 +788,7 @@ struct ChangesFileRow: View {
                         }
                     }
                     Spacer(minLength: 4)
+                    if comments > 0 { CommentCount(count: comments) }
                     ChangesCounts(added: file.added, removed: file.removed)
                 }
                 .frame(height: height)

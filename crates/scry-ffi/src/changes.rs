@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use scry_core::branch_review;
+use scry_core::comments::{self, Comments};
 use scry_core::diff::{self, Comparison, Marks};
 use scry_core::file_blame::Target;
 use scry_core::git::{GitCli, GitError};
@@ -892,6 +893,215 @@ impl ChangeSet {
                     .unwrap_or_default(),
             })
             .collect()
+    }
+}
+
+/// A private comment of the review, as it was written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct LineComment {
+    pub id: String,
+    pub path: String,
+    /// On the old side of the change.
+    pub old_side: bool,
+    /// The lines it was written on, from 1.
+    pub first: u32,
+    pub last: u32,
+    /// Their text then.
+    pub on: Vec<String>,
+    /// Markdown.
+    pub text: String,
+    /// When it was written, in milliseconds since 1970.
+    pub created: u64,
+    pub edited: Option<u64>,
+    pub done: bool,
+}
+
+/// A comment where it shows in the file on screen.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct PlacedComment {
+    pub comment: LineComment,
+    /// The lines it shows under, from 1, on its side.
+    pub first: u32,
+    pub last: u32,
+    /// Its lines are not found again: it shows where they were.
+    pub outdated: bool,
+}
+
+fn line_comment(comment: &comments::Comment) -> LineComment {
+    LineComment {
+        id: comment.id.clone(),
+        path: comment.path.clone(),
+        old_side: comment.side == comments::Side::Old,
+        first: comment.first as u32,
+        last: comment.last as u32,
+        on: comment.on.clone(),
+        text: comment.text.clone(),
+        created: comment.created,
+        edited: comment.edited,
+        done: comment.done,
+    }
+}
+
+fn millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+impl ChangeSet {
+    /// The comments of the review this change is a range of, read
+    /// again; `None` outside a review.
+    fn comments(&self) -> Option<Comments> {
+        match &self.source {
+            Source::Repository {
+                git_dir,
+                review: Some((review, _)),
+                ..
+            } if !git_dir.as_os_str().is_empty() => Some(Comments::load(
+                git_dir,
+                &review.key(branch_review::Range::All),
+            )),
+            _ => None,
+        }
+    }
+
+    fn changed_comments(&self) -> Result<Comments, ScryError> {
+        self.comments().ok_or_else(|| ScryError::Refused {
+            message: String::from("Comments are written in the review of a branch."),
+        })
+    }
+}
+
+#[uniffi::export]
+impl ChangeSet {
+    /// Whether comments can be written on this change: it is a range of
+    /// a branch's review.
+    pub fn keeps_comments(&self) -> bool {
+        self.comments().is_some()
+    }
+
+    /// Every comment of the review, in the order they were written.
+    pub fn review_comments(&self) -> Vec<LineComment> {
+        self.comments()
+            .map(|comments| comments.all().iter().map(line_comment).collect())
+            .unwrap_or_default()
+    }
+
+    /// The comments on the file at `index` of the last list, each where
+    /// it shows in the file as this range has it.
+    pub fn file_comments(&self, index: u32) -> Vec<PlacedComment> {
+        let Some(comments) = self.comments() else {
+            return Vec::new();
+        };
+        let Some(file) = self
+            .lock()
+            .get(index as usize)
+            .map(|listed| listed.file.clone())
+        else {
+            return Vec::new();
+        };
+        if comments.on(&file.path).next().is_none() {
+            return Vec::new();
+        }
+        let Ok(diff::FileDiff::Text(text)) = self.read(&file, Marks::Auto) else {
+            return Vec::new();
+        };
+        comments
+            .on(&file.path)
+            .map(|comment| {
+                let lines = match comment.side {
+                    comments::Side::Old => &text.old_lines,
+                    comments::Side::New => &text.new_lines,
+                };
+                let (first, last, outdated) = match comment.place(lines) {
+                    comments::Place::At { first, last } => (first, last, false),
+                    comments::Place::Outdated { first, last } => (first, last, true),
+                };
+                PlacedComment {
+                    comment: line_comment(comment),
+                    first: first as u32,
+                    last: last as u32,
+                    outdated,
+                }
+            })
+            .collect()
+    }
+
+    /// Writes a comment on lines `first..=last` (from 1) of one side of
+    /// the file at `index`, and gives its id.
+    pub fn add_comment(
+        &self,
+        index: u32,
+        old_side: bool,
+        first: u32,
+        last: u32,
+        text: String,
+    ) -> Result<String, ScryError> {
+        let mut comments = self.changed_comments()?;
+        let gone = || ScryError::Refused {
+            message: String::from("These lines are no longer in the file."),
+        };
+        let file = self
+            .lock()
+            .get(index as usize)
+            .map(|listed| listed.file.clone())
+            .ok_or_else(gone)?;
+        let diff::FileDiff::Text(diff) = self.read(&file, Marks::Auto)? else {
+            return Err(ScryError::Refused {
+                message: String::from("Comments are written on the lines of a text file."),
+            });
+        };
+        let lines = if old_side {
+            &diff.old_lines
+        } else {
+            &diff.new_lines
+        };
+        let (first, last) = (first as usize, last as usize);
+        if first == 0 || last < first || last > lines.len() {
+            return Err(gone());
+        }
+        if text.trim().is_empty() {
+            return Err(ScryError::Refused {
+                message: String::from("The comment is empty."),
+            });
+        }
+        comments
+            .add(
+                &file.path,
+                if old_side {
+                    comments::Side::Old
+                } else {
+                    comments::Side::New
+                },
+                first,
+                lines[first - 1..last].to_vec(),
+                &text,
+                millis(),
+            )
+            .map_err(|error| failed(format!("The comment could not be kept: {error}")))
+    }
+
+    pub fn edit_comment(&self, id: String, text: String) -> Result<(), ScryError> {
+        if text.trim().is_empty() {
+            return Err(ScryError::Refused {
+                message: String::from("The comment is empty."),
+            });
+        }
+        self.changed_comments()?
+            .edit(&id, &text, millis())
+            .map_err(|error| failed(format!("The comment could not be kept: {error}")))
+    }
+
+    pub fn delete_comment(&self, id: String) -> Result<(), ScryError> {
+        self.changed_comments()?
+            .delete(&id)
+            .map_err(|error| failed(format!("The comment could not be deleted: {error}")))
+    }
+
+    pub fn set_comment_done(&self, id: String, done: bool) -> Result<(), ScryError> {
+        self.changed_comments()?
+            .set_done(&id, done)
+            .map_err(|error| failed(format!("The comment could not be kept: {error}")))
     }
 }
 

@@ -52,9 +52,9 @@ pub use branch_review::{
 };
 pub use changes::{
     ChangeGroup, ChangeSet, ChangeState, ChangesFile, ChangesHeader, DiffChange, DiffLine, DiffRow,
-    DiffRowKind, FileDiffInfo, FileFacts, FileNoise, LastCommit, LaterLines, NoiseCategory,
-    NoiseProposals, NoiseRule, RepositoryWaiting, TextDiffInfo, UnifiedDiffLine, UnifiedKind,
-    repository_waiting,
+    DiffRowKind, FileDiffInfo, FileFacts, FileNoise, LastCommit, LaterLines, LineComment,
+    NoiseCategory, NoiseProposals, NoiseRule, PlacedComment, RepositoryWaiting, TextDiffInfo,
+    UnifiedDiffLine, UnifiedKind, repository_waiting,
 };
 pub use cli_command::{CliCommandState, cli_command_state, install_cli_command};
 pub use file_blame::{BlameCommitInfo, BlameLines, BlameProgress, FileBlame, blame_age};

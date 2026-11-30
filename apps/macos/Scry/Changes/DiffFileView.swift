@@ -127,6 +127,9 @@ struct DiffFileView: View {
                                 later: later(diff.unified[index].kind == .added ? diff.unified[index].new : nil)
                             )
                             .id(index)
+                            if let cards = viewModel.cards(underRow: index) {
+                                CommentCardsRow(viewModel: viewModel, cards: cards, metrics: metrics)
+                            }
                         }
                     } else {
                         ForEach(diff.rows.indices, id: \.self) { index in
@@ -140,6 +143,9 @@ struct DiffFileView: View {
                                 )
                             )
                             .id(index)
+                            if let cards = viewModel.cards(underRow: index) {
+                                CommentCardsRow(viewModel: viewModel, cards: cards, metrics: metrics)
+                            }
                         }
                     }
                 }
