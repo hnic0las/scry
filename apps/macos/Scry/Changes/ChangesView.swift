@@ -34,6 +34,7 @@ struct ChangesView: View {
         .background(Theme.Surfaces.pane)
         .overlay(alignment: .bottom) { HintStrip(shortcuts: viewModel.hintStrip) }
         .overlay(alignment: .top) { ToolbarHintRow(shortcuts: viewModel.toolbarHints) }
+        .background { TrailKeys(trail: viewModel.header.reduced ? nil : trail) }
         .navigationTitle(viewModel.header.repository)
         .navigationSubtitle(viewModel.header.sentence)
         .toolbar {

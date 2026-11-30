@@ -213,10 +213,19 @@ extension Shortcut {
     )
     static let goBack = Shortcut(
         id: "goBack", title: "Back", section: .changes, key: .character("["), modifiers: [.command],
-        note: "To the change, the history or the commit shown before"
+        note: "To the change, the history or the commit shown before; also \(goBackSecond.keys)"
     )
     static let goForward = Shortcut(
-        id: "goForward", title: "Forward", section: .changes, key: .character("]"), modifiers: [.command]
+        id: "goForward", title: "Forward", section: .changes, key: .character("]"), modifiers: [.command],
+        note: "Also \(goForwardSecond.keys)"
+    )
+    /// Back and Forward's second keys, beside those that change file
+    /// (⌃⌘↑, ⌃⌘↓): said in the first keys' notes, not listed on their own.
+    static let goBackSecond = Shortcut(
+        id: "goBackSecond", title: "Back", section: .changes, key: .leftArrow, modifiers: [.control, .command]
+    )
+    static let goForwardSecond = Shortcut(
+        id: "goForwardSecond", title: "Forward", section: .changes, key: .rightArrow, modifiers: [.control, .command]
     )
 
     // MARK: App

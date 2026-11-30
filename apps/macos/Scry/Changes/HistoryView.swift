@@ -43,6 +43,28 @@ struct TrailToolbar: ToolbarContent {
     }
 }
 
+/// Back and Forward's second keys, ⌃⌘← and ⌃⌘→, which no toolbar button
+/// can hold beside its first one.
+struct TrailKeys: View {
+    let trail: TrailActions?
+
+    var body: some View {
+        if let trail {
+            Group {
+                Button(trail.backHelp, action: trail.back)
+                    .keyboardShortcut(Shortcut.goBackSecond)
+                    .disabled(!trail.canGoBack)
+                Button(trail.forwardHelp, action: trail.forward)
+                    .keyboardShortcut(Shortcut.goForwardSecond)
+                    .disabled(!trail.canGoForward)
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 /// S18, one file's history: its points in the sidebar, in place of the
 /// changed files, and the file at the selected point.
 struct HistoryView: View {
@@ -63,6 +85,7 @@ struct HistoryView: View {
         .background(Theme.Surfaces.pane)
         .overlay(alignment: .bottom) { HintStrip(shortcuts: viewModel.hintStrip) }
         .overlay(alignment: .top) { ToolbarHintRow(shortcuts: viewModel.toolbarHints) }
+        .background { TrailKeys(trail: trail) }
         .navigationTitle(viewModel.header.repository)
         .navigationSubtitle("History of \(viewModel.header.name)")
         .toolbar {

@@ -23,11 +23,15 @@ struct ShortcutTests {
     @Test func noKeysAreSharedWhereBothWork() {
         let app = Shortcut.all.filter { $0.section == .app }
         for section in Shortcut.Section.allCases where section != .app {
-            let shortcuts = Shortcut.all.filter { $0.section == section } + app
+            // Back and Forward's second keys work in the Changes window too.
+            let second = section == .changes ? [Shortcut.goBackSecond, .goForwardSecond] : []
+            let shortcuts = Shortcut.all.filter { $0.section == section } + app + second
             let keys = shortcuts.map(\.keys)
             #expect(Set(keys).count == keys.count, "\(section): \(keys)")
         }
         #expect(Set(Shortcut.all.map(\.id)).count == Shortcut.all.count)
+        #expect((Shortcut.goBackSecond.keys, Shortcut.goForwardSecond.keys) == ("⌃⌘←", "⌃⌘→"))
+        #expect(Shortcut.goBack.note?.hasSuffix("also ⌃⌘←") == true)
     }
 
     /// The sheet opens on the screen's own section, so the shortcuts the
