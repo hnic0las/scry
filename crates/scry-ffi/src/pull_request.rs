@@ -9,7 +9,8 @@ use scry_core::comments::{self, Place};
 use scry_core::diff::{self, Marks};
 use scry_core::file_blame;
 use scry_core::pull_request::{
-    self, CheckState, Decision, GhCli, Host, HostError, Listed, Side, State, Thread, Verdict, Why,
+    self, CheckState, Decision, GhCli, Host, HostError, Listed, Side, State, Thread, TokenHost,
+    Verdict, Why,
 };
 
 use crate::ScryError;
@@ -293,20 +294,111 @@ pub(crate) fn open_with(
 /// GitHub through `gh`.
 #[uniffi::export]
 pub fn pull_requests(path: String) -> Result<PullQueue, ScryError> {
-    queue_with(&GhCli::discover(), &path)
+    queue_with(access().as_ref(), &path)
 }
 
 /// The pull request `number` of the repository holding `path`.
 #[uniffi::export]
 pub fn pull_request(path: String, number: u32) -> Result<PullPage, ScryError> {
-    page_with(&GhCli::discover(), &path, number)
+    page_with(access().as_ref(), &path, number)
 }
 
 /// The review of the pull request `number`: its commits are fetched
 /// under `refs/scry/pull/`, and read as a branch's are.
 #[uniffi::export]
 pub fn open_pull_request(path: String, number: u32) -> Result<Arc<BranchReview>, ScryError> {
-    open_with(&GhCli::discover(), &path, number)
+    open_with(access().as_ref(), &path, number)
+}
+
+/// The tokens to reach GitHub with, by host; `None` to go through
+/// `gh`. Kept for the process: the app reads them from the Keychain.
+static TOKENS: std::sync::Mutex<Option<TokenHost>> = std::sync::Mutex::new(None);
+
+/// What reaches GitHub now: the user's tokens, or `gh`.
+fn access() -> Box<dyn Host> {
+    let tokens = TOKENS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match tokens {
+        Some(tokens) => Box::new(tokens),
+        None => Box::new(GhCli::discover()),
+    }
+}
+
+/// Reaches GitHub through `gh` from now on.
+#[uniffi::export]
+pub fn github_use_gh() {
+    *TOKENS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Reaches GitHub with these personal access tokens from now on, each
+/// for its host ("github.com"), and never through `gh`.
+#[uniffi::export]
+pub fn github_use_tokens(tokens: std::collections::HashMap<String, String>) {
+    *TOKENS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TokenHost::new(tokens));
+}
+
+/// The login `token` is of on `host`: asks GitHub, which proves the
+/// token works before it is kept.
+#[uniffi::export]
+pub fn github_token_login(host: String, token: String) -> Result<String, ScryError> {
+    let host = host.trim().to_ascii_lowercase();
+    Ok(TokenHost::new([(host.clone(), token)]).login(&host)?)
+}
+
+/// One account `gh` is signed in with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct GithubAccount {
+    /// "github.com", or a GitHub Enterprise host.
+    pub host: String,
+    pub login: String,
+    /// The one `gh` uses on this host.
+    pub active: bool,
+    /// Its token works; otherwise `gh` must sign in again.
+    pub signed_in: bool,
+    /// What the token may do: "repo, read:org".
+    pub scopes: String,
+}
+
+/// How Scry reaches GitHub: through `gh`, as it stands on this Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct GithubConnection {
+    /// Where `gh` is; `None` when it was not found.
+    pub program: Option<String>,
+    pub version: String,
+    pub accounts: Vec<GithubAccount>,
+    /// Why the accounts could not be read.
+    pub problem: Option<String>,
+}
+
+/// `gh` on this Mac and the accounts it is signed in with, for
+/// Settings. Scry keeps no token of its own.
+#[uniffi::export]
+pub fn github_connection() -> GithubConnection {
+    let connection = GhCli::discover().connection();
+    GithubConnection {
+        program: connection
+            .program
+            .map(|program| program.display().to_string()),
+        version: connection.version,
+        accounts: connection
+            .accounts
+            .into_iter()
+            .map(|account| GithubAccount {
+                host: account.host,
+                login: account.login,
+                active: account.active,
+                signed_in: account.signed_in,
+                scopes: account.scopes,
+            })
+            .collect(),
+        problem: connection.problem,
+    }
 }
 
 /// One comment of a thread.
@@ -668,19 +760,19 @@ impl ChangeSet {
         body: String,
         comments: Vec<String>,
     ) -> Result<String, ScryError> {
-        self.submit_with(&GhCli::discover(), verdict, &body, &comments)
+        self.submit_with(access().as_ref(), verdict, &body, &comments)
     }
 
     /// Posts a reply in a thread of the pull request. This writes to
     /// GitHub.
     pub fn reply_thread(&self, id: String, text: String) -> Result<(), ScryError> {
-        self.reply_with(&GhCli::discover(), &id, &text)
+        self.reply_with(access().as_ref(), &id, &text)
     }
 
     /// Resolves a thread of the pull request on GitHub, or opens it
     /// again.
     pub fn resolve_thread(&self, id: String, resolved: bool) -> Result<(), ScryError> {
-        self.resolve_with(&GhCli::discover(), &id, resolved)
+        self.resolve_with(access().as_ref(), &id, resolved)
     }
 }
 

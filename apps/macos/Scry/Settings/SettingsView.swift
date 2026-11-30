@@ -2,14 +2,16 @@ import SwiftUI
 
 /// Scry › Settings. The CLI tab: the `git scry` command, linked to the
 /// command-line tool inside the app, and making it git's merge tool. The
-/// Agent tab: Scry's MCP server in Claude Code.
+/// Agent tab: Scry's MCP server in Claude Code. The GitHub tab: `gh` and
+/// the accounts it is signed in with.
 struct SettingsView: View {
     @State private var viewModel: SettingsViewModel
     @State private var agent: AgentSettingsViewModel
+    @State private var github = GithubSettingsViewModel()
     @State private var tab: SettingsTab
 
     enum SettingsTab: Hashable {
-        case cli, agent, appearance
+        case cli, agent, github, appearance
     }
 
     init(
@@ -31,6 +33,9 @@ struct SettingsView: View {
             }
             Tab("Agent", systemImage: "sparkles", value: .agent) {
                 AgentSettingsView(viewModel: agent)
+            }
+            Tab("GitHub", systemImage: "arrow.triangle.pull", value: .github) {
+                GithubSettingsView(viewModel: github)
             }
             Tab("Appearance", systemImage: "rectangle.split.3x1", value: .appearance) {
                 appearance

@@ -556,3 +556,147 @@ fn the_remote_read_is_the_one_gh_would_choose() {
     );
     assert_eq!(pull_request::remote(&git).unwrap().owner, "me");
 }
+
+/// What `gh auth status --json hosts` says becomes the accounts, the
+/// host github.com and each host's active account first; anything else
+/// is no list at all.
+#[test]
+fn gh_s_accounts_are_read_from_its_status() {
+    use scry_core::pull_request::{accounts, version};
+
+    let said = r#"{"hosts":{"ghe.acme.test":[{"state":"error","active":true,"host":"ghe.acme.test","login":"ann","scopes":""}],"github.com":[{"state":"success","active":false,"host":"github.com","login":"old","scopes":"repo"},{"state":"success","active":true,"host":"github.com","login":"ann","tokenSource":"keyring","scopes":"gist, read:org, repo","gitProtocol":"ssh"}]}}"#;
+    let read = accounts(said).unwrap();
+    let listed: Vec<(&str, &str, bool, bool)> = read
+        .iter()
+        .map(|account| {
+            (
+                account.host.as_str(),
+                account.login.as_str(),
+                account.active,
+                account.signed_in,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("github.com", "ann", true, true),
+            ("github.com", "old", false, true),
+            ("ghe.acme.test", "ann", true, false),
+        ]
+    );
+    assert_eq!(read[0].scopes, "gist, read:org, repo");
+    assert_eq!(accounts(r#"{"hosts":{}}"#), Some(Vec::new()));
+    assert_eq!(accounts("You are not logged into any GitHub hosts."), None);
+    assert_eq!(accounts(""), None);
+
+    assert_eq!(
+        version("gh version 2.103.3 (2026-10-26)\nhttps://github.com/cli/cli\n"),
+        "2.103.3"
+    );
+    assert_eq!(version(""), "");
+}
+
+/// With a token, the request goes to GitHub's API of the remote's host
+/// through curl, the token on its standard input and in no argument;
+/// the answer's status says when the token is refused.
+#[test]
+fn a_token_asks_github_s_api_without_gh() {
+    use scry_core::pull_request::{Host, TokenHost, api_url, curl_config, http_answer};
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(api_url("github.com"), "https://api.github.com/graphql");
+    assert_eq!(
+        api_url("ghe.acme.test"),
+        "https://ghe.acme.test/api/graphql"
+    );
+
+    // What curl reads: quotes and backslashes of the request escaped.
+    let config = curl_config(
+        "https://api.github.com/graphql",
+        "ghp_secret",
+        r#"{"query":"query{a(b:\"c\\n\")}"}"#,
+    );
+    assert!(
+        config.contains("url = \"https://api.github.com/graphql\"\n"),
+        "{config}"
+    );
+    assert!(
+        config.contains("header = \"Authorization: bearer ghp_secret\"\n"),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#"data-binary = "{\"query\":\"query{a(b:\\\"c\\\\n\\\")}\"}""#),
+        "{config}"
+    );
+    assert!(
+        config.ends_with("write-out = \"\\n%{http_code}\"\n"),
+        "{config}"
+    );
+
+    // The status line after the answer.
+    assert_eq!(
+        http_answer("github.com", "{\"data\":{}}\n200").unwrap(),
+        "{\"data\":{}}"
+    );
+    let refused = http_answer("github.com", "{\"message\":\"Bad credentials\"}\n401").unwrap_err();
+    assert!(
+        refused.to_string().contains("github.com refused the token"),
+        "{refused}"
+    );
+    let forbidden = http_answer(
+        "github.com",
+        "{\"message\":\"Resource protected by organization SAML enforcement.\"}\n403",
+    )
+    .unwrap_err();
+    assert!(
+        forbidden.to_string().contains(
+            "did not let the token do this: Resource protected by organization SAML enforcement."
+        ),
+        "{forbidden}"
+    );
+    let down = http_answer("github.com", "<html>Bad gateway</html>\n502").unwrap_err();
+    assert!(
+        down.to_string().contains("github.com answered 502"),
+        "{down}"
+    );
+
+    // A curl of the test's own: it keeps what it was given and answers.
+    let folder = tempfile::tempdir().unwrap();
+    let curl = folder.path().join("curl");
+    let seen = folder.path().join("seen");
+    fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{0}.args'\ncat > '{0}'\nprintf '{{\"data\":{{\"viewer\":{{\"login\":\"ann\"}}}}}}\\n200'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = TokenHost::new([(String::from("GitHub.com"), String::from(" ghp_secret\n"))])
+        .with_curl(curl);
+    assert_eq!(host.login("github.com").unwrap(), "ann");
+    let given = fs::read_to_string(&seen).unwrap();
+    assert!(
+        given.contains("header = \"Authorization: bearer ghp_secret\"\n"),
+        "{given}"
+    );
+    assert!(
+        given.contains("url = \"https://api.github.com/graphql\"\n"),
+        "{given}"
+    );
+    let arguments = fs::read_to_string(folder.path().join("seen.args")).unwrap();
+    assert!(!arguments.contains("ghp_secret"), "{arguments}");
+    assert!(arguments.contains("--config -"), "{arguments}");
+
+    // A host with no token says where to give one.
+    let none = host
+        .graphql("ghe.acme.test", "query{viewer{login}}", &json!({}))
+        .unwrap_err();
+    assert!(
+        none.to_string()
+            .contains("Scry has no token for ghe.acme.test"),
+        "{none}"
+    );
+}

@@ -10,6 +10,8 @@ struct ScryApp: App {
         // opens itself (`RootViewModel.launchPath`). AppKit would take it
         // for a document to open instead, and SwiftUI then opens no window.
         UserDefaults.standard.register(defaults: ["NSTreatUnknownArgumentsAsOpen": "NO"])
+        // gh or the user's tokens, as chosen in Settings › GitHub.
+        GithubAccess.apply()
     }
 
     /// One window per merge: a second window on the same file would be a

@@ -42,7 +42,7 @@ impl fmt::Display for HostError {
         match self {
             HostError::Missing => write!(
                 f,
-                "Scry reads pull requests through GitHub’s command, gh, and did not find it. Install it (brew install gh), then sign in with gh auth login."
+                "Scry reads pull requests through GitHub’s command, gh, and did not find it. Install it (brew install gh), then sign in with gh auth login; or give a token in Settings › GitHub."
             ),
             HostError::Failed(said) if said.contains("gh auth login") => write!(
                 f,
@@ -96,6 +96,283 @@ impl GhCli {
             program: Some(program),
         }
     }
+
+    /// How `gh` stands on this machine: where it is, its version, and
+    /// the accounts it is signed in with. Nothing is asked of GitHub
+    /// beyond what `gh auth status` asks to check each account.
+    pub fn connection(&self) -> Connection {
+        let Some(program) = &self.program else {
+            return Connection::default();
+        };
+        let run = |arguments: &[&str]| {
+            Command::new(program)
+                .args(arguments)
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .output()
+        };
+        let version = run(&["--version"])
+            .ok()
+            .map(|output| version(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or_default();
+        let mut connection = Connection {
+            program: Some(program.clone()),
+            version,
+            accounts: Vec::new(),
+            problem: None,
+        };
+        // It leaves with an error when an account is signed out, and
+        // still lists them.
+        match run(&["auth", "status", "--json", "hosts"]) {
+            Ok(output) => match accounts(&String::from_utf8_lossy(&output.stdout)) {
+                Some(accounts) => connection.accounts = accounts,
+                None => {
+                    let said = String::from_utf8_lossy(&output.stderr);
+                    connection.problem = Some(match said.trim() {
+                        "" => String::from("gh did not say which accounts it is signed in with."),
+                        said if said.contains("unknown flag") => String::from(
+                            "This gh is too old to list its accounts: update it (brew upgrade gh).",
+                        ),
+                        said => said.to_string(),
+                    });
+                }
+            },
+            Err(error) => connection.problem = Some(error.to_string()),
+        }
+        connection
+    }
+}
+
+/// Asks GitHub's API itself, with a personal access token per host,
+/// classic or fine-grained: no `gh`. The request is sent by `curl`,
+/// which takes the token on its standard input, so it shows in no list
+/// of processes.
+#[derive(Clone)]
+pub struct TokenHost {
+    /// By host: "github.com", or a GitHub Enterprise host.
+    tokens: std::collections::BTreeMap<String, String>,
+    curl: PathBuf,
+}
+
+impl TokenHost {
+    pub fn new(tokens: impl IntoIterator<Item = (String, String)>) -> TokenHost {
+        TokenHost {
+            tokens: tokens
+                .into_iter()
+                .map(|(host, token)| (host.trim().to_ascii_lowercase(), token.trim().to_string()))
+                .filter(|(host, token)| !host.is_empty() && !token.is_empty())
+                .collect(),
+            curl: PathBuf::from("/usr/bin/curl"),
+        }
+    }
+
+    /// The same, sending with another program: a test's own.
+    pub fn with_curl(mut self, curl: PathBuf) -> TokenHost {
+        self.curl = curl;
+        self
+    }
+
+    /// The login the token of `host` is of: what proves it works.
+    pub fn login(&self, host: &str) -> Result<String, HostError> {
+        #[derive(Deserialize)]
+        struct Data {
+            viewer: Actor,
+        }
+        let answer = self.graphql(host, "query{viewer{login}}", &json!({}))?;
+        Ok(read::<Data>(&answer)?.viewer.login)
+    }
+}
+
+/// Where GitHub's GraphQL API of `host` is.
+pub fn api_url(host: &str) -> String {
+    match host {
+        "github.com" => String::from("https://api.github.com/graphql"),
+        host => format!("https://{host}/api/graphql"),
+    }
+}
+
+/// What `curl` reads on its standard input to send `body` to `url` as
+/// the bearer of `token`: one option per line, each value between
+/// quotes, as `curl --config` reads them. After the answer it writes a
+/// line with the HTTP status.
+pub fn curl_config(url: &str, token: &str, body: &str) -> String {
+    // Between quotes curl reads a backslash as an escape.
+    let quoted = |text: &str| {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        format!("\"{escaped}\"")
+    };
+    [
+        format!("url = {}", quoted(url)),
+        String::from("request = \"POST\""),
+        format!(
+            "header = {}",
+            quoted(&format!("Authorization: bearer {token}"))
+        ),
+        String::from("header = \"Content-Type: application/json\""),
+        String::from("header = \"Accept: application/vnd.github+json\""),
+        String::from("user-agent = \"scry\""),
+        format!("data-binary = {}", quoted(body)),
+        String::from("write-out = \"\\n%{http_code}\""),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+/// What GitHub answered, from `curl`'s output ending with the status
+/// line [`curl_config`] asks for: the body when the request was taken,
+/// or why it was not.
+pub fn http_answer(host: &str, output: &str) -> Result<String, HostError> {
+    let (body, status) = output.rsplit_once('\n').unwrap_or(("", output));
+    let said = || {
+        #[derive(Deserialize)]
+        struct Refusal {
+            message: String,
+        }
+        serde_json::from_str::<Refusal>(body)
+            .map(|refusal| refusal.message)
+            .unwrap_or_else(|_| body.trim().chars().take(300).collect())
+    };
+    match status.trim() {
+        "200" => Ok(body.to_string()),
+        "401" => Err(HostError::Failed(format!(
+            "{host} refused the token: it is wrong, expired or revoked. Give another one in Settings › GitHub."
+        ))),
+        "403" => Err(HostError::Failed(format!(
+            "{host} did not let the token do this: {}",
+            said()
+        ))),
+        status => Err(HostError::Failed(format!(
+            "{host} answered {status}: {}",
+            said()
+        ))),
+    }
+}
+
+impl Host for TokenHost {
+    fn graphql(&self, host: &str, query: &str, variables: &Value) -> Result<String, HostError> {
+        let host = host.to_ascii_lowercase();
+        let token = self.tokens.get(&host).ok_or_else(|| {
+            HostError::Failed(format!(
+                "Scry has no token for {host}. Give one in Settings › GitHub, or choose gh there."
+            ))
+        })?;
+        let body = json!({ "query": query, "variables": variables }).to_string();
+        let mut child = Command::new(&self.curl)
+            .args([
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "60",
+                "--config",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| HostError::Failed(format!("curl could not be run: {error}")))?;
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(curl_config(&api_url(&host), token, &body).as_bytes());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| HostError::Failed(error.to_string()))?;
+        if !output.status.success() {
+            // No network, no such host: what curl says, which never
+            // holds the token.
+            let said = String::from_utf8_lossy(&output.stderr);
+            return Err(HostError::Failed(format!(
+                "{host} could not be reached: {}",
+                said.trim().trim_start_matches("curl: ")
+            )));
+        }
+        http_answer(&host, &String::from_utf8_lossy(&output.stdout))
+    }
+}
+
+/// One account `gh` knows on one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// "github.com", or a GitHub Enterprise host.
+    pub host: String,
+    pub login: String,
+    /// The one `gh` uses on this host, when it knows several.
+    pub active: bool,
+    /// Its token works; otherwise `gh` must sign in again.
+    pub signed_in: bool,
+    /// What the token may do, as `gh` says it: "repo, read:org".
+    pub scopes: String,
+}
+
+/// `gh` on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Connection {
+    /// `None` when `gh` was not found.
+    pub program: Option<PathBuf>,
+    /// "2.103.3".
+    pub version: String,
+    /// By host, the active one of each first.
+    pub accounts: Vec<Account>,
+    /// Why the accounts could not be read.
+    pub problem: Option<String>,
+}
+
+/// "2.103.3" from `gh version 2.103.3 (2026-10-26)`.
+pub fn version(said: &str) -> String {
+    said.split_whitespace()
+        .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The accounts `gh auth status --json hosts` lists; `None` when it is
+/// not that JSON.
+pub fn accounts(json: &str) -> Option<Vec<Account>> {
+    #[derive(Deserialize)]
+    struct Status {
+        hosts: std::collections::BTreeMap<String, Vec<Entry>>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        login: String,
+        #[serde(default)]
+        scopes: String,
+    }
+    let status: Status = serde_json::from_str(json.trim()).ok()?;
+    let mut accounts: Vec<Account> = status
+        .hosts
+        .into_iter()
+        .flat_map(|(host, entries)| {
+            entries.into_iter().map(move |entry| Account {
+                host: host.clone(),
+                login: entry.login,
+                active: entry.active,
+                signed_in: entry.state == "success",
+                scopes: entry.scopes,
+            })
+        })
+        .collect();
+    // github.com first, then the other hosts by name.
+    accounts.sort_by(|a, b| {
+        (a.host != "github.com", &a.host, !a.active, &a.login).cmp(&(
+            b.host != "github.com",
+            &b.host,
+            !b.active,
+            &b.login,
+        ))
+    });
+    Some(accounts)
 }
 
 /// `GhCli::discover`'s choice among the `PATH`'s folders, with `exists`
