@@ -1106,7 +1106,18 @@ pub fn plain_files(
 /// `path` with its symbolic links followed, or as it is when it cannot be
 /// read: git then says why.
 fn followed(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    fs::canonicalize(path)
+        .map(|path| without_verbatim_prefix(&path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` without the `\\?\` Windows puts before a canonical path, which
+/// git cannot open; a network path (`\\?\UNC\…`) keeps it.
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// What stands for a file that one side does not have, for `git diff
@@ -1667,6 +1678,19 @@ impl TextDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// git cannot open a path written `\\?\C:\…`, as Windows canonicalizes
+    /// it; a network path keeps its prefix.
+    #[test]
+    fn git_is_given_paths_it_can_open() {
+        let plain = |text: &str| without_verbatim_prefix(Path::new(text));
+        assert_eq!(plain(r"\\?\C:\temp\a.txt"), PathBuf::from(r"C:\temp\a.txt"));
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\a.txt"),
+            PathBuf::from(r"\\?\UNC\server\share\a.txt")
+        );
+        assert_eq!(plain("/tmp/a.txt"), PathBuf::from("/tmp/a.txt"));
+    }
 
     /// What is drawn has its tabs expanded, so every offset moves with
     /// them: the changed word and the syntax colours sit on the same
