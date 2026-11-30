@@ -1134,7 +1134,13 @@ impl ChangeSet {
     pub fn delete_comment(&self, id: String) -> Result<(), ScryError> {
         self.changed_comments()?
             .delete(&id)
-            .map_err(|error| failed(format!("The comment could not be deleted: {error}")))
+            .map_err(|error| failed(format!("The comment could not be deleted: {error}")))?;
+        // A finding it was kept from is a proposal again, to keep or
+        // dismiss.
+        if let Some(reviewed) = self.reviewed() {
+            let _ = reviewed.store().unkeep(&reviewed.key(), &id);
+        }
+        Ok(())
     }
 
     pub fn set_comment_done(&self, id: String, done: bool) -> Result<(), ScryError> {

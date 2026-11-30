@@ -99,6 +99,39 @@ struct CommentsTests {
         #expect(source.comments.isEmpty)
     }
 
+    /// Another file does not take the place of a comment being typed
+    /// without asking, as Esc does; the same file read again keeps it.
+    @Test func anotherFileAsksBeforeDroppingText() async {
+        let source = sample()
+        let viewModel = await model(source)
+        viewModel.pressLine(row: row(viewModel, newLine: 2))
+        viewModel.releaseLine()
+        viewModel.commentSelection()
+        viewModel.composer?.text = "Half a thought"
+
+        await viewModel.select(viewModel.files[1])
+        #expect(viewModel.selected?.path == "Sources/Sync/SyncEngine.swift")
+        #expect(viewModel.asksToDiscardComment)
+        #expect(viewModel.composer?.text == "Half a thought")
+
+        // The list read again, as when the working copy changes.
+        viewModel.asksToDiscardComment = false
+        await viewModel.load()
+        #expect(viewModel.composer?.text == "Half a thought")
+        #expect(!viewModel.asksToDiscardComment)
+
+        viewModel.discardComment()
+        await viewModel.select(viewModel.files[1])
+        #expect(viewModel.selected?.path == "Sources/Sync/SyncQueue.swift")
+
+        // An empty composer is nothing to keep.
+        viewModel.pressLine(row: row(viewModel, newLine: 2))
+        viewModel.releaseLine()
+        viewModel.commentSelection()
+        await viewModel.select(viewModel.files[0])
+        #expect(viewModel.selected?.path == "Sources/Sync/SyncEngine.swift" && viewModel.composer == nil)
+    }
+
     /// A comment is edited in place, marked done (it then leaves the
     /// counts and the inspector's list unless asked), reopened and
     /// deleted after the window asked.

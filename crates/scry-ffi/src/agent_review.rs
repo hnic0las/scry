@@ -110,11 +110,11 @@ pub(crate) struct Reviewed {
 }
 
 impl Reviewed {
-    fn store(&self) -> ReviewStore {
+    pub(crate) fn store(&self) -> ReviewStore {
         ReviewStore::new(&self.git_dir)
     }
 
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         self.review.key(Range::All)
     }
 
@@ -308,7 +308,15 @@ impl ChangeSet {
             .ok_or_else(|| ScryError::Refused {
                 message: String::from("This finding is no longer in the review."),
             })?;
-        if let Some(comment) = store.asked(&key).kept.get(&id) {
+        // Kept already, unless its comment was deleted since by an
+        // earlier version, which left the finding kept.
+        if let Some(comment) = store.asked(&key).kept.get(&id)
+            && self
+                .changed_comments()?
+                .all()
+                .iter()
+                .any(|kept| &kept.id == comment)
+        {
             return Ok(comment.clone());
         }
         let by = answer.as_ref().map(|answer| answer.by.clone());
@@ -331,7 +339,7 @@ impl ChangeSet {
     }
 
     /// Dismisses the findings `ids`: they leave the code and the list,
-    /// and a later review does not bring them back.
+    /// and a later review is told to leave them out.
     pub fn dismiss_findings(&self, ids: Vec<String>) -> Result<(), ScryError> {
         let reviewed = self.reviewed().ok_or_else(refused)?;
         reviewed

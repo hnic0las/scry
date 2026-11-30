@@ -137,7 +137,9 @@ impl Tools {
                 "--format=%x1e%h %an: %s%x1f%b",
                 &range,
             ])
-            .unwrap_or_default();
+            .map_err(|error| {
+                format!("The commits of the range could not be read ({error}): the branch may have moved since the review was asked. Answer with findings(failed: true) saying so.")
+            })?;
         let commits: Vec<&str> = log
             .split('\u{1e}')
             .filter(|commit| !commit.trim().is_empty())
@@ -184,7 +186,16 @@ impl Tools {
             }
             line += ")";
             if let Some(noise) = noise {
-                line += &format!(" · noise ({}): no need to read it", noise.reason);
+                // What a file says of itself, or a path gives it, may be
+                // the change's own doing: the agent checks before it
+                // leaves the file out.
+                line += &match noise.category {
+                    noise::Category::Generated | noise::Category::Vendored => format!(
+                        " · noise ({}): check that this holds and was not made so by this change (a header, a .gitattributes line, a folder it adds), then leave it out; read it otherwise",
+                        noise.reason
+                    ),
+                    _ => format!(" · noise ({}): no need to read it", noise.reason),
+                };
             }
             text += &line;
             text.push('\n');
@@ -201,6 +212,30 @@ impl Tools {
                         text += &format!("  {} (about {file} and {} more)\n", one.path, rest.len())
                     }
                 }
+            }
+        }
+        // What the user dismissed before is not raised again: the ids
+        // cannot tell, since no two reviews use the same words.
+        let declined = asked.store.asked(&asked.review).declined;
+        let declined: Vec<&agent_review::Finding> = declined
+            .values()
+            .filter(|finding| changed.contains(&finding.path))
+            .take(MAX_FINDINGS)
+            .collect();
+        if !declined.is_empty() {
+            text += "\nThe user dismissed these findings of an earlier review. Do not raise them again, in any words, unless the code they are about changed since in a way that makes them newly true:\n";
+            for finding in declined {
+                let said: String = finding.text.chars().take(300).collect();
+                let said = said.replace('\n', " ");
+                let more = if finding.text.chars().count() > 300 {
+                    "…"
+                } else {
+                    ""
+                };
+                text += &format!(
+                    "  {}:{}-{} {said}{more}\n",
+                    finding.path, finding.first, finding.last
+                );
             }
         }
         text += &format!(
@@ -234,8 +269,13 @@ impl Tools {
         text += &fenced(&listing);
         if cut > 0 {
             text += &format!(
-                "\n{} more are not shown: the file is too long to list. Read the rest with Read.\n",
-                plural(cut, "line")
+                "\n{} more are not shown: the file is too long to list. {}\n",
+                plural(cut, "line"),
+                if whole {
+                    "Read the rest with Read, knowing the working folder may hold another branch."
+                } else {
+                    "Call review_file again with whole: true, which lists more of the file."
+                }
             );
         }
         Ok(text)

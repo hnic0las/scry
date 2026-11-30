@@ -653,12 +653,27 @@ final class ChangesViewModel {
 
     /// The files to read: all of them, or those that are not hidden as
     /// noise.
-    private var counted: [ChangesFile] { hidesNoise ? files.filter { !isHiddenNoise($0) } : files }
+    private var counted: [ChangesFile] {
+        guard hidesNoise else { return files }
+        let kept = pathsToDealWith
+        return files.filter { $0.noise == nil || kept.contains($0.path) }
+    }
 
     /// Noise that leaves the list: a file with a comment to deal with
     /// never does.
-    private func isHiddenNoise(_ file: ChangesFile) -> Bool {
-        file.noise != nil && openComments[file.path] == nil && pendingFindings[file.path] == nil
+    private var hiddenNoise: [ChangesFile] {
+        let kept = pathsToDealWith
+        return files.filter { $0.noise != nil && !kept.contains($0.path) }
+    }
+
+    /// The files with a comment not done or a pending finding, read
+    /// once for the whole list.
+    private var pathsToDealWith: Set<String> {
+        var paths = Set(reviewComments.lazy.filter { !$0.done }.map(\.path))
+        for finding in agentReview?.findings ?? [] where finding.state == .pending {
+            paths.insert(finding.path)
+        }
+        return paths
     }
 
     var viewedCount: Int { counted.count { $0.viewed == .viewed } }
@@ -690,7 +705,7 @@ final class ChangesViewModel {
         files[index].viewed = viewed ? .viewed : .notViewed
         if selected == file { selected = files[index] }
         if viewed { closeViewedFolders(above: file) }
-        if let review { Task { await review.refreshProgress() } }
+        review?.refreshProgressSoon()
     }
 
     /// In all changes of a review, the files viewed in every commit that
@@ -787,7 +802,7 @@ final class ChangesViewModel {
     /// The switch shows where a file is noise or a rule can be written.
     var offersNoise: Bool { !header.singleFile && (files.contains { $0.noise != nil } || keepsNoiseRules) }
 
-    var noiseCount: Int { files.count { isHiddenNoise($0) } }
+    var noiseCount: Int { hiddenNoise.count }
 
     /// "9 files are noise", "9 hidden"; empty when no file is.
     var noiseSummary: String {
@@ -802,7 +817,7 @@ final class ChangesViewModel {
     /// where rules can be kept, to write one.
     var noiseGroups: [NoiseGroup] {
         guard hidesNoise else { return [] }
-        let hidden = filtered(files.filter { isHiddenNoise($0) })
+        let hidden = filtered(hiddenNoise)
         return Self.noiseCategories.compactMap { category in
             let members = hidden.filter { $0.noise?.category == category }
             guard !members.isEmpty || (category == .rule && keepsNoiseRules) else { return nil }
@@ -1498,11 +1513,21 @@ final class ChangesViewModel {
     /// Esc: closes the composer, after asking when text was typed.
     func cancelComment() {
         guard let composer else { return }
-        if composer.text.trimmingCharacters(in: .whitespacesAndNewlines) != composer.start {
-            asksToDiscardComment = true
-        } else {
-            discardComment()
-        }
+        if !holdsTypedComment() { discardComment() }
+    }
+
+    /// Text was typed in the composer and not saved.
+    var hasTypedComment: Bool {
+        guard let composer else { return false }
+        return composer.text.trimmingCharacters(in: .whitespacesAndNewlines) != composer.start
+    }
+
+    /// Whether a comment being typed keeps the window where it is: it
+    /// then asks, as Esc does, before anything takes its place.
+    func holdsTypedComment() -> Bool {
+        guard hasTypedComment else { return false }
+        asksToDiscardComment = true
+        return true
     }
 
     func discardComment() {
@@ -1714,7 +1739,10 @@ final class ChangesViewModel {
 
     /// How long a review waits, with a session watching, before Scry
     /// says no answer came.
-    static let reviewPatience: TimeInterval = 600
+    ///
+    /// Half an hour: the agent reads every file whole and follows its
+    /// callers, which takes ten minutes on a branch of seventy files.
+    static let reviewPatience: TimeInterval = 1800
 
     /// What the "Agent review" block shows.
     enum ReviewState: Equatable {
@@ -1723,7 +1751,7 @@ final class ChangesViewModel {
         case waiting(seconds: Int, range: String)
         /// Asked, nobody watching: the ask waits for a session.
         case noSession(range: String)
-        /// Asked ten minutes ago, a session watching, and nothing came.
+        /// Asked half an hour ago, a session watching, and nothing came.
         case noAnswer
         case answered(AgentReviewAnswer)
         /// Claude Code could not review: the problem it met.
@@ -2233,6 +2261,10 @@ final class ChangesViewModel {
     /// Shows `file`, read off the main thread. A large file comes without
     /// colours and word marks unless `allMarks` asks for them.
     func select(_ file: ChangesFile?, allMarks: Bool = false, at change: Int = 0) async {
+        // The same file read again keeps the comment being written;
+        // another one asks before it takes its place.
+        let again = file != nil && file?.path == selected?.path && file?.group == selected?.group
+        if !again, holdsTypedComment() { return }
         request += 1
         let asked = request
         selected = file
@@ -2248,7 +2280,7 @@ final class ChangesViewModel {
         later = []
         fileComments = []
         fileFindings = []
-        composer = nil
+        if !again { composer = nil }
         commentError = nil
         if let file { arrived[file.path] = nil }
         // A file reached from the keyboard is shown in the list too.
@@ -2278,8 +2310,11 @@ final class ChangesViewModel {
             currentChange = min(max(change, 0), diff.changes.count - 1)
         }
         scrollRequest += 1
+        // A later request owns what follows: its comment or finding to
+        // show is not this one's to forget.
         if keepsComments, case .text = result {
             await readComments(of: file, asked: asked)
+            guard request == asked else { return }
             if let id = commentToShow, let placed = fileComments.first(where: { $0.comment.id == id }) {
                 scroll(to: placed)
             }
@@ -2287,6 +2322,7 @@ final class ChangesViewModel {
         commentToShow = nil
         if canReviewWithAgent, case .text = result {
             await readFindings(of: file, asked: asked)
+            guard request == asked else { return }
             if let id = findingToShow, let placed = fileFindings.first(where: { $0.finding.id == id }) {
                 scroll(toLine: placed.last, oldSide: placed.finding.oldSide)
             }

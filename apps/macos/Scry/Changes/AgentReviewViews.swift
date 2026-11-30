@@ -55,7 +55,7 @@ struct AgentReviewBlock: View {
                     } icon: {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(Theme.Severity.warning)
                     }
-                    detail("Nothing came back after ten minutes. Look at your Claude Code session: it may be busy or waiting for you.")
+                    detail("Nothing came back after half an hour. Look at your Claude Code session: it may be busy or waiting for you.")
                     Button("Cancel") { Task { await viewModel.cancelReview() } }
                 }
                 earlier
@@ -349,7 +349,7 @@ struct FindingCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
                 Text(dismissed
-                    ? "Dismissed: the next review does not bring it back."
+                    ? "Dismissed: the next review is told to leave it out."
                     : "A proposal from the agent. Nothing is kept until you say so.")
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)

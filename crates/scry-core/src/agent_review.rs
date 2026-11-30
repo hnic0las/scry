@@ -5,7 +5,7 @@
 //! A finding is a proposal: a file, lines, a severity and a text. Nothing
 //! of it is the user's until they keep it, which makes it a private
 //! comment ([`crate::comments`]); dismissed, it is remembered so the next
-//! review does not bring it back.
+//! review is told to leave it out.
 //!
 //! One review of the agent is kept per branch review (`main...topic`),
 //! in `<git dir>/scry/agent-review/`: a file the app writes (the ask,
@@ -164,9 +164,15 @@ pub struct ReviewAnswer {
 pub struct Asked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<ReviewAsk>,
-    /// The findings dismissed, by id: one found again stays dismissed.
+    /// The findings dismissed, by id: one found again in the same
+    /// words stays dismissed.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dismissed: BTreeSet<String>,
+    /// What the dismissed findings said, for those the answer held when
+    /// they were dismissed: the next review is told to leave them out,
+    /// since the agent does not write the same words twice.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub declined: BTreeMap<String, Finding>,
     /// The findings kept, with the comment each became.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kept: BTreeMap<String, String>,
@@ -241,21 +247,42 @@ impl ReviewStore {
     }
 
     pub fn dismiss(&self, review: &str, findings: &[String]) -> io::Result<()> {
+        let answer = self.answer(review);
         self.change(review, |asked| {
-            asked.dismissed.extend(findings.iter().cloned());
+            for id in findings {
+                asked.dismissed.insert(id.clone());
+                let said = answer
+                    .iter()
+                    .flat_map(|answer| &answer.findings)
+                    .find(|finding| &finding.id == id);
+                if let Some(said) = said {
+                    asked.declined.insert(id.clone(), said.clone());
+                }
+            }
         })
     }
 
     pub fn restore(&self, review: &str, finding: &str) -> io::Result<()> {
         self.change(review, |asked| {
             asked.dismissed.remove(finding);
+            asked.declined.remove(finding);
         })
+    }
+
+    /// The comment a finding was kept as is deleted: the finding is a
+    /// proposal again.
+    pub fn unkeep(&self, review: &str, comment: &str) -> io::Result<()> {
+        if !self.asked(review).kept.values().any(|kept| kept == comment) {
+            return Ok(());
+        }
+        self.change(review, |asked| asked.kept.retain(|_, kept| kept != comment))
     }
 
     /// The finding became the comment `comment`.
     pub fn keep(&self, review: &str, finding: &str, comment: &str) -> io::Result<()> {
         self.change(review, |asked| {
             asked.dismissed.remove(finding);
+            asked.declined.remove(finding);
             asked.kept.insert(finding.to_string(), comment.to_string());
         })
     }
@@ -289,10 +316,13 @@ impl ReviewStore {
         self.open_asks().into_iter().find(|(_, ask)| ask.id == id)
     }
 
+    /// A file that is there and cannot be read is left as it is: what
+    /// the user dismissed and kept is not written over.
     fn change(&self, review: &str, change: impl FnOnce(&mut Asked)) -> io::Result<()> {
-        let mut asked = self.asked(review);
+        let file = self.file("asks", review);
+        let mut asked: Asked = read_stored(&file)?;
         change(&mut asked);
-        self.write(&self.file("asks", review), &asked)
+        self.write(&file, &asked)
     }
 
     fn file(&self, kind: &str, review: &str) -> PathBuf {
@@ -308,6 +338,26 @@ impl ReviewStore {
 
 fn read<T: for<'de> Deserialize<'de>>(file: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(file).ok()?).ok()
+}
+
+/// What the JSON file `file` holds, to change it and write it again:
+/// nothing when it is missing, and an error when it is there and cannot
+/// be read or understood, so that the caller does not replace it.
+pub(crate) fn read_stored<T: Default + for<'de> Deserialize<'de>>(file: &Path) -> io::Result<T> {
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(error) => return Err(error),
+    };
+    serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is not understood ({error}); it was left as it is",
+                file.display()
+            ),
+        )
+    })
 }
 
 /// The change of one file for the agent: each changed line with
@@ -450,9 +500,9 @@ fn rule_paths(text: &str) -> Vec<String> {
             inside = true;
             let value = value.trim().trim_start_matches('[').trim_end_matches(']');
             paths.extend(
-                value
-                    .split(',')
-                    .map(unquoted)
+                outside_braces(value)
+                    .into_iter()
+                    .map(|path| unquoted(&path))
                     .filter(|path| !path.is_empty()),
             );
         } else if inside {
@@ -463,7 +513,61 @@ fn rule_paths(text: &str) -> Vec<String> {
             }
         }
     }
-    paths
+    paths.iter().flat_map(|path| braces(path)).collect()
+}
+
+/// `value` cut at its commas, except those between braces:
+/// `src/*.{ts,tsx}, docs` is two patterns.
+fn outside_braces(value: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut depth = 0usize;
+    for character in value.chars() {
+        match character {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push(character);
+        }
+    }
+    parts
+}
+
+/// The patterns `pattern` stands for, one for each choice between its
+/// braces: `*.{ts,tsx}` is `*.ts` and `*.tsx`. Braces that do not close
+/// are kept as they are.
+fn braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (at, character) in pattern[open..].char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return vec![pattern.to_string()];
+    };
+    let (before, after) = (&pattern[..open], &pattern[close + 1..]);
+    outside_braces(&pattern[open + 1..close])
+        .iter()
+        .flat_map(|choice| braces(&format!("{before}{choice}{after}")))
+        .collect()
 }
 
 #[cfg(test)]
@@ -653,6 +757,72 @@ mod tests {
         store.keep(review, &one.id, "c2").unwrap();
         assert_eq!(store.asked(review).state(&one.id), State::Kept);
         assert!(store.asked("main...other").dismissed.is_empty());
+
+        // Its comment deleted, a kept finding is a proposal again.
+        store.unkeep(review, "c2").unwrap();
+        assert_eq!(store.asked(review).state(&one.id), State::Pending);
+        assert_eq!(store.asked(review).state(&two.id), State::Kept);
+    }
+
+    /// What a dismissed finding said is kept, for the next review to be
+    /// told, until the finding is restored or kept.
+    #[test]
+    fn what_a_dismissed_finding_said_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = ReviewStore::new(folder.path());
+        let review = "main...topic";
+        let (one, two) = (finding("Why?"), finding("And this?"));
+        store.ask(review, ask("R00000001", 10)).unwrap();
+        let answer = ReviewAnswer {
+            id: String::from("R00000001"),
+            by: String::from("agent 1"),
+            at: 20,
+            range: String::from("All changes"),
+            tip: String::from("t"),
+            merge_base: String::from("m"),
+            text: String::new(),
+            failed: false,
+            findings: vec![one.clone(), two.clone()],
+        };
+        store.give(review, &answer).unwrap();
+        store
+            .dismiss(review, &[one.id.clone(), two.id.clone()])
+            .unwrap();
+        assert_eq!(store.asked(review).declined[&one.id].text, "Why?");
+
+        store.restore(review, &one.id).unwrap();
+        store.keep(review, &two.id, "c1").unwrap();
+        assert!(store.asked(review).declined.is_empty());
+    }
+
+    /// A file of asks that cannot be understood is left as it is.
+    #[test]
+    fn a_file_not_understood_is_not_written_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = ReviewStore::new(folder.path());
+        let review = "main...topic";
+        store.ask(review, ask("R00000001", 10)).unwrap();
+        let file = store.file("asks", review);
+        fs::write(&file, "{\"dismissed\": [\"F1\"").unwrap();
+        assert!(store.dismiss(review, &[String::from("F2")]).is_err());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "{\"dismissed\": [\"F1\""
+        );
+    }
+
+    /// A rule's paths may hold choices between braces, as Claude Code
+    /// reads them.
+    #[test]
+    fn a_rule_s_paths_may_hold_braces() {
+        assert_eq!(
+            rule_paths("---\npaths: \"src/**/*.{ts,tsx}\", docs\n---\n"),
+            ["src/**/*.ts", "src/**/*.tsx", "docs"]
+        );
+        assert_eq!(
+            rule_paths("---\npaths:\n  - \"{a,b}/*.{c,h}\"\n  - \"x{y\"\n---\n"),
+            ["a/*.c", "a/*.h", "b/*.c", "b/*.h", "x{y"]
+        );
     }
 
     /// The agent is shown each change with lines around it, numbered on

@@ -249,17 +249,20 @@ fn test_data(file: &ChangedFile) -> Option<String> {
     if SETTINGS.contains(&file.name.as_str()) {
         return None;
     }
-    let folder = test_folder(&file.directory)?;
+    // Text and YAML among tests are often what builds or sets them up
+    // (CMakeLists.txt, requirements.txt, application.yml, a compose
+    // file): they are data only in a folder made for data.
+    let data_only = matches!(kind, "text" | "YAML");
+    let folder = test_folder(&file.directory, data_only)?;
     Some(format!("test data: {kind} under {folder}"))
 }
 
 /// The deepest folder of tests or of their data `directory` is under,
-/// with its trailing slash.
-fn test_folder(directory: &str) -> Option<String> {
-    const FOLDERS: [&str; 13] = [
-        "test",
-        "tests",
-        "__tests__",
+/// with its trailing slash. With `data_only`, a folder of data: one
+/// named for it, or `data` under a folder of tests.
+fn test_folder(directory: &str, data_only: bool) -> Option<String> {
+    const TESTS: [&str; 3] = ["test", "tests", "__tests__"];
+    const DATA: [&str; 10] = [
         "fixture",
         "fixtures",
         "__fixtures__",
@@ -273,16 +276,19 @@ fn test_folder(directory: &str) -> Option<String> {
     ];
     let mut end = 0;
     let mut found = None;
+    let mut among_tests = false;
     for part in directory.split_inclusive('/') {
         end += part.len();
         let name = part.trim_end_matches('/');
+        let lower = name.to_lowercase();
         // "ScryTests", "UnitTest": an Xcode or .NET test target.
-        if FOLDERS.contains(&name.to_lowercase().as_str())
-            || name.ends_with("Tests")
-            || name.ends_with("Test")
-        {
+        let tests =
+            TESTS.contains(&lower.as_str()) || name.ends_with("Tests") || name.ends_with("Test");
+        let data = DATA.contains(&lower.as_str()) || (data_only && among_tests && lower == "data");
+        if data || (tests && !data_only) {
             found = Some(directory[..end].to_string());
         }
+        among_tests |= tests;
     }
     found
 }
@@ -429,8 +435,12 @@ fn heads(
             FileState::Deleted => file.old_id.as_deref(),
             _ => file.new_id.as_deref(),
         };
-        if let Some(id) = id {
-            asked.push((place, id));
+        let Some(id) = id else { continue };
+        // A blob read once is not read again: the list is made again at
+        // each refresh, and git hands whole blobs over.
+        match read_heads().get(id) {
+            Some(head) => heads[place] = Some(head.clone()),
+            None => asked.push((place, id)),
         }
     }
     if asked.is_empty() {
@@ -443,7 +453,7 @@ fn heads(
     // "<id> <type> <size>\n<content>\n" for each, or "<id> missing\n".
     let bytes = output.stdout;
     let mut from = 0;
-    for (place, _) in asked {
+    for (place, id) in asked {
         let Some(line_end) = bytes[from..].iter().position(|byte| *byte == b'\n') else {
             break;
         };
@@ -461,11 +471,28 @@ fn heads(
             break;
         }
         if kind == "blob" {
-            heads[place] = Some(bytes[from..from + length.min(HEAD)].to_vec());
+            let head = bytes[from..from + length.min(HEAD)].to_vec();
+            let mut read = read_heads();
+            if read.len() >= MAX_HEADS_KEPT {
+                read.clear();
+            }
+            read.insert(id.to_string(), head.clone());
+            heads[place] = Some(head);
         }
         from += length + 1;
     }
     heads
+}
+
+/// The most heads kept: about 5 MB.
+const MAX_HEADS_KEPT: usize = 5_000;
+
+/// The heads read from git so far, by blob id: an id names one content,
+/// in any repository.
+fn read_heads() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<u8>>> {
+    static READ: std::sync::Mutex<BTreeMap<String, Vec<u8>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    READ.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn disk_head(path: &Path) -> Option<Vec<u8>> {
@@ -691,16 +718,15 @@ impl Rules {
     /// The file is read again first: another window may have written
     /// other rules since.
     fn change(&mut self, change: impl FnOnce(&mut Vec<String>)) -> io::Result<()> {
-        let mut stored = read(&self.file);
+        // A file that cannot be read is not written over.
+        let mut stored: Stored = crate::agent_review::read_stored(&self.file)?;
         change(&mut stored.rules);
         self.patterns = stored.rules.clone();
         if let Some(folder) = self.file.parent() {
             fs::create_dir_all(folder)?;
         }
         // Written beside, then moved: a reader never sees half a file.
-        let beside = self.file.with_extension("json.new");
-        fs::write(&beside, serde_json::to_vec_pretty(&stored)?)?;
-        fs::rename(&beside, &self.file)
+        crate::session::write_atomically(&self.file, &serde_json::to_string_pretty(&stored)?)
     }
 }
 
@@ -800,6 +826,7 @@ mod tests {
                 "AppTests/Fixtures/user.yml",
                 "test data: YAML under AppTests/Fixtures/",
             ),
+            ("tests/data/names.txt", "test data: text under tests/data/"),
             (
                 "pkg/sync/testdata/big.golden",
                 "test data: golden file under pkg/sync/testdata/",
@@ -817,6 +844,11 @@ mod tests {
             "config/settings.json",
             "tests/package.json",
             "latest/data.json",
+            // What builds tests or sets them up, not what they read.
+            "tests/CMakeLists.txt",
+            "tests/requirements.txt",
+            "tests/docker-compose.yml",
+            "src/test/resources/application.yml",
         ] {
             assert_eq!(named(path), None, "{path}");
         }

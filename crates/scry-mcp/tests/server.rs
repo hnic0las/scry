@@ -1679,7 +1679,17 @@ fn a_review_asked_in_scry_is_read_and_answered() {
     // An ask the agent could not review.
     let mut again = store.asked("main...feature").ask.unwrap();
     again.id = String::from("R00000002");
+    // What the user dismissed is told to the next review.
+    store
+        .dismiss("main...feature", std::slice::from_ref(&on_a.id))
+        .unwrap();
     store.ask("main...feature", again).unwrap();
+    let shown = text(&mut server, "review", json!({ "id": "R00000002" }));
+    assert!(
+        shown.contains("The user dismissed these findings of an earlier review.")
+            && shown.contains("  Sources/a.swift:2-2 x is now 3: callers expecting 1 break.\n"),
+        "{shown}"
+    );
     let (refused, is_error) = call(
         &mut server,
         "findings",

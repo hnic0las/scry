@@ -257,7 +257,9 @@ impl Review {
             "--first-parent",
             "--reverse",
             "--diff-merges=first-parent",
-            "--no-renames",
+            // As the list of a commit's files pairs them: a rename is
+            // one file there, and one here.
+            "--find-renames",
             "--name-only",
             "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s",
             "--end-of-options",

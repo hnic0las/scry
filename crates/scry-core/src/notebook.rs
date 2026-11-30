@@ -7,6 +7,7 @@
 //! array, in a form where any resolution is still a valid notebook.
 
 use std::collections::HashSet;
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::ser::PrettyFormatter;
@@ -1185,13 +1186,101 @@ fn write(value: &Value, indent: &str) -> String {
     let mut bytes = Vec::new();
     let mut serializer = serde_json::Serializer::with_formatter(
         &mut bytes,
-        PrettyFormatter::with_indent(indent.as_bytes()),
+        Jupyter(PrettyFormatter::with_indent(indent.as_bytes())),
     );
     // Writing JSON values to memory does not fail.
     let _ = value.serialize(&mut serializer);
     let mut text = String::from_utf8(bytes).unwrap_or_default();
     text.push('\n');
     text
+}
+
+/// Indented JSON with numbers as Python writes them, so that a number
+/// in a cell nobody touched (`1e-05` in an output) is written back as it
+/// was, and the next save in Jupyter changes nothing.
+struct Jupyter<'a>(PrettyFormatter<'a>);
+
+impl serde_json::ser::Formatter for Jupyter<'_> {
+    fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        writer.write_all(python_float(value).as_bytes())
+    }
+
+    fn begin_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.begin_array(writer)
+    }
+
+    fn end_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_array(writer)
+    }
+
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.0.begin_array_value(writer, first)
+    }
+
+    fn end_array_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_array_value(writer)
+    }
+
+    fn begin_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.begin_object(writer)
+    }
+
+    fn end_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_object(writer)
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.0.begin_object_key(writer, first)
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.begin_object_value(writer)
+    }
+
+    fn end_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_object_value(writer)
+    }
+}
+
+/// `value` as Python's `repr` writes a float: the shortest digits that
+/// read back the same, with an exponent under `1e-04` and from `1e+16`
+/// (`1e-05`, `1.5e+20`), and `.0` after a whole number.
+fn python_float(value: f64) -> String {
+    let shortest = format!("{value:e}");
+    let Some((mantissa, exponent)) = shortest.split_once('e') else {
+        return shortest;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return shortest;
+    };
+    if !(-4..16).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{mantissa}e{sign}{:02}", exponent.abs());
+    }
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    let digits: String = mantissa.chars().filter(|digit| *digit != '.').collect();
+    if exponent < 0 {
+        let zeros = "0".repeat(exponent.unsigned_abs() as usize - 1);
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    let whole = exponent as usize + 1;
+    if digits.len() <= whole {
+        let zeros = "0".repeat(whole - digits.len());
+        format!("{sign}{digits}{zeros}.0")
+    } else {
+        format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+    }
 }
 
 #[cfg(test)]
@@ -1595,6 +1684,15 @@ mod tests {
         assert!(merge.text.ends_with("}\n"));
         // Nothing to merge: the file is ours, byte for byte.
         assert_eq!(merged(&base, &ours, &base, Outputs::Ours).text, ours);
+    }
+
+    /// Numbers are written as Python writes them, so a cell nobody
+    /// touched comes back as Jupyter left it.
+    #[test]
+    fn numbers_are_written_as_python_writes_them() {
+        let text = "{\n \"a\": [\n  1e-05,\n  1e+16,\n  0.0001,\n  1000000000000000.0,\n  1.5e-07,\n  -2.5,\n  3.0,\n  12,\n  -0.0,\n  1.2345e+20,\n  123.456\n ]\n}\n";
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(write(&value, " "), text);
     }
 
     #[test]

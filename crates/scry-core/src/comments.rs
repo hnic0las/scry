@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_review::read_stored;
+use crate::session::write_atomically;
+
 /// The side of the change a comment is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -215,7 +218,9 @@ impl Comments {
     /// The file is read again first: another window may have written
     /// other comments since.
     fn change(&mut self, change: impl FnOnce(&mut Vec<Comment>)) -> io::Result<()> {
-        let mut stored = read(&self.file);
+        // A file that cannot be read is not written over: these drafts
+        // are kept nowhere else.
+        let mut stored: Stored = read_stored(&self.file)?;
         let mut comments = stored.reviews.remove(&self.review).unwrap_or_default();
         change(&mut comments);
         if !comments.is_empty() {
@@ -226,9 +231,7 @@ impl Comments {
             fs::create_dir_all(folder)?;
         }
         // Written beside, then moved: a reader never sees half a file.
-        let beside = self.file.with_extension("json.new");
-        fs::write(&beside, serde_json::to_vec_pretty(&stored)?)?;
-        fs::rename(&beside, &self.file)
+        write_atomically(&self.file, &serde_json::to_string_pretty(&stored)?)
     }
 }
 
@@ -344,5 +347,25 @@ mod tests {
         assert_eq!(Comments::load(folder.path(), "main...topic").all().len(), 2);
         assert_eq!(Comments::load(folder.path(), "main...other").all().len(), 1);
         assert!(folder.path().join("scry/comments.json").exists());
+    }
+
+    /// A file that cannot be understood is left as it is: writing a
+    /// comment then would lose every other one.
+    #[test]
+    fn a_file_not_understood_is_not_written_over() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut comments = Comments::load(folder.path(), "main...topic");
+        comments
+            .add("a.rs", Side::New, 2, lines(&["let a = 1;"]), "Why?", 100)
+            .unwrap();
+        let file = folder.path().join("scry/comments.json");
+        let cut = &fs::read(&file).unwrap()[..40];
+        fs::write(&file, cut).unwrap();
+        assert!(
+            comments
+                .add("a.rs", Side::New, 3, lines(&["x"]), "More", 200)
+                .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), cut);
     }
 }

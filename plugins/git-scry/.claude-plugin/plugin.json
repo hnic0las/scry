@@ -1,6 +1,6 @@
 {
   "name": "git-scry",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Resolve merge conflicts with Scry's facts and record why, for the user to review in Scry, and answer what the user asks for in Scry: explanations of a conflict or of lines selected in a change, proposed resolutions, and the review of a branch as findings to keep or dismiss. Needs the Scry app (0.2 or later).",
   "author": { "name": "hnic0las" },
   "homepage": "https://github.com/hnic0las/scry",

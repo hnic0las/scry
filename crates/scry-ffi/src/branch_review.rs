@@ -612,6 +612,14 @@ mod tests {
         assert_eq!(all.agent_review().findings[1].state, FindingState::Pending);
         assert!(all.keep_finding("F00000000".into()).is_err());
 
+        // Its comment deleted, a kept finding is a proposal again, and
+        // can be kept anew.
+        all.delete_comment(comment.clone()).unwrap();
+        assert_eq!(all.agent_review().findings[0].state, FindingState::Pending);
+        let anew = first.keep_finding(found[0].id.clone()).unwrap();
+        assert_eq!(all.review_comments().len(), 1);
+        assert_eq!(all.review_comments()[0].id, anew);
+
         // Asked again and taken back: the answer stays.
         all.ask_review("All changes".into()).unwrap();
         assert!(all.agent_review().asked_at.is_some());

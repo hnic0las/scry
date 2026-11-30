@@ -245,6 +245,15 @@ impl Watch {
         // only, when several see it gone together.
         let taken = self.claims.join(format!("{name}.taken-{id}"));
         if fs::rename(&file, &taken).is_ok() {
+            // Another watcher may have taken it and claimed in between:
+            // what was renamed is then its live claim, which goes back.
+            let held = fs::read_to_string(&taken).unwrap_or_default();
+            if held.trim() != claimer {
+                let _ = fs::hard_link(&taken, &file);
+                let _ = fs::remove_file(&taken);
+                self.deferred.push(held.trim().to_string());
+                return false;
+            }
             let _ = fs::remove_file(&taken);
             if make() {
                 return true;

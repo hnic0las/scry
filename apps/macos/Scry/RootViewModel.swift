@@ -246,7 +246,8 @@ final class RootViewModel {
     func openChanges(_ request: ChangesRequest) async {
         // `base...branch` is a branch's own changes: its review.
         if let (base, branch) = Self.reviewEnds(of: request) {
-            return await openReview(root: request.root, branch: branch, base: base)
+            await openReview(root: request.root, branch: branch, base: base)
+            return
         }
         guard opening == nil else { return }
         opening = URL(fileURLWithPath: request.root).lastPathComponent
@@ -347,8 +348,11 @@ final class RootViewModel {
 
     /// Reads `branch` against `base` and shows all its changes, on the
     /// file at `file` when it is among them.
-    func openReview(root: String, branch: String, base: String, file: String? = nil) async {
-        guard opening == nil else { return }
+    /// `false` when another repository or review is opening: nothing
+    /// was done.
+    @discardableResult
+    func openReview(root: String, branch: String, base: String, file: String? = nil) async -> Bool {
+        guard opening == nil else { return false }
         opening = URL(fileURLWithPath: root).lastPathComponent
         defer { opening = nil }
         do {
@@ -359,6 +363,7 @@ final class RootViewModel {
         } catch {
             openError = error.message
         }
+        return true
     }
 
     /// Shows the review read from `source`, as the window's first place.
@@ -378,10 +383,31 @@ final class RootViewModel {
         review.change = { [weak self] in
             self?.startReview(root: info.root, branch: info.branch, base: info.base)
         }
-        review.reload = { [weak self] in
-            guard let self else { return }
-            let file = self.changes?.selected?.path
-            Task { await self.openReview(root: info.root, branch: info.branch, base: info.base, file: file) }
+        review.reload = { [weak self, weak review] in
+            guard let self, let review else { return true }
+            // A comment being written is not lost to a commit landing on
+            // the branch: the review is read again once it is saved.
+            let shown = self.changes?.review === review ? self.changes : nil
+            if shown?.composer != nil { return false }
+            let file = shown?.selected?.path
+            // The range on screen, by its commits: it is shown again when
+            // the branch still has them.
+            let range = shown?.range ?? .all
+            let known = review.info.commits
+            let commits = range.ends.map { ends in ends.filter(known.indices.contains).map { known[$0].id } } ?? []
+            guard await self.openReview(root: info.root, branch: info.branch, base: info.base, file: file)
+            else { return false }
+            if let again = self.changes?.review, again !== review, !commits.isEmpty,
+               let first = again.info.commits.firstIndex(where: { $0.id == commits[0] }),
+               again.info.commits.dropFirst(first).prefix(commits.count).map(\.id) == commits {
+                again.select(
+                    commits.count == 1
+                        ? .commit(at: UInt32(first))
+                        : .commits(first: UInt32(first), end: UInt32(first + commits.count - 1)),
+                    file: file
+                )
+            }
+            return true
         }
         editor = nil
         overview = nil
@@ -394,6 +420,9 @@ final class RootViewModel {
     /// or after it, for Back, when `step`.
     private func show(_ range: BranchRange, of review: BranchReviewModel, file: String?, step: Bool) {
         if let changes, changes.review === review, changes.range == range { return }
+        // Another range takes the place of a comment being written:
+        // it asks first, as Esc does.
+        if let changes, changes.review === review, changes.holdsTypedComment() { return }
         let place = Place.changes(changesViewModel(
             review.source.changesSource(range: range), startAt: file, review: review, range: range
         ))

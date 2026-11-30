@@ -75,7 +75,12 @@ final class BranchReviewModel {
     /// Opens the sheet again, to change the branch or the base.
     @ObservationIgnored var change: () -> Void = {}
     /// Reads the review again: the branch moved.
-    @ObservationIgnored var reload: () -> Void = {}
+    /// Reads the review again; `false` when it could not for now (a
+    /// comment is being written, another review is opening), and the
+    /// next change of the repository asks again.
+    @ObservationIgnored var reload: () async -> Bool = { true }
+    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var refreshAgain = false
 
     init(
         source: BranchReviewSource,
@@ -94,6 +99,23 @@ final class BranchReviewModel {
 
     /// "7 commits".
     var commitsText: String { commitCount == 1 ? "1 commit" : "\(commitCount) commits" }
+
+    /// `refreshProgress`, once for the marks set in a row: a folder
+    /// marked viewed is one reading of the branch, not one per file.
+    func refreshProgressSoon() {
+        guard !refreshing else {
+            refreshAgain = true
+            return
+        }
+        refreshing = true
+        Task {
+            repeat {
+                refreshAgain = false
+                await refreshProgress()
+            } while refreshAgain
+            refreshing = false
+        }
+    }
 
     /// Reads what was viewed, commit by commit and in all changes.
     func refreshProgress() async {
@@ -117,8 +139,7 @@ final class BranchReviewModel {
         guard let watcher else { return }
         let source = source
         for await _ in watcher() {
-            if await Task.detached(operation: { source.moved() }).value {
-                reload()
+            if await Task.detached(operation: { source.moved() }).value, await reload() {
                 return
             }
         }
