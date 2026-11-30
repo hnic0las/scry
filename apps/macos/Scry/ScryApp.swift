@@ -107,6 +107,9 @@ struct OpenActions {
     let enabled: Bool
     let repository: () -> Void
     let file: () -> Void
+    /// Starts the review of a branch of the repository on screen; `nil`
+    /// with no repository.
+    var review: (() -> Void)?
 }
 
 /// What View ▸ Layout does in the merge editor that has the focus.
@@ -222,6 +225,10 @@ struct OpenCommands: View {
         Button(Shortcut.openConflictedFile.title) { actions?.file() }
             .keyboardShortcut(Shortcut.openConflictedFile)
             .disabled(actions?.enabled != true)
+        Divider()
+        Button(Shortcut.reviewBranch.title) { actions?.review?() }
+            .keyboardShortcut(Shortcut.reviewBranch)
+            .disabled(actions?.review == nil)
     }
 }
 
@@ -240,6 +247,16 @@ struct RootView: View {
     @State private var commandHold = CommandHold()
     @Environment(\.controlActiveState) private var activeState
     @Environment(\.dismissWindow) private var dismissWindow
+
+    /// What File ▸ Review a Branch… does: the sheet for the repository
+    /// on screen, or a folder to choose first; nothing over the editor.
+    private var reviewAction: (() -> Void)? {
+        if let root = viewModel.reviewRoot {
+            return { viewModel.startReview(root: root) }
+        }
+        guard viewModel.canOpen, viewModel.editor == nil else { return nil }
+        return { chooseReview() }
+    }
 
     var body: some View {
         Group {
@@ -264,7 +281,12 @@ struct RootView: View {
                     error: viewModel.openError,
                     chooseRepository: chooseRepository,
                     chooseFile: chooseFile,
-                    openFolder: { path in Task { await viewModel.openRepository(path) } }
+                    openFolder: { path in Task { await viewModel.openRepository(path) } },
+                    chooseReview: chooseReview,
+                    review: { path in viewModel.startReview(root: path) },
+                    reviewBranch: { path, branch in
+                        Task { await viewModel.openReview(root: path, branch: branch.branch, base: branch.base) }
+                    }
                 )
             } else {
                 // Under git mergetool, whose file could not be opened.
@@ -290,8 +312,14 @@ struct RootView: View {
         .focusedSceneValue(\.openActions, OpenActions(
             enabled: viewModel.canOpen,
             repository: chooseRepository,
-            file: chooseFile
+            file: chooseFile,
+            review: reviewAction
         ))
+        .sheet(item: Binding(
+            get: { viewModel.reviewStart }, set: { if $0 == nil { viewModel.cancelReviewStart() } }
+        )) { start in
+            ReviewStartSheet(viewModel: start) { viewModel.cancelReviewStart() }
+        }
         .focusedSceneValue(\.shortcutActions, ShortcutActions { viewModel.showShortcuts() })
         .sheet(item: Binding(get: { viewModel.shortcuts }, set: { if $0 == nil { viewModel.closeShortcuts() } })) { shortcuts in
             KeyboardShortcutsView(viewModel: shortcuts) { viewModel.closeShortcuts() }
@@ -339,6 +367,19 @@ struct RootView: View {
         panel.message = "Choose a repository: Scry shows its operation in progress, or what is not committed"
         if panel.runModal() == .OK, let url = panel.url {
             Task { await viewModel.openRepository(url.path) }
+        }
+    }
+
+    /// Asks for a repository, then shows the sheet that starts a review
+    /// in it.
+    private func chooseReview() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a repository: Scry then asks which branch to review, and against what"
+        if panel.runModal() == .OK, let url = panel.url {
+            viewModel.startReview(root: url.path)
         }
     }
 

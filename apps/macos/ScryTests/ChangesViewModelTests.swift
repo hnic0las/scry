@@ -72,6 +72,13 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         self.viewed.append((index, viewed))
     }
 
+    /// The lines of each file a later commit changes again, by index.
+    var laterLines: [UInt32: [LaterLines]] = [:]
+
+    func changedLater(index: UInt32) -> [LaterLines] {
+        laterLines[index] ?? []
+    }
+
     var facts: [UInt32: FileFacts] = [:]
 
     func fileFacts(index: UInt32) -> FileFacts {
@@ -695,12 +702,12 @@ struct ChangesViewModelTests {
         let viewModel = ChangesViewModel(source: sample(), defaults: defaults())
         await viewModel.load()
         #expect(viewModel.toolbarHints == [.nextChange, .changesLayout, .blame, .refreshChanges, .toggleInspector])
-        #expect(viewModel.hintStrip == [.nextFile, .viewed, .openRepository, .keyboardShortcuts])
+        #expect(viewModel.hintStrip == [.nextFile, .viewed, .filterFiles, .openRepository, .keyboardShortcuts])
 
         await viewModel.select(viewModel.files[2])
         // The last file has no text here: nothing to blame.
         #expect(viewModel.toolbarHints == [.previousChange, .changesLayout, .refreshChanges, .toggleInspector])
-        #expect(viewModel.hintStrip == [.previousFile, .viewed, .openRepository, .keyboardShortcuts])
+        #expect(viewModel.hintStrip == [.previousFile, .viewed, .filterFiles, .openRepository, .keyboardShortcuts])
     }
 
     // MARK: Live refresh

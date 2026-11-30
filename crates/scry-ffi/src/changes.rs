@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use scry_core::branch_review;
 use scry_core::diff::{self, Comparison, Marks};
 use scry_core::file_blame::Target;
 use scry_core::git::{GitCli, GitError};
@@ -53,6 +54,15 @@ pub struct ChangesHeader {
     /// The commit a file's history goes back from; `None` for HEAD, with
     /// what is not committed before it.
     pub history_from: Option<String>,
+    /// What follows each side's name in the bar above the file, in a
+    /// review: "merge base 4d5e6f7", "commit 2 of 7". Empty otherwise.
+    #[uniffi(default = "")]
+    pub old_note: String,
+    #[uniffi(default = "")]
+    pub new_note: String,
+    /// A range of a branch's review.
+    #[uniffi(default = false)]
+    pub review: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -292,6 +302,9 @@ enum Source {
         git_dir: PathBuf,
         scope: diff::Scope,
         paths: Vec<String>,
+        /// The review this is a range of, with the place of the range's
+        /// last commit; `None` for the last commit of the branch.
+        review: Option<(Arc<branch_review::Review>, Option<usize>)>,
     },
     /// Two files `git difftool` handed over; `name` is the file's path in
     /// the repository, when git gave it.
@@ -412,6 +425,7 @@ impl ChangeSet {
                 root,
                 scope,
                 paths,
+                review: None,
             },
             files: Mutex::new(Vec::new()),
             explained: Mutex::new(None),
@@ -434,6 +448,7 @@ impl ChangeSet {
                 root,
                 scope,
                 paths: Vec::new(),
+                review: None,
             },
             files: Mutex::new(Vec::new()),
             explained: Mutex::new(None),
@@ -482,8 +497,12 @@ impl ChangeSet {
                 root,
                 scope,
                 git_dir,
+                review,
                 ..
             } => ChangesHeader {
+                old_note: scope.old_note.clone(),
+                new_note: scope.new_note.clone(),
+                review: review.is_some(),
                 git_dir: git_dir.display().to_string(),
                 repository: root
                     .file_name()
@@ -492,7 +511,12 @@ impl ChangeSet {
                 root: root.display().to_string(),
                 title: scope.title.clone(),
                 detail: scope.detail.clone(),
-                sentence: scope.sentence(),
+                sentence: match review {
+                    Some((review, _)) => {
+                        format!("Review of {} against {}", review.branch, review.base)
+                    }
+                    None => scope.sentence(),
+                },
                 branch: scope.branch.clone(),
                 old_label: scope.old_label.clone(),
                 new_label: scope.new_label.clone(),
@@ -527,6 +551,9 @@ impl ChangeSet {
                 git_dir: String::new(),
                 has_history: false,
                 history_from: None,
+                old_note: String::new(),
+                new_note: String::new(),
+                review: false,
             },
             Source::Folders { .. } => ChangesHeader {
                 repository: String::from("git difftool"),
@@ -544,6 +571,9 @@ impl ChangeSet {
                 git_dir: String::new(),
                 has_history: false,
                 history_from: None,
+                old_note: String::new(),
+                new_note: String::new(),
+                review: false,
             },
         }
     }
@@ -707,6 +737,91 @@ impl ChangeSet {
         };
         let read = self.read(&file, marks)?;
         Ok(file_diff(read, Path::new(&file.path)))
+    }
+}
+
+impl ChangeSet {
+    /// A range of `review` in the repository at `root`: `end` is the
+    /// place of the range's last commit, `None` for all changes.
+    pub(crate) fn of_review(
+        git: GitCli,
+        root: PathBuf,
+        git_dir: PathBuf,
+        review: Arc<branch_review::Review>,
+        range: branch_review::Range,
+    ) -> Arc<ChangeSet> {
+        Arc::new(ChangeSet {
+            source: Source::Repository {
+                git_dir,
+                git,
+                root,
+                scope: review.scope(range),
+                paths: Vec::new(),
+                review: Some((review.clone(), range.within(review.commits.len()).end())),
+            },
+            files: Mutex::new(Vec::new()),
+            explained: Mutex::new(None),
+            git_dir: OnceLock::new(),
+        })
+    }
+}
+
+/// Lines of the file on screen that a later commit of the reviewed
+/// branch changes or removes again.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LaterLines {
+    /// The first line, from 1, on the new side.
+    pub first: u32,
+    pub count: u32,
+    /// The place of that commit among the review's, from 0.
+    pub commit: u32,
+    pub short_id: String,
+}
+
+#[uniffi::export]
+impl ChangeSet {
+    /// In a review's range that stops before the branch's last commit:
+    /// the lines the file at `index` adds or changes that a later commit
+    /// changes again. Empty everywhere else.
+    pub fn changed_later(&self, index: u32) -> Vec<LaterLines> {
+        let Source::Repository {
+            git,
+            review: Some((review, Some(end))),
+            ..
+        } = &self.source
+        else {
+            return Vec::new();
+        };
+        let Some(file) = self
+            .lock()
+            .get(index as usize)
+            .map(|listed| listed.file.clone())
+        else {
+            return Vec::new();
+        };
+        if file.state == diff::FileState::Deleted {
+            return Vec::new();
+        }
+        let later = branch_review::changed_later(git, review, *end, &file.path);
+        if later.is_empty() {
+            return Vec::new();
+        }
+        let Ok(diff::FileDiff::Text(text)) = self.read(&file, Marks::Auto) else {
+            return Vec::new();
+        };
+        branch_review::later_on_changed_lines(&later, &text)
+            .into_iter()
+            .map(|run| LaterLines {
+                first: run.first as u32,
+                count: run.count as u32,
+                commit: run.commit as u32,
+                short_id: review
+                    .commits
+                    .get(run.commit)
+                    .map(|commit| commit.short_id.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 }
 

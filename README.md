@@ -46,13 +46,18 @@ To read a change, in any repository:
 | Terminal | `git scry` | With no operation in progress, opens the app on everything not committed, as `git scry diff` does |
 | Terminal | `git scry diff` | Opens everything not committed: staged, not staged and new files |
 | Terminal | `git scry diff --staged` | Opens what the next commit holds |
-| Terminal | `git scry diff main`, `main..topic`, `main...topic` | Opens the working copy against a commit, one commit against another, or a branch against its merge base |
+| Terminal | `git scry diff main`, `main..topic` | Opens the working copy against a commit, or one commit against another |
+| Terminal | `git scry diff main...topic` | Opens the review of `topic` against `main`: the branch's own changes, all at once or commit by commit |
+| Scry | File ▸ Review a Branch… (⇧⌘R) | The same, with the branch and its base chosen in a sheet |
+| Scry | Review, on a recent repository | Opens the review of the branch checked out there, when it has commits its base has not |
 | Terminal | `git scry diff --print` | Prints the list of files instead (`--print=unified` or `--print=split` for each file whole) |
 | Terminal | `git scry log <file>` | Opens one file's history, followed through its renames (`--print` to list it) |
 | Terminal | `git difftool` | Opens each file in a reduced window, once Scry is git's diff tool |
 | Scry | ⌥⌘↓ and ⌥⌘↑, ⌃⌘↓ and ⌃⌘↑ | Next and previous change, next and previous file |
 | Scry | ⌥⌘L | Unified or split |
 | Scry | ⌥⌘V | Marks the file viewed and goes to the next one that is not |
+| Scry | ⌥⌘F | Filters the list of files by part of a path |
+| Scry | ⌥⌘K, ⌥⌘← and ⌥⌘→ | In a review: the range of commits, and the previous and next commit |
 | Scry | ⌘Y, ⌥⌘B | The file's history, and blame |
 | Scry | ⌃⌘E on selected lines | Explain: your Claude Code session open in the repository says what the lines do and why they changed |
 
@@ -129,13 +134,14 @@ Each of these gets its own view:
 ![Reading a change: each file marked viewed in turn with ⌥⌘V, its folder closing once all its files are viewed, then lines selected and explained by Claude Code](.github/screenshots/diff-viewer.gif)
 
 - **The whole change in one window**: `git scry diff` lists the files that differ and shows the selected one **whole**, not as hunks, with its changes coloured in place, syntax colours and word-level marks. Unified by default, or split (⌥⌘L).
-- **The list as you want it**: by folder or flat, in git's groups (Staged, Not staged, Untracked) for what is not committed. A change map beside the file has one mark per block; ⌥⌘↓ goes from block to block, then to the next file.
+- **The list as you want it**: by folder or flat, narrowed by a filter on the paths (⌥⌘F), in git's groups (Staged, Not staged, Untracked) for what is not committed. A change map beside the file has one mark per block; ⌥⌘↓ goes from block to block, then to the next file.
 - **Viewed** (⌥⌘V): mark a file once read. The mark is tied to the file's content: a file that changes afterwards says "changed since viewed". A folder closes when all its files are viewed, and a right click on a folder or a group marks all its files.
 - **Live**: the window follows the repository while you, or an agent, write in it. The lines you are reading stay where they are, and files that changed or arrived get a dot.
 - **The inspector** (⌃⌘I) says what the file is (state, lines, sizes, last commit) and lists its blocks; a click goes to one.
 - **One file's history** (⌘Y, or `git scry log <file>`): what is not committed of it, then each commit that touched it, followed through its renames, each against its parent or against a point you pin. On a commit, the inspector shows its whole message, its author, date, id and parent, and the files it changed; a click on one opens the whole commit on that file. The history is live too: a commit made meanwhile arrives in the list with a dot, and what is not committed is read again where you are reading.
 - **Blame** (⌥⌘B): who last wrote each line and when, beside the code; a click on a line opens the history on its commit.
 - **Explain the selected lines** (⌃⌘E): click line numbers to select whole lines, and your Claude Code session says what they do and why they changed. The explanation stays with its lines, and says so when they changed after it was written. Nothing is written to your files.
+- **Review a branch** (⇧⌘R, the Review button of a recent repository, or `git scry diff main...topic`): the branch's own commits against its base, which git suggests and you can change. Read **all changes** at once, **one commit**, or a **range** of them (shift-click), from the Range section above the files; ⌥⌘← and ⌥⌘→ step through the commits. "Viewed" is kept per range: a ring beside each commit says whether it is read, and a file viewed in every commit that touched it counts as viewed in all changes. In one commit, a line that a later commit of the branch changes again is dimmed, with "changed again in a1b2c3d" to go there. Nothing leaves your Mac.
 - **`git difftool`** opens Scry too, in a reduced window: git hands over two files and nothing else, so it has no list, no history and no blame.
 - Read only: the diff viewer never stages, commits or changes a file.
 
@@ -177,8 +183,8 @@ Scry's merges are checked against `git merge-file` on generated conflicts, line 
 
 - **Suggest for a whole file** and **Ask** on a conflict, and Explain and Suggest with other models: your own Claude API key, a local model, Apple's on-device model. Every proposal keeps its source, is checked by code and is accepted by you; no agent stages, commits, pushes or posts.
 - **More files merged well**: storyboards and `.xib` files; migrations both sides added (Django, Alembic, Rails `schema.rb`), which leave two heads without any text conflict; `.strings` in UTF-16, Android `strings.xml`, `.po`, `.resx`; `CHANGELOG.md`, where both sides add at the top; running `npm install` or `yarn install` directly to repair their lockfiles.
-- **More in the diff viewer**: a filter on the list of files, and hiding generated files and lockfiles.
-- **Review of branches and pull requests**, with built-in checks such as secret scanning.
+- **More in the review of a branch**: hiding generated files, lockfiles and test data with a reason for each; private comments on lines; a first review by your Claude Code session.
+- **Pull requests**: reading and reviewing GitHub pull requests on the same screens, with built-in checks such as secret scanning.
 - **Editing the whole file**, not only conflicts.
 - **Other front ends**: the core holds all the logic and is built and tested on macOS, Linux and Windows, so another app could use it.
 

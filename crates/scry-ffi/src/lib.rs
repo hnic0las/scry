@@ -35,6 +35,7 @@ use scry_core::words;
 uniffi::setup_scaffolding!();
 
 mod agent;
+mod branch_review;
 mod changes;
 mod cli_command;
 mod file_blame;
@@ -44,9 +45,14 @@ pub use agent::{
     AgentSetup, AgentSetupState, agent_setup, allow_plugin_tools, install_plugin,
     remove_old_server, uninstall_plugin,
 };
+pub use branch_review::{
+    BranchChoice, BranchCommit, BranchOptions, BranchProgress, BranchRange, BranchReview,
+    BranchReviewInfo, BranchRing, BranchSummary, ReviewableBranch, branch_options, branch_summary,
+    reviewable_branch, suggested_base,
+};
 pub use changes::{
     ChangeGroup, ChangeSet, ChangeState, ChangesFile, ChangesHeader, DiffChange, DiffLine, DiffRow,
-    DiffRowKind, FileDiffInfo, FileFacts, LastCommit, RepositoryWaiting, TextDiffInfo,
+    DiffRowKind, FileDiffInfo, FileFacts, LastCommit, LaterLines, RepositoryWaiting, TextDiffInfo,
     UnifiedDiffLine, UnifiedKind, repository_waiting,
 };
 pub use cli_command::{CliCommandState, cli_command_state, install_cli_command};

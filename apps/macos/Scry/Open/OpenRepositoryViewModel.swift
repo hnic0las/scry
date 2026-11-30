@@ -34,7 +34,17 @@ final class OpenRepositoryViewModel {
         let path: String
         /// What waits in it; `nil` until it is read.
         var waiting: RepositoryWaiting?
+        /// The branch checked out, when it has commits to review.
+        var branch: ReviewableBranch?
         var id: String { path }
+
+        /// "feature/offline-sync · 4 commits not on main".
+        var branchText: String? {
+            branch.map { branch in
+                let commits = branch.commits == 1 ? "1 commit" : "\(branch.commits) commits"
+                return "\(branch.branch) · \(commits) not on \(branch.base)"
+            }
+        }
 
         /// The folder's name.
         var name: String { URL(fileURLWithPath: path).lastPathComponent }
@@ -78,14 +88,18 @@ final class OpenRepositoryViewModel {
     @ObservationIgnored private let recents: RecentRepositories
     @ObservationIgnored private let waiting: @Sendable (String) -> RepositoryWaiting
     @ObservationIgnored private let open: (String) -> Void
+    @ObservationIgnored private let reviewable: @Sendable (String) -> ReviewableBranch?
 
-    /// `waiting` reads what waits in a repository; `open` opens one.
+    /// `waiting` reads what waits in a repository and `reviewable` the
+    /// branch to review in it; `open` opens one.
     init(
         recents: RecentRepositories,
         waiting: @escaping @Sendable (String) -> RepositoryWaiting = { repositoryWaiting(path: $0) },
+        reviewable: @escaping @Sendable (String) -> ReviewableBranch? = { reviewableBranch(path: $0) },
         open: @escaping (String) -> Void
     ) {
         self.recents = recents
+        self.reviewable = reviewable
         self.waiting = waiting
         self.open = open
         rows = recents.paths.map { Row(path: $0) }
@@ -95,11 +109,17 @@ final class OpenRepositoryViewModel {
     /// Reads what waits in each repository, one at a time and off the
     /// main thread, so the window shows at once.
     func check() async {
-        let waiting = waiting
+        let (waiting, reviewable) = (waiting, reviewable)
         for path in rows.map(\.path) {
-            let found = await Task.detached { waiting(path) }.value
+            let found = await Task.detached { () -> (RepositoryWaiting, ReviewableBranch?) in
+                let found = waiting(path)
+                // During an operation the branch is not what waits.
+                if case .resolving = found { return (found, nil) }
+                return (found, found == .missing ? nil : reviewable(path))
+            }.value
             if let index = rows.firstIndex(where: { $0.path == path }) {
-                rows[index].waiting = found
+                rows[index].waiting = found.0
+                rows[index].branch = found.1
             }
         }
     }

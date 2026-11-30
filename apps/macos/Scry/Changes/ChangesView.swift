@@ -57,6 +57,7 @@ struct ChangesView: View {
             if loads {
                 await viewModel.load()
                 await viewModel.watch()
+                await viewModel.review?.watch()
             }
         }
     }
@@ -130,6 +131,20 @@ struct ChangesFileArea: View {
                 Button("Clear the selection") { viewModel.clearSelection() }
                     .keyboardShortcut(.cancelAction)
             }
+            if !viewModel.header.singleFile {
+                Button(Shortcut.filterFiles.title) { viewModel.focusFilter() }
+                    .keyboardShortcut(Shortcut.filterFiles)
+            }
+            if viewModel.review != nil {
+                Button(Shortcut.reviewRange.title) { viewModel.focusRange() }
+                    .keyboardShortcut(Shortcut.reviewRange)
+                Button(Shortcut.previousCommit.title) { viewModel.previousCommit() }
+                    .keyboardShortcut(Shortcut.previousCommit)
+                    .disabled(!viewModel.canGoToPreviousCommit)
+                Button(Shortcut.nextCommit.title) { viewModel.nextCommit() }
+                    .keyboardShortcut(Shortcut.nextCommit)
+                    .disabled(!viewModel.canGoToNextCommit)
+            }
         }
         .frame(width: 0, height: 0)
         .opacity(0)
@@ -154,7 +169,10 @@ struct ChangesFileArea: View {
                 ChangesCard(
                     symbol: viewModel.listError == nil ? "checkmark.circle" : "exclamationmark.triangle",
                     title: viewModel.listError == nil ? "Nothing to show" : "Scry could not read the changes",
-                    message: viewModel.listError ?? viewModel.emptyMessage
+                    message: viewModel.listError ?? viewModel.emptyMessage,
+                    // Nothing to read here: a branch's commits may be.
+                    action: viewModel.listError == nil
+                        ? viewModel.startReview.map { ("Review a Branch…", $0) } : nil
                 )
             }
         case .binary(let old, let new):
@@ -344,14 +362,30 @@ struct ChangesSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let review = viewModel.review {
+                ReviewSidebarHeader(viewModel: viewModel, review: review)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                RangeSection(viewModel: viewModel, review: review)
+                Rectangle().fill(Theme.Surfaces.hairline).frame(height: 1)
+            }
             VStack(alignment: .leading, spacing: 3) {
-                Text(viewModel.header.title)
-                    .font(Metrics.headline)
-                    .lineLimit(1)
-                Text(viewModel.scopeDetail)
-                    .font(Metrics.caption)
-                    .foregroundStyle(Theme.Surfaces.textSecondary)
-                    .lineLimit(2)
+                if viewModel.review == nil {
+                    Text(viewModel.header.title)
+                        .font(Metrics.headline)
+                        .lineLimit(1)
+                    Text(viewModel.scopeDetail)
+                        .font(Metrics.caption)
+                        .foregroundStyle(Theme.Surfaces.textSecondary)
+                        .lineLimit(2)
+                    if let startReview = viewModel.startReview {
+                        Button("Review a Branch…", action: startReview)
+                            .buttonStyle(.link)
+                            .font(Metrics.caption)
+                            .help(Shortcut.reviewBranch.help("Read a branch's own commits against its base"))
+                    }
+                }
                 if !viewModel.files.isEmpty {
                     Text(viewModel.listSummary)
                         .font(Metrics.caption)
@@ -361,14 +395,21 @@ struct ChangesSidebar: View {
                         ViewedProgress(share: viewModel.viewedShare, summary: viewModel.viewedSummary)
                             .padding(.top, 3)
                     }
-                    ListModePicker(mode: $viewModel.listMode)
+                    FileFilterBar(viewModel: viewModel)
                         .padding(.top, 6)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             Rectangle().fill(Theme.Surfaces.hairline).frame(height: 1)
-            if viewModel.files.isEmpty, !viewModel.loadingFiles {
+            if viewModel.visibleFiles.isEmpty, viewModel.isFiltering {
+                Text("No file matches “\(viewModel.filterText)”")
+                    .font(Metrics.callout)
+                    .foregroundStyle(Theme.Surfaces.textTertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if viewModel.files.isEmpty, !viewModel.loadingFiles {
                 Text("No file")
                     .font(Metrics.callout)
                     .foregroundStyle(Theme.Surfaces.textTertiary)
@@ -410,6 +451,8 @@ struct ChangesSidebar: View {
                                         file: file, selected: file == viewModel.selected,
                                         arrival: viewModel.arrived[file.path],
                                         depth: depth, underFolder: viewModel.listMode == .folders,
+                                        elsewhere: viewModel.viewedElsewhere(file),
+                                        derived: viewModel.derivedViewed.contains(file.path),
                                         select: { Task { await viewModel.select(file) } },
                                         toggleViewed: viewModel.canMarkViewed ? { viewModel.toggleViewed(file) } : nil
                                     )
@@ -422,24 +465,6 @@ struct ChangesSidebar: View {
             }
         }
         .background(Theme.Surfaces.sidebar)
-    }
-}
-
-/// The sidebar's choice between the flat list and the list by folder,
-/// as the design's two segments, with their names.
-struct ListModePicker: View {
-    @Binding var mode: ChangesViewModel.ListMode
-
-    var body: some View {
-        Picker("Show the files", selection: $mode) {
-            Label("List", systemImage: "list.bullet").tag(ChangesViewModel.ListMode.flat)
-            Label("Folders", systemImage: "folder").tag(ChangesViewModel.ListMode.folders)
-        }
-        .pickerStyle(.segmented)
-        .labelStyle(.titleAndIcon)
-        .labelsHidden()
-        .controlSize(.small)
-        .help("Show the files one after the other, or under their folders")
     }
 }
 
@@ -617,6 +642,11 @@ struct ViewedBox: View {
     let toggle: () -> Void
 
     static let changedHelp = "Changed since you viewed it. Click to mark it viewed with what it holds now."
+    static let derivedHelp = "Viewed in every commit that touched it: the commits hold the marks"
+
+    static func help(_ state: ViewedState) -> String {
+        state == .viewed ? "Viewed: click to remove the mark" : state == .changedSince ? changedHelp : "Mark as viewed"
+    }
 
     var body: some View {
         Button(action: toggle) {
@@ -625,7 +655,7 @@ struct ViewedBox: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(state == .viewed ? "Viewed: click to remove the mark" : state == .changedSince ? Self.changedHelp : "Mark as viewed")
+        .help(Self.help(state))
         .accessibilityLabel("Viewed")
         .accessibilityValue(state == .viewed ? "yes" : state == .changedSince ? "changed since viewed" : "no")
         .accessibilityAddTraits(.isToggle)
@@ -666,6 +696,10 @@ struct ChangesFileRow: View {
     var depth = 0
     /// The list is by folder: the row does not say the folder again.
     var underFolder = false
+    /// "viewed in All changes", for a file of one commit of a review.
+    var elsewhere: String?
+    /// Viewed because every commit that touched it was.
+    var derived = false
     var select: () -> Void = {}
     /// `nil` where files cannot be marked viewed.
     var toggleViewed: (() -> Void)?
@@ -675,7 +709,8 @@ struct ChangesFileRow: View {
     static let shortHeight: CGFloat = 26
 
     private var detail: String {
-        ChangesViewModel.detail(file, arrival: arrival, folder: !underFolder)
+        // What was read elsewhere comes in place of the folder.
+        elsewhere ?? ChangesViewModel.detail(file, arrival: arrival, folder: !underFolder)
     }
 
     /// Not beside "changed since viewed", which needs the line: the file
@@ -719,6 +754,7 @@ struct ChangesFileRow: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
             if let toggleViewed {
                 ViewedBox(state: file.viewed, toggle: toggleViewed)
+                    .help(derived ? ViewedBox.derivedHelp : ViewedBox.help(file.viewed))
             }
         }
         .padding(.leading, 8 + CGFloat(depth) * ChangesFolderRow.indent)

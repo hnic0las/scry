@@ -7,6 +7,7 @@
 pub mod agent_setup;
 pub mod asks;
 pub mod blame;
+pub mod branch_review;
 pub mod catalog;
 pub mod cli_link;
 pub mod command;

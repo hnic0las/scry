@@ -22,9 +22,14 @@ protocol ChangesSource: Sendable {
     func askLines(index: UInt32, first: UInt32, last: UInt32) throws -> String
     func cancelLines(index: UInt32, id: String) throws
     func forgetLines(index: UInt32, id: String) throws
+    /// In a review's range: the lines the file at `index` adds or changes
+    /// that a later commit of the branch changes again.
+    func changedLater(index: UInt32) -> [LaterLines]
 }
 
 extension ChangesSource {
+    func changedLater(index: UInt32) -> [LaterLines] { [] }
+
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
     }
@@ -297,6 +302,23 @@ final class ChangesViewModel {
     /// No for a preview, which shows what it was given.
     @ObservationIgnored var pollsExplanations = true
 
+    /// Shows the sheet that starts a review in this repository; `nil`
+    /// where there is none to start: in a review, under `git difftool`.
+    @ObservationIgnored let startReview: (() -> Void)?
+    /// The review this change is a range of; `nil` outside a review.
+    let review: BranchReviewModel?
+    /// Which commits of the review are read here.
+    let range: BranchRange
+    /// The files shown as viewed because every commit that touched them
+    /// was: their mark is not this range's to remove.
+    private(set) var derivedViewed: Set<String> = []
+    /// The lines of the open file a later commit changes again.
+    private(set) var later: [LaterLines] = []
+    /// What the list is narrowed to: part of a file's path.
+    var filterText = ""
+    /// Goes up when the filter field must take the focus.
+    private(set) var filterFocusRequest = 0
+
     init(
         source: ChangesSource,
         defaults: UserDefaults = .standard,
@@ -310,8 +332,14 @@ final class ChangesViewModel {
         blame: BlameSwitch = BlameSwitch(),
         inspector: InspectorSwitch? = nil,
         openBlamed: ((BlameCommitInfo, ChangesFile) -> Void)? = nil,
-        startAt: String? = nil
+        startAt: String? = nil,
+        review: BranchReviewModel? = nil,
+        range: BranchRange = .all,
+        startReview: (() -> Void)? = nil
     ) {
+        self.startReview = startReview
+        self.review = review
+        self.range = range
         self.startAt = startAt
         inspectorSwitch = inspector ?? InspectorSwitch(defaults: defaults)
         self.openHistory = openHistory
@@ -341,7 +369,9 @@ final class ChangesViewModel {
     func load() async {
         let source = source
         do {
-            let files = try await Task.detached { try source.files() }.value
+            let read = try await Task.detached { try source.files() }.value
+            await review?.refreshProgress()
+            let files = derive(read)
             self.files = files
             listError = nil
             arrived = [:]
@@ -378,7 +408,8 @@ final class ChangesViewModel {
     @discardableResult
     func refresh() async -> Bool {
         let source = source
-        guard let fresh = try? await Task.detached(operation: { try source.files() }).value else { return false }
+        guard let read = try? await Task.detached(operation: { try source.files() }).value else { return false }
+        let fresh = derive(read)
         guard fresh != files else { return false }
         let before = Dictionary(files.map { ($0.path, $0.contentId) }, uniquingKeysWith: { first, _ in first })
         var arrived = arrived.filter { path, _ in fresh.contains { $0.path == path } }
@@ -472,6 +503,8 @@ final class ChangesViewModel {
     /// removes its mark.
     func setViewed(_ file: ChangesFile, _ viewed: Bool) {
         guard canMarkViewed, let index = files.firstIndex(of: file) else { return }
+        // Viewed commit by commit: the commits hold the marks.
+        guard !derivedViewed.contains(file.path) else { return }
         do {
             try source.setViewed(index: file.index, viewed: viewed)
             viewedError = nil
@@ -482,6 +515,124 @@ final class ChangesViewModel {
         files[index].viewed = viewed ? .viewed : .notViewed
         if selected == file { selected = files[index] }
         if viewed { closeViewedFolders(above: file) }
+        if let review { Task { await review.refreshProgress() } }
+    }
+
+    /// In all changes of a review, the files viewed in every commit that
+    /// touched them are viewed: nothing is read twice.
+    private func derive(_ files: [ChangesFile]) -> [ChangesFile] {
+        guard let review, range == .all else {
+            derivedViewed = []
+            return files
+        }
+        var derived: Set<String> = []
+        let shown = files.map { file -> ChangesFile in
+            guard file.viewed == .notViewed, review.viewedByCommits.contains(file.path) else { return file }
+            derived.insert(file.path)
+            var file = file
+            file.viewed = .viewed
+            return file
+        }
+        derivedViewed = derived
+        return shown
+    }
+
+    /// "viewed in All changes", under a file of one commit that was read
+    /// in the whole change: it informs, the box stays this commit's.
+    func viewedElsewhere(_ file: ChangesFile) -> String? {
+        guard let review, range != .all, file.viewed != .viewed, review.viewedInAll.contains(file.path) else {
+            return nil
+        }
+        return "viewed in All changes"
+    }
+
+    // MARK: The filter
+
+    /// The files the list shows: all of them, or those whose path holds
+    /// what the filter field says, whatever the case.
+    var visibleFiles: [ChangesFile] {
+        let wanted = filterText.trimmingCharacters(in: .whitespaces)
+        guard !wanted.isEmpty else { return files }
+        return files.filter { $0.path.localizedCaseInsensitiveContains(wanted) }
+    }
+
+    var isFiltering: Bool { !filterText.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// Puts the focus in the filter field.
+    func focusFilter() {
+        filterFocusRequest += 1
+    }
+
+    // MARK: The review's range
+
+    /// "Range · Commit 2 of 7".
+    var rangeTitle: String? {
+        review.map { "Range · \(range.label(of: $0.commitCount))" }
+    }
+
+    /// A click on a commit of the Range section; with shift, a range.
+    func clickCommit(_ at: Int, extending: Bool) {
+        review?.click(at, extending: extending, from: range, file: selected?.path)
+    }
+
+    func showAllChanges() {
+        review?.select(.all, file: selected?.path)
+    }
+
+    var canGoToPreviousCommit: Bool { review?.neighbour(of: range, forward: false) != nil }
+    var canGoToNextCommit: Bool { review?.neighbour(of: range, forward: true) != nil }
+
+    func previousCommit() {
+        review?.step(from: range, forward: false, file: selected?.path)
+    }
+
+    /// Goes up when the Range section must take the focus.
+    private(set) var rangeFocusRequest = 0
+
+    /// ⌥⌘K: the Range section, open, with the keyboard in it.
+    func focusRange() {
+        guard let review else { return }
+        review.folded = false
+        rangeFocusRequest += 1
+    }
+
+    /// ↑ and ↓ in the Range section: the commit before or after, all
+    /// changes above the first; with shift, the range grows by one commit
+    /// at its start or at its end.
+    func moveRange(down: Bool, extending: Bool) {
+        guard let review else { return }
+        guard extending, let ends = range.ends else {
+            if !down, range != .all, !canGoToPreviousCommit { return showAllChanges() }
+            return down ? nextCommit() : previousCommit()
+        }
+        let first = down ? ends.lowerBound : max(ends.lowerBound - 1, 0)
+        let end = down ? min(ends.upperBound + 1, review.commitCount - 1) : ends.upperBound
+        review.select(.commits(first: UInt32(first), end: UInt32(end)), file: selected?.path)
+    }
+
+    func nextCommit() {
+        review?.step(from: range, forward: true, file: selected?.path)
+    }
+
+    // MARK: Changed again later
+
+    /// The run of lines changed again later that starts at `line` of the
+    /// new side.
+    func laterRun(startingAt line: UInt32?) -> LaterLines? {
+        guard let line else { return nil }
+        return later.first { $0.first == line }
+    }
+
+    /// Whether a later commit changes `line` of the new side again.
+    func isChangedLater(_ line: UInt32?) -> Bool {
+        guard let line else { return false }
+        return later.contains { $0.first <= line && line < $0.first + $0.count }
+    }
+
+    /// Goes to the commit that changes these lines again, on this file:
+    /// a step Back returns from.
+    func showLater(_ run: LaterLines) {
+        review?.select(.commit(at: run.commit), file: selected?.path, step: true)
     }
 
     /// The files under a folder of the list, however deep, in its group.
@@ -532,6 +683,7 @@ final class ChangesViewModel {
     }
 
     var sections: [Section] {
+        let files = visibleFiles
         guard header.grouped else {
             return files.isEmpty
                 ? []
@@ -556,6 +708,7 @@ final class ChangesViewModel {
     /// the window opens on the first, and previous and next file follow
     /// that order.
     var listed: [ChangesFile] {
+        let files = visibleFiles
         guard header.grouped else { return files }
         // A file in no group is not listed; it still has its place.
         return Self.groups.flatMap { group, _ in files.filter { $0.group == group } }
@@ -1075,6 +1228,12 @@ final class ChangesViewModel {
         if canGoToPreviousFile { shortcuts.append(.previousFile) }
         if canGoToNextFile { shortcuts.append(.nextFile) }
         if canMarkViewed, selected != nil { shortcuts.append(.viewed) }
+        if !header.singleFile { shortcuts.append(.filterFiles) }
+        if review != nil {
+            shortcuts.append(.reviewRange)
+            if canGoToPreviousCommit { shortcuts.append(.previousCommit) }
+            if canGoToNextCommit { shortcuts.append(.nextCommit) }
+        }
         if !header.reduced { shortcuts.append(.openRepository) }
         shortcuts.append(.keyboardShortcuts)
         return shortcuts
@@ -1135,6 +1294,7 @@ final class ChangesViewModel {
         explainError = nil
         self.allMarks = allMarks
         facts = nil
+        later = []
         if let file { arrived[file.path] = nil }
         // A file reached from the keyboard is shown in the list too.
         if let group = file?.group { collapsed.remove(group) }
@@ -1163,6 +1323,10 @@ final class ChangesViewModel {
             currentChange = min(max(change, 0), diff.changes.count - 1)
         }
         scrollRequest += 1
+        if review != nil, range != .all, case .text = result {
+            let found = await Task.detached { source.changedLater(index: file.index) }.value
+            if request == asked { later = found }
+        }
     }
 
     /// What the file area shows for `file`.

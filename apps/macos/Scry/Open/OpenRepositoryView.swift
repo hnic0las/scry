@@ -11,6 +11,13 @@ struct OpenRepositoryView: View {
     let chooseFile: () -> Void
     /// Opens a folder dropped on the window.
     let openFolder: (String) -> Void
+    /// Asks for a repository, then for the branch to review in it.
+    var chooseReview: () -> Void = {}
+    /// Opens the sheet that starts a review in the repository at this
+    /// path.
+    var review: (String) -> Void = { _ in }
+    /// Opens the review of this branch of the repository at this path.
+    var reviewBranch: (String, ReviewableBranch) -> Void = { _, _ in }
 
     @State private var dropTargeted = false
 
@@ -29,6 +36,9 @@ struct OpenRepositoryView: View {
                     // ⌘O and ⇧⌘O are the File menu's (`OpenCommands`).
                     Button("Open Repository…", action: chooseRepository)
                     Button("Open Conflicted File…", action: chooseFile)
+                    // ⇧⌘R is the File menu's too.
+                    Button("Review a Branch…", action: chooseReview)
+                        .help("Choose a repository, then the branch to read against its base")
                 }
                 .padding(.top, 4)
                 if let error {
@@ -51,12 +61,16 @@ struct OpenRepositoryView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(viewModel.rows) { row in
-                        RecentRepositoryRow(row: row, selected: row.path == viewModel.selection)
+                        RecentRepositoryRow(row: row, selected: row.path == viewModel.selection) { branch in
+                            reviewBranch(row.path, branch)
+                        }
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) { viewModel.open(row) }
                             .onTapGesture { viewModel.selection = row.path }
                             .contextMenu {
                                 Button("Open") { viewModel.open(row) }
+                                    .disabled(row.isMissing)
+                                Button("Review a Branch…") { review(row.path) }
                                     .disabled(row.isMissing)
                                 Button("Remove from Recent") { viewModel.remove(row) }
                             }
@@ -114,6 +128,8 @@ struct OpenRepositoryView: View {
 struct RecentRepositoryRow: View {
     let row: OpenRepositoryViewModel.Row
     let selected: Bool
+    /// Opens the review of the row's branch.
+    var review: (ReviewableBranch) -> Void = { _ in }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -131,17 +147,34 @@ struct RecentRepositoryRow: View {
                     .truncationMode(.head)
             }
             Spacer(minLength: 12)
-            HStack(spacing: 5) {
-                if row.isResolving {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.States.unresolved)
-                        .accessibilityHidden(true)
+            VStack(alignment: .trailing, spacing: 1) {
+                HStack(spacing: 5) {
+                    if row.isResolving {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.States.unresolved)
+                            .accessibilityHidden(true)
+                    }
+                    Text(row.status)
+                        .foregroundStyle(row.isResolving ? Theme.States.unresolved : Theme.Surfaces.textSecondary)
                 }
-                Text(row.status)
-                    .foregroundStyle(row.isResolving ? Theme.States.unresolved : Theme.Surfaces.textSecondary)
+                if let branch = row.branch, let text = row.branchText {
+                    // A long branch name is cut, never the count.
+                    HStack(spacing: 0) {
+                        Text(branch.branch).truncationMode(.middle)
+                        Text(text.dropFirst(branch.branch.count)).fixedSize()
+                    }
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(text)
+                }
             }
             .font(Metrics.caption)
             .lineLimit(1)
+            if let branch = row.branch {
+                Button("Review") { review(branch) }
+                    .controlSize(.small)
+                    .help("Read \(branch.branch) against \(branch.base): all its changes, or commit by commit")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)

@@ -20,6 +20,8 @@ final class RootViewModel {
         /// The place in a tooltip: "Back to the history of a.swift".
         var name: String {
             switch self {
+            case .changes(let changes) where changes.review != nil:
+                "\(changes.header.title), \(changes.range.label(of: changes.review?.info.commits.count ?? 0).lowercased())"
             case .changes(let changes): changes.header.title
             case .history(let history): "the history of \(history.header.name)"
             }
@@ -49,6 +51,8 @@ final class RootViewModel {
         if case .history(let history) = place { return history }
         return nil
     }
+    /// The sheet that starts a review, while it is shown.
+    private(set) var reviewStart: ReviewStartViewModel?
     /// Why the last file could not be opened.
     private(set) var openError: String?
     /// What could not be opened over the overview, shown as an alert
@@ -240,6 +244,10 @@ final class RootViewModel {
 
     /// Shows what `request` compares in its repository.
     func openChanges(_ request: ChangesRequest) async {
+        // `base...branch` is a branch's own changes: its review.
+        if let (base, branch) = Self.reviewEnds(of: request) {
+            return await openReview(root: request.root, branch: branch, base: base)
+        }
         guard opening == nil else { return }
         opening = URL(fileURLWithPath: request.root).lastPathComponent
         defer { opening = nil }
@@ -257,6 +265,17 @@ final class RootViewModel {
         }
     }
 
+    /// The base and the branch of `base...branch`, when that is all the
+    /// request asks; a missing end is HEAD, as for git.
+    static func reviewEnds(of request: ChangesRequest) -> (base: String, branch: String)? {
+        guard !request.staged, request.paths.isEmpty, let revisions = request.revisions,
+              let dots = revisions.range(of: "...")
+        else { return nil }
+        let base = String(revisions[..<dots.lowerBound])
+        let branch = String(revisions[dots.upperBound...])
+        return (base.isEmpty ? "HEAD" : base, branch.isEmpty ? "HEAD" : branch)
+    }
+
     /// Shows the changes read from `source`, as the window's first place.
     func open(changes source: ChangesSource, queue: ChangesViewModel.Queue? = nil) {
         editor = nil
@@ -268,7 +287,8 @@ final class RootViewModel {
     }
 
     private func changesViewModel(
-        _ source: ChangesSource, queue: ChangesViewModel.Queue? = nil, startAt: String? = nil
+        _ source: ChangesSource, queue: ChangesViewModel.Queue? = nil, startAt: String? = nil,
+        review: BranchReviewModel? = nil, range: BranchRange = .all
     ) -> ChangesViewModel {
         let header = source.header()
         let root = header.root
@@ -293,8 +313,95 @@ final class RootViewModel {
                     await self?.openHistory(root: root, path: file.path, from: header.historyFrom, at: commit.id)
                 }
             },
-            startAt: startAt
+            startAt: startAt,
+            review: review,
+            range: range,
+            startReview: review == nil && !header.reduced && !root.isEmpty
+                ? { [weak self] in self?.startReview(root: root) }
+                : nil
         )
+    }
+
+    // MARK: The review of a branch
+
+    /// The repository a review can be started in: the one on screen.
+    var reviewRoot: String? {
+        guard editor == nil, !isMergetool else { return nil }
+        if let changes, !changes.header.reduced, !changes.header.root.isEmpty { return changes.header.root }
+        if let history { return history.header.root }
+        return nil
+    }
+
+    /// Shows the sheet that starts a review in the repository at `root`,
+    /// on the branch and base of the review on screen when there is one.
+    func startReview(root: String, branch: String? = nil, base: String? = nil) {
+        reviewStart = ReviewStartViewModel(root: root, branch: branch, base: base) { [weak self] branch, base in
+            self?.reviewStart = nil
+            Task { await self?.openReview(root: root, branch: branch, base: base) }
+        }
+    }
+
+    func cancelReviewStart() {
+        reviewStart = nil
+    }
+
+    /// Reads `branch` against `base` and shows all its changes, on the
+    /// file at `file` when it is among them.
+    func openReview(root: String, branch: String, base: String, file: String? = nil) async {
+        guard opening == nil else { return }
+        opening = URL(fileURLWithPath: root).lastPathComponent
+        defer { opening = nil }
+        do {
+            let source = try await Task.detached { try BranchReview.open(path: root, branch: branch, base: base) }.value
+            open(review: source, file: file)
+            openError = nil
+            recents.add(source.info().root)
+        } catch {
+            openError = error.message
+        }
+    }
+
+    /// Shows the review read from `source`, as the window's first place.
+    func open(review source: BranchReviewSource, file: String? = nil) {
+        let info = source.info()
+        let review = BranchReviewModel(
+            source: source,
+            watcher: { [changes = source.changesSource(range: .all)] in
+                let header = changes.header()
+                return RepositoryWatcher.changes(root: header.root, gitDir: header.gitDir)
+            }
+        )
+        review.show = { [weak self, weak review] range, file, step in
+            guard let self, let review else { return }
+            self.show(range, of: review, file: file, step: step)
+        }
+        review.change = { [weak self] in
+            self?.startReview(root: info.root, branch: info.branch, base: info.base)
+        }
+        review.reload = { [weak self] in
+            guard let self else { return }
+            let file = self.changes?.selected?.path
+            Task { await self.openReview(root: info.root, branch: info.branch, base: info.base, file: file) }
+        }
+        editor = nil
+        overview = nil
+        trail = [.changes(changesViewModel(source.changesSource(range: .all), startAt: file, review: review))]
+        placeIndex = 0
+        OpenRepository.path = info.root.isEmpty ? nil : info.root
+    }
+
+    /// Shows another range of `review`: in place of the range on screen,
+    /// or after it, for Back, when `step`.
+    private func show(_ range: BranchRange, of review: BranchReviewModel, file: String?, step: Bool) {
+        if let changes, changes.review === review, changes.range == range { return }
+        let place = Place.changes(changesViewModel(
+            review.source.changesSource(range: range), startAt: file, review: review, range: range
+        ))
+        if step || changes?.review !== review {
+            go(to: place)
+        } else {
+            trail[placeIndex] = place
+        }
     }
 
     // MARK: History, and the places shown

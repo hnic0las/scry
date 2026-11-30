@@ -110,6 +110,10 @@ pub struct Scope {
     pub old_label: String,
     /// The new side's name: "Working copy".
     pub new_label: String,
+    /// What follows each name in the bar above the file, when a review
+    /// says more: "merge base", "commit 2 of 7". Empty otherwise.
+    pub old_note: String,
+    pub new_note: String,
 }
 
 /// Why what was asked cannot be compared.
@@ -162,6 +166,8 @@ impl Scope {
                 branch: None,
                 old_label: base,
                 new_label: new.clone(),
+                old_note: String::new(),
+                new_note: String::new(),
                 title: new,
             });
         }
@@ -180,6 +186,8 @@ impl Scope {
                 branch: None,
                 old_label: old,
                 new_label: new.clone(),
+                old_note: String::new(),
+                new_note: String::new(),
                 title: new,
             });
         }
@@ -228,6 +236,8 @@ impl Scope {
             branch,
             old_label: name,
             new_label: new_label.to_string(),
+            old_note: String::new(),
+            new_note: String::new(),
         })
     }
 
@@ -262,6 +272,8 @@ impl Scope {
             branch: None,
             old_label,
             new_label: short,
+            old_note: String::new(),
+            new_note: String::new(),
         })
     }
 
@@ -278,7 +290,7 @@ impl Scope {
 }
 
 /// A commit's abbreviated id, or its name as given when git cannot tell.
-fn short_id(git: &dyn Git, commit: &str) -> String {
+pub(crate) fn short_id(git: &dyn Git, commit: &str) -> String {
     git.run(&["rev-parse", "--short", commit])
         .map(|id| id.trim().to_string())
         .unwrap_or_else(|_| commit.to_string())

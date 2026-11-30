@@ -79,7 +79,8 @@ struct DiffFileView: View {
             )
             VStack(spacing: 0) {
                 CompareBar(
-                    oldLabel: viewModel.header.oldLabel, newLabel: viewModel.header.newLabel, metrics: metrics
+                    oldLabel: viewModel.header.oldLabel, newLabel: viewModel.header.newLabel, metrics: metrics,
+                    oldNote: viewModel.header.oldNote, newNote: viewModel.header.newNote
                 )
                 Rectangle().fill(Theme.Surfaces.hairline).frame(height: 1)
                 if let notice = viewModel.notice {
@@ -100,6 +101,13 @@ struct DiffFileView: View {
         }
     }
 
+    /// What a later commit of the reviewed branch does to `line` of the
+    /// new side, when it changes it again.
+    private func later(_ line: UInt32?) -> LaterMark? {
+        guard viewModel.isChangedLater(line) else { return nil }
+        return LaterMark(run: viewModel.laterRun(startingAt: line)) { viewModel.showLater($0) }
+    }
+
     /// The blame and what a click on one of its lines does.
     private var blameGutter: BlameGutter? {
         viewModel.blame.map { blame in BlameGutter(reading: blame) { viewModel.showBlamed($0) } }
@@ -115,7 +123,8 @@ struct DiffFileView: View {
                             UnifiedRowView(
                                 line: diff.unified[index], diff: diff, metrics: metrics, scroll: scroll,
                                 current: current.contains(index), blame: blameGutter,
-                                lines: LineGutter(model: viewModel, row: index)
+                                lines: LineGutter(model: viewModel, row: index),
+                                later: later(diff.unified[index].kind == .added ? diff.unified[index].new : nil)
                             )
                             .id(index)
                         }
@@ -124,7 +133,11 @@ struct DiffFileView: View {
                             SplitRowView(
                                 row: diff.rows[index], diff: diff, metrics: metrics, scroll: scroll,
                                 current: current.contains(index), blame: blameGutter,
-                                lines: LineGutter(model: viewModel, row: index)
+                                lines: LineGutter(model: viewModel, row: index),
+                                later: later(
+                                    diff.rows[index].kind == .added || diff.rows[index].kind == .changed
+                                        ? diff.rows[index].new : nil
+                                )
                             )
                             .id(index)
                         }
@@ -157,11 +170,25 @@ struct DiffFileView: View {
     }
 }
 
+/// A line a later commit of the reviewed branch changes again: dimmed,
+/// with the button on the first line of its run.
+struct LaterMark {
+    /// The run that starts on this line; `nil` on its other lines.
+    let run: LaterLines?
+    let show: (LaterLines) -> Void
+
+    static let opacity = 0.62
+}
+
 /// What the two sides are: the one place to look to know what is compared.
 struct CompareBar: View {
     let oldLabel: String
     let newLabel: String
     let metrics: DiffMetrics
+    /// What a review says after each name: "merge base 4d5e6f7",
+    /// "commit 2 of 7".
+    var oldNote = ""
+    var newNote = ""
 
     static let height: CGFloat = 26
 
@@ -170,24 +197,37 @@ struct CompareBar: View {
             if metrics.layout == .unified {
                 HStack(spacing: 6) {
                     name(oldLabel)
+                    note(oldNote)
                     Image(systemName: "arrow.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(Theme.Surfaces.textSecondary)
                     name(newLabel)
+                    note(newNote)
                 }
                 .padding(.horizontal, 12)
                 Spacer(minLength: 0)
             } else {
-                side("Old", oldLabel).frame(width: metrics.pane, alignment: .leading)
+                side("Old", oldLabel, oldNote).frame(width: metrics.pane, alignment: .leading)
                 Rectangle().fill(Theme.Surfaces.hairline).frame(width: DiffMetrics.divider)
-                side("New", newLabel).frame(width: metrics.pane, alignment: .leading)
+                side("New", newLabel, newNote).frame(width: metrics.pane, alignment: .leading)
                 Spacer(minLength: 0)
             }
         }
         .frame(height: Self.height)
         .background(Theme.Surfaces.chrome)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Comparing \(oldLabel) with \(newLabel)")
+        .accessibilityLabel("Comparing \(oldLabel) \(oldNote) with \(newLabel) \(newNote)")
+    }
+
+    @ViewBuilder
+    private func note(_ text: String) -> some View {
+        if !text.isEmpty {
+            Text(text)
+                .font(Metrics.caption)
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
 
     private func name(_ label: String) -> some View {
@@ -197,12 +237,13 @@ struct CompareBar: View {
             .truncationMode(.middle)
     }
 
-    private func side(_ role: String, _ label: String) -> some View {
+    private func side(_ role: String, _ label: String, _ noted: String) -> some View {
         HStack(spacing: 6) {
             Text(role)
                 .font(Metrics.caption)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
             name(label)
+            note(noted)
         }
         .padding(.horizontal, 12)
     }
@@ -333,6 +374,7 @@ struct UnifiedRowView: View {
     let current: Bool
     var blame: BlameGutter?
     var lines: LineGutter?
+    var later: LaterMark?
 
     /// The row's line on the side whose lines can be selected.
     private var selectable: UInt32? {
@@ -359,12 +401,18 @@ struct UnifiedRowView: View {
             DiffSign(kind: sign)
             if let text {
                 DiffCodeCell(line: text, words: line.words, wordTint: wordTint, scroll: scroll, width: metrics.code)
+                    .opacity(later == nil ? 1 : LaterMark.opacity)
             }
             Spacer(minLength: 0)
         }
         .frame(height: Metrics.rowHeight)
         .background(background)
         .overlay(alignment: .leading) { CurrentBlockBar(current: current) }
+        .overlay(alignment: .trailing) {
+            if let later, let run = later.run {
+                ChangedLaterButton(run: run) { later.show(run) }
+            }
+        }
         .modifier(LineMarks(lines: lines, number: selectable))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(label)
@@ -423,6 +471,7 @@ struct SplitRowView: View {
     let current: Bool
     var blame: BlameGutter?
     var lines: LineGutter?
+    var later: LaterMark?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -442,6 +491,11 @@ struct SplitRowView: View {
         }
         .frame(height: Metrics.rowHeight)
         .overlay(alignment: .leading) { CurrentBlockBar(current: current) }
+        .overlay(alignment: .trailing) {
+            if let later, let run = later.run {
+                ChangedLaterButton(run: run) { later.show(run) }
+            }
+        }
     }
 
     @ViewBuilder
@@ -462,6 +516,7 @@ struct SplitRowView: View {
                     wordTint: !changed ? nil : added ? Theme.Diff.addedWord : Theme.Diff.removedWord,
                     scroll: scroll, width: metrics.code + (added ? 0 : metrics.blame)
                 )
+                .opacity(added && later != nil ? LaterMark.opacity : 1)
             }
             .frame(width: metrics.pane - (added ? metrics.blame : 0), alignment: .leading)
             .frame(maxHeight: .infinity)

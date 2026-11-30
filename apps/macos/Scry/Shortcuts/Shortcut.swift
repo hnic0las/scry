@@ -201,15 +201,33 @@ extension Shortcut {
     )
     static let olderPoint = Shortcut(
         id: "olderPoint", title: "Older point of the history", section: .changes, key: .leftArrow,
-        modifiers: [.option, .command], hint: "Older"
+        modifiers: [.option, .command], note: "In a review, the previous commit", hint: "Older"
     )
     static let newerPoint = Shortcut(
         id: "newerPoint", title: "Newer point of the history", section: .changes, key: .rightArrow,
-        modifiers: [.option, .command], hint: "Newer"
+        modifiers: [.option, .command], note: "In a review, the next commit", hint: "Newer"
     )
     static let pinPoint = Shortcut(
         id: "pinPoint", title: "Pin the selected point", section: .changes, key: .character("p"),
         modifiers: [.option, .command], note: "Every point is then compared with it; again to unpin", hint: "Pin"
+    )
+    static let filterFiles = Shortcut(
+        id: "filterFiles", title: "Filter the files", section: .changes, key: .character("f"),
+        modifiers: [.option, .command], note: "By part of a path", hint: "Filter"
+    )
+    static let reviewRange = Shortcut(
+        id: "reviewRange", title: "Choose the range of a review", section: .changes, key: .character("k"),
+        modifiers: [.option, .command], note: "All changes, one commit, or shift-click for several", hint: "Range"
+    )
+    /// The keys of older and newer point: a review's commits and a file's
+    /// history are never on screen together.
+    static let previousCommit = Shortcut(
+        id: "previousCommit", title: "Previous commit of the review", section: .changes, key: .leftArrow,
+        modifiers: [.option, .command], hint: "Previous commit"
+    )
+    static let nextCommit = Shortcut(
+        id: "nextCommit", title: "Next commit of the review", section: .changes, key: .rightArrow,
+        modifiers: [.option, .command], hint: "Next commit"
     )
     static let goBack = Shortcut(
         id: "goBack", title: "Back", section: .changes, key: .character("["), modifiers: [.command],
@@ -237,6 +255,10 @@ extension Shortcut {
         id: "openConflictedFile", title: "Open Conflicted File…", section: .app, key: .character("o"),
         modifiers: [.shift, .command]
     )
+    static let reviewBranch = Shortcut(
+        id: "reviewBranch", title: "Review a Branch…", section: .app, key: .character("r"),
+        modifiers: [.shift, .command], note: "A branch's own commits against its base"
+    )
     static let keyboardShortcuts = Shortcut(
         id: "keyboardShortcuts", title: "Keyboard Shortcuts", section: .app, key: .character("/"), modifiers: [.command]
     )
@@ -257,8 +279,9 @@ extension Shortcut {
         applyEdit, cancelEdit,
         openFile, refresh, continueOperation,
         previousChange, nextChange, previousFile, nextFile, changesLayout, viewed, refreshChanges,
-        blame, explainLines, history, olderPoint, newerPoint, pinPoint, goBack, goForward,
-        openRepository, openConflictedFile, keyboardShortcuts,
+        blame, explainLines, history, olderPoint, newerPoint, pinPoint, filterFiles, reviewRange,
+        goBack, goForward,
+        openRepository, openConflictedFile, reviewBranch, keyboardShortcuts,
         confirmSheet, cancelSheet,
     ]
 }

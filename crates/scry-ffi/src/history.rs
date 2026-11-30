@@ -286,6 +286,9 @@ impl FileHistory {
                 git_dir: String::new(),
                 has_history: false,
                 history_from: None,
+                old_note: String::new(),
+                new_note: String::new(),
+                review: false,
             },
         ))
     }

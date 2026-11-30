@@ -1,0 +1,630 @@
+//! The review of a local branch against its base: which branches there
+//! are, which base git suggests, the branch's own commits, and what each
+//! range of them compares.
+//!
+//! The branch's commits are those on its first-parent line since it left
+//! the base, oldest first. A range of them is one comparison of two
+//! commits, so everything the Changes window does with a comparison
+//! holds: the list of files, each file's rows, the "Viewed" marks.
+//! Nothing here writes to the repository.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::diff::{self, ChangedFile, Comparison, ContentId, Scope, TextDiff};
+use crate::file_blame;
+use crate::git::{Git, GitError};
+use crate::viewed::{self, Viewed};
+
+/// A branch a review can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    /// "feature/offline-sync", or "origin/main" for a remote-tracking one.
+    pub name: String,
+    /// The branch checked out.
+    pub current: bool,
+    pub remote: bool,
+}
+
+/// The local branches, the current one first, then the remote-tracking
+/// ones; each group by name.
+pub fn branches(git: &dyn Git) -> Result<Vec<Branch>, GitError> {
+    let listed = git.run(&[
+        "for-each-ref",
+        "--format=%(HEAD)%09%(refname)%09%(symref)",
+        "refs/heads",
+        "refs/remotes",
+    ])?;
+    let mut branches: Vec<Branch> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (head, name, symref) = (fields.next()?, fields.next()?, fields.next()?);
+            // "origin/HEAD" names another branch: not one to review.
+            if !symref.is_empty() {
+                return None;
+            }
+            let (remote, name) = match name.strip_prefix("refs/heads/") {
+                Some(name) => (false, name),
+                None => (true, name.strip_prefix("refs/remotes/")?),
+            };
+            Some(Branch {
+                name: name.to_string(),
+                current: head == "*",
+                remote,
+            })
+        })
+        .collect();
+    branches.sort_by(|a, b| (a.remote, !a.current, &a.name).cmp(&(b.remote, !b.current, &b.name)));
+    Ok(branches)
+}
+
+/// The base git suggests for `branch`: the repository's default branch
+/// (what `origin/HEAD` names, else `main` or `master`), local when there
+/// is a local one. For the default branch itself, the branch it tracks:
+/// the review is then of what was not pushed. `None` when git knows
+/// neither.
+pub fn suggested_base(git: &dyn Git, branch: &str) -> Option<String> {
+    let exists = |name: &str| {
+        git.output(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{name}^{{commit}}"),
+        ])
+        .is_ok_and(|output| output.status == Some(0))
+    };
+    let remote_default = git
+        .output(&[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ])
+        .ok()
+        .filter(|output| output.status == Some(0))
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|name| !name.is_empty());
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(remote) = &remote_default {
+        if let Some((_, local)) = remote.split_once('/') {
+            candidates.push(local.to_string());
+        }
+        candidates.push(remote.clone());
+    }
+    for name in ["main", "master", "origin/main", "origin/master"] {
+        candidates.push(name.to_string());
+    }
+    if let Some(base) = candidates
+        .iter()
+        .find(|name| name.as_str() != branch && exists(name))
+    {
+        return Some(base.clone());
+    }
+    // The default branch itself: against what it tracks.
+    git.output(&[
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        &format!("{branch}@{{upstream}}"),
+    ])
+    .ok()
+    .filter(|output| output.status == Some(0))
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    .filter(|name| !name.is_empty() && name != branch)
+}
+
+/// A branch with commits of its own, waiting to be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub branch: String,
+    pub base: String,
+    /// Commits the branch has that the base has not.
+    pub commits: usize,
+}
+
+/// The branch checked out, when git suggests a base for it and it has
+/// commits the base has not: what a review would read. `None` on a
+/// detached HEAD, with no base, or with nothing of its own.
+pub fn waiting(git: &dyn Git) -> Option<Waiting> {
+    let branch = git.run(&["branch", "--show-current"]).ok()?;
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return None;
+    }
+    let base = suggested_base(git, branch)?;
+    let count = git
+        .run(&[
+            "rev-list",
+            "--count",
+            "--first-parent",
+            "--end-of-options",
+            &format!("{base}..{branch}"),
+        ])
+        .ok()?;
+    let commits: usize = count.trim().parse().ok()?;
+    (commits > 0).then(|| Waiting {
+        branch: branch.to_string(),
+        base,
+        commits,
+    })
+}
+
+/// One commit of the branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    pub short_id: String,
+    pub subject: String,
+    pub author: String,
+    /// Author time, in seconds since the Unix epoch.
+    pub time: i64,
+    /// What it is compared with: its first parent.
+    pub parent: String,
+    /// A merge: what it brought in is not a change of its own, so it is
+    /// listed and cannot be read alone.
+    pub merge: bool,
+    /// How many files it changed against its first parent; 0 for a merge.
+    pub files: usize,
+}
+
+/// Which commits of the branch are read, by their place in
+/// `Review::commits`, from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    /// The branch against its merge base with the base.
+    All,
+    /// One commit against its parent.
+    Commit(usize),
+    /// From the first commit to the last, both included.
+    Commits(usize, usize),
+}
+
+impl Range {
+    /// The same range with its ends in order and inside `count` commits;
+    /// one commit when both ends are the same.
+    pub fn within(self, count: usize) -> Range {
+        if count == 0 {
+            return Range::All;
+        }
+        let last = count - 1;
+        match self {
+            Range::All => Range::All,
+            Range::Commit(at) => Range::Commit(at.min(last)),
+            Range::Commits(a, b) => {
+                let (first, end) = (a.min(b).min(last), a.max(b).min(last));
+                if first == end {
+                    Range::Commit(first)
+                } else {
+                    Range::Commits(first, end)
+                }
+            }
+        }
+    }
+
+    /// The place of the last commit read; `None` for all of them.
+    pub fn end(self) -> Option<usize> {
+        match self {
+            Range::All => None,
+            Range::Commit(at) => Some(at),
+            Range::Commits(_, end) => Some(end),
+        }
+    }
+}
+
+/// What the sheet says before a review starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub merge_base: String,
+    /// The merge base's time, in seconds since the Unix epoch.
+    pub merge_base_time: i64,
+    /// Commits the base has that the branch has not: not reviewed.
+    pub base_ahead: usize,
+    pub commits: usize,
+    /// Who wrote the commits, the one with the most first.
+    pub authors: Vec<String>,
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// A branch read against a base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub branch: String,
+    pub base: String,
+    /// The commit the branch left the base at.
+    pub merge_base: String,
+    pub merge_base_short: String,
+    /// The branch's own commits, oldest first.
+    pub commits: Vec<Commit>,
+}
+
+/// Separates the fields of a commit in `git log`'s output, and starts
+/// each commit.
+const FIELD: char = '\u{1f}';
+const RECORD: char = '\u{1e}';
+
+impl Review {
+    /// Reads `branch` against `base`: its merge base with it and its own
+    /// commits.
+    pub fn open(git: &dyn Git, branch: &str, base: &str) -> Result<Review, GitError> {
+        let merge_base = git.run(&["merge-base", "--end-of-options", base, branch])?;
+        let merge_base = merge_base.trim().to_string();
+        let range = format!("{merge_base}..{branch}");
+        let listed = git.run(&[
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--diff-merges=first-parent",
+            "--no-renames",
+            "--name-only",
+            "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s",
+            "--end-of-options",
+            &range,
+        ])?;
+        let commits = listed
+            .split(RECORD)
+            .filter_map(|record| {
+                let (header, files) = record.split_once('\n').unwrap_or((record, ""));
+                let mut fields = header.splitn(6, FIELD);
+                let id = fields.next().filter(|id| !id.is_empty())?;
+                let short_id = fields.next()?;
+                let parents: Vec<&str> = fields.next()?.split(' ').collect();
+                let author = fields.next()?;
+                let time = fields.next()?.parse().unwrap_or(0);
+                let subject = fields.next()?;
+                let merge = parents.len() > 1;
+                Some(Commit {
+                    id: id.to_string(),
+                    short_id: short_id.to_string(),
+                    subject: subject.to_string(),
+                    author: author.to_string(),
+                    time,
+                    parent: parents.first().unwrap_or(&"").to_string(),
+                    merge,
+                    files: if merge {
+                        0
+                    } else {
+                        files.lines().filter(|line| !line.is_empty()).count()
+                    },
+                })
+            })
+            .collect();
+        Ok(Review {
+            branch: branch.to_string(),
+            base: base.to_string(),
+            merge_base_short: diff::short_id(git, &merge_base),
+            merge_base,
+            commits,
+        })
+    }
+
+    /// What the sheet says of this review.
+    pub fn summary(&self, git: &dyn Git, root: &Path) -> Result<Summary, GitError> {
+        let time = git.run(&["log", "-1", "--format=%at", &self.merge_base])?;
+        let ahead = git.run(&[
+            "rev-list",
+            "--count",
+            "--end-of-options",
+            &format!("{}..{}", self.branch, self.base),
+        ])?;
+        let files = diff::changed_files(git, root, &self.comparison(Range::All), &[])?;
+        let mut authors: Vec<(String, usize)> = Vec::new();
+        for commit in &self.commits {
+            match authors.iter_mut().find(|(name, _)| *name == commit.author) {
+                Some((_, count)) => *count += 1,
+                None => authors.push((commit.author.clone(), 1)),
+            }
+        }
+        authors.sort_by_key(|author| std::cmp::Reverse(author.1));
+        Ok(Summary {
+            merge_base: self.merge_base_short.clone(),
+            merge_base_time: time.trim().parse().unwrap_or(0),
+            base_ahead: ahead.trim().parse().unwrap_or(0),
+            commits: self.commits.len(),
+            authors: authors.into_iter().map(|(name, _)| name).collect(),
+            files: files.len(),
+            added: files.iter().filter_map(|file| file.added).sum(),
+            removed: files.iter().filter_map(|file| file.removed).sum(),
+        })
+    }
+
+    /// The two commits `range` compares.
+    pub fn comparison(&self, range: Range) -> Comparison {
+        let ends = match range.within(self.commits.len()) {
+            Range::All => None,
+            Range::Commit(at) => Some((at, at)),
+            Range::Commits(first, end) => Some((first, end)),
+        };
+        match ends {
+            Some((first, end)) => Comparison::Commits {
+                old: self.commits[first].parent.clone(),
+                new: self.commits[end].id.clone(),
+            },
+            None => Comparison::Commits {
+                old: self.merge_base.clone(),
+                new: self.branch.clone(),
+            },
+        }
+    }
+
+    /// Under which name the "Viewed" marks of `range` are kept. All
+    /// changes are kept by the two branches' names, as `git scry diff
+    /// base...branch` keeps them, so they hold when the branch moves; a
+    /// commit or a range by its two commits.
+    pub fn key(&self, range: Range) -> String {
+        match range.within(self.commits.len()) {
+            Range::All => format!("{}...{}", self.base, self.branch),
+            Range::Commit(at) => self.ends_key(at, at),
+            Range::Commits(first, end) => self.ends_key(first, end),
+        }
+    }
+
+    fn ends_key(&self, first: usize, end: usize) -> String {
+        format!("{}..{}", self.commits[first].parent, self.commits[end].id)
+    }
+
+    /// `range` with the words that name it in the window.
+    pub fn scope(&self, range: Range) -> Scope {
+        let range = range.within(self.commits.len());
+        let total = self.commits.len();
+        let commits = if total == 1 {
+            String::from("1 commit")
+        } else {
+            format!("{total} commits")
+        };
+        let (old_label, old_note, new_label, new_note) = match range {
+            Range::All => (
+                self.base.clone(),
+                format!("merge base {}", self.merge_base_short),
+                self.branch.clone(),
+                format!("all changes · {commits}"),
+            ),
+            Range::Commit(at) => {
+                let commit = &self.commits[at];
+                (
+                    short(&commit.parent),
+                    String::from("parent"),
+                    commit.short_id.clone(),
+                    format!("{} · commit {} of {total}", commit.subject, at + 1),
+                )
+            }
+            Range::Commits(first, end) => (
+                short(&self.commits[first].parent),
+                format!("before commit {}", first + 1),
+                self.commits[end].short_id.clone(),
+                format!("commits {} to {} of {total}", first + 1, end + 1),
+            ),
+        };
+        Scope {
+            comparison: self.comparison(range),
+            key: self.key(range),
+            title: format!("Review · {}", self.branch),
+            detail: format!("Against {} · {commits}", self.base),
+            branch: None,
+            old_label,
+            new_label,
+            old_note,
+            new_note,
+        }
+    }
+
+    /// The next commit that can be read alone after `range`'s end, or the
+    /// one before its start; from all changes, the first or the last.
+    pub fn step(&self, range: Range, forward: bool) -> Option<usize> {
+        let readable = |at: &usize| !self.commits[*at].merge;
+        match (range.within(self.commits.len()), forward) {
+            (Range::All, true) => (0..self.commits.len()).find(readable),
+            (Range::All, false) => (0..self.commits.len()).rev().find(readable),
+            (Range::Commit(at), true) | (Range::Commits(_, at), true) => {
+                (at + 1..self.commits.len()).find(readable)
+            }
+            (Range::Commit(at), false) | (Range::Commits(at, _), false) => {
+                (0..at).rev().find(readable)
+            }
+        }
+    }
+}
+
+/// The first characters of an id, when git is not asked.
+fn short(id: &str) -> String {
+    id.get(..7).unwrap_or(id).to_string()
+}
+
+/// How much of a commit, or of all changes, was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ring {
+    /// No file viewed.
+    Empty,
+    Part,
+    /// Every file viewed: it is read.
+    Full,
+}
+
+/// The files each commit changed, with their content ids: read once per
+/// commit, since a commit does not change.
+#[derive(Debug, Default)]
+pub struct CommitFiles {
+    files: HashMap<String, Vec<(ChangedFile, ContentId)>>,
+}
+
+impl CommitFiles {
+    fn of(&mut self, git: &dyn Git, root: &Path, commit: &Commit) -> &[(ChangedFile, ContentId)] {
+        self.files.entry(commit.id.clone()).or_insert_with(|| {
+            let comparison = Comparison::Commits {
+                old: commit.parent.clone(),
+                new: commit.id.clone(),
+            };
+            diff::changed_files(git, root, &comparison, &[])
+                .unwrap_or_default()
+                .into_iter()
+                .map(|file| {
+                    let id = diff::content_id(git, root, &comparison, &file);
+                    (file, id)
+                })
+                .collect()
+        })
+    }
+}
+
+/// What was read of a review, from the "Viewed" marks kept for each of
+/// its commits.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// One ring per commit, in the review's order; `Empty` for a merge.
+    pub commits: Vec<Ring>,
+    /// The files of all changes, by their path at the branch's end, that
+    /// were viewed in every commit that touched them: viewed in all
+    /// changes too, with nothing read twice.
+    pub viewed_by_commits: Vec<String>,
+}
+
+/// Reads the marks of each commit of `review` in the repository whose
+/// git folder is `git_dir`.
+pub fn progress(
+    git: &dyn Git,
+    root: &Path,
+    git_dir: &Path,
+    review: &Review,
+    cache: &mut CommitFiles,
+) -> Progress {
+    let mut rings = Vec::with_capacity(review.commits.len());
+    // A file's path now, with whether every commit that touched it so
+    // far was viewed.
+    let mut followed: HashMap<String, bool> = HashMap::new();
+    for (at, commit) in review.commits.iter().enumerate() {
+        if commit.merge {
+            rings.push(Ring::Empty);
+            continue;
+        }
+        let marks = Viewed::load(git_dir, &review.key(Range::Commit(at)));
+        let files = cache.of(git, root, commit);
+        let mut viewed = 0;
+        for (file, id) in files {
+            let seen = marks.state(&file.path, id) == viewed::State::Viewed;
+            viewed += usize::from(seen);
+            let before = file
+                .old_path
+                .as_ref()
+                .and_then(|old| followed.remove(old))
+                .or_else(|| followed.get(&file.path).copied())
+                .unwrap_or(true);
+            followed.insert(file.path.clone(), before && seen);
+        }
+        rings.push(match viewed {
+            0 => Ring::Empty,
+            count if count == files.len() => Ring::Full,
+            _ => Ring::Part,
+        });
+    }
+    let mut viewed_by_commits: Vec<String> = followed
+        .into_iter()
+        .filter(|(_, viewed)| *viewed)
+        .map(|(path, _)| path)
+        .collect();
+    viewed_by_commits.sort();
+    Progress {
+        commits: rings,
+        viewed_by_commits,
+    }
+}
+
+/// Lines of the new side of a range that a later commit of the branch
+/// changes or removes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Later {
+    /// The first line, from 1, on the new side.
+    pub first: usize,
+    pub count: usize,
+    /// The place in `Review::commits` of the commit that changes them.
+    pub commit: usize,
+}
+
+/// The lines of `path`, as the commit at `end` of the review holds it,
+/// that a later commit of the branch changes or removes: each run of
+/// lines with the first commit that does. Empty for the branch's last
+/// commit, and when git cannot follow the file.
+pub fn changed_later(git: &dyn Git, review: &Review, end: usize, path: &str) -> Vec<Later> {
+    let (Some(from), Some(tip)) = (review.commits.get(end), review.commits.last()) else {
+        return Vec::new();
+    };
+    if from.id == tip.id {
+        return Vec::new();
+    }
+    let places: HashMap<&str, usize> = review
+        .commits
+        .iter()
+        .enumerate()
+        .map(|(at, commit)| (commit.id.as_str(), at))
+        .collect();
+    // Backwards, git names for each line the last commit that still has
+    // it: the next one on the branch changed it.
+    let range = format!("{}..{}", from.id, tip.id);
+    let mut parser = file_blame::Parser::new();
+    let mut found: Vec<Later> = Vec::new();
+    let mut feed = |line: &str| {
+        if let Some(lines) = parser.feed(line)
+            && let Some(last) = lines.commit.and_then(|at| parser.commits().get(at))
+            && let Some(&kept_until) = places.get(last.id.as_str())
+            && kept_until + 1 < review.commits.len()
+        {
+            found.push(Later {
+                first: lines.first,
+                count: lines.count,
+                commit: kept_until + 1,
+            });
+        }
+        true
+    };
+    let read = git.lines(
+        &[
+            "blame",
+            "--incremental",
+            "--reverse",
+            "--first-parent",
+            &range,
+            "--",
+            path,
+        ],
+        &[],
+        &mut feed,
+    );
+    if read.is_err() {
+        return Vec::new();
+    }
+    found.sort_by_key(|later| later.first);
+    found
+}
+
+/// Of `later`, the lines that `diff` adds or changes, in runs: what the
+/// file area dims, each run with the commit that changes it again.
+pub fn later_on_changed_lines(later: &[Later], diff: &TextDiff) -> Vec<Later> {
+    let mut changed = vec![false; diff.new_lines.len() + 1];
+    for row in &diff.rows {
+        if let (diff::RowKind::Added | diff::RowKind::Changed, Some(new)) = (row.kind, row.new)
+            && let Some(slot) = changed.get_mut(new)
+        {
+            *slot = true;
+        }
+    }
+    let mut runs: Vec<Later> = Vec::new();
+    for entry in later {
+        for line in entry.first..entry.first + entry.count {
+            if !changed.get(line).copied().unwrap_or(false) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if run.commit == entry.commit && run.first + run.count == line => {
+                    run.count += 1;
+                }
+                _ => runs.push(Later {
+                    first: line,
+                    count: 1,
+                    commit: entry.commit,
+                }),
+            }
+        }
+    }
+    runs
+}
