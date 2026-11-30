@@ -73,6 +73,35 @@ struct BranchReviewTests {
         return (review, shown)
     }
 
+    /// The branch moved while the review could not be read again (a
+    /// comment being written): it is, once that is over.
+    @Test func aReloadHeldIsMadeLater() async {
+        let source = FakeReview()
+        source.hasMoved = true
+        let review = BranchReviewModel(source: source, defaults: .isolated) {
+            AsyncStream { continuation in
+                continuation.yield()
+                continuation.finish()
+            }
+        }
+        var asked = 0
+        var can = false
+        review.reload = {
+            asked += 1
+            return can
+        }
+        await review.reloadIfHeld()
+        #expect(asked == 0)
+        await review.watch()
+        #expect(asked == 1)
+        await review.reloadIfHeld()
+        #expect(asked == 2)
+        can = true
+        await review.reloadIfHeld()
+        await review.reloadIfHeld()
+        #expect(asked == 3)
+    }
+
     private func changes(
         _ source: FakeReview, _ review: BranchReviewModel, range: BranchRange = .all
     ) -> ChangesViewModel {

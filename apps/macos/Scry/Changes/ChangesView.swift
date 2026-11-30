@@ -110,7 +110,11 @@ struct ChangesFileArea: View {
                 set: { if !$0 { viewModel.commentToDelete = nil } }
             )
         ) {
-            Button("Delete", role: .destructive) { Task { await viewModel.deleteComment() } }
+            // Read now: the dialog forgets the comment as it closes,
+            // before the task runs.
+            Button("Delete", role: .destructive) {
+                if let comment = viewModel.commentToDelete { Task { await viewModel.delete(comment) } }
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("It is a private draft: it is kept nowhere else.")

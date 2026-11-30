@@ -309,8 +309,9 @@ struct FindingCard: View {
         placed.first == placed.last ? "line \(placed.first)" : "lines \(placed.first)–\(placed.last)"
     }
 
+    private var inHand: Bool { viewModel.findingInHand?.finding.id == finding.id }
+
     var body: some View {
-        let inHand = viewModel.findingInHand?.finding.id == finding.id
         ReviewBox(strip: .dashed, padding: 12, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkle")
@@ -347,31 +348,12 @@ struct FindingCard: View {
                 .font(.system(size: 13))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                Text(dismissed
-                    ? "Dismissed: the next review is told to leave it out."
-                    : "A proposal from the agent. Nothing is kept until you say so.")
-                    .font(Metrics.caption)
-                    .foregroundStyle(Theme.Surfaces.textSecondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if dismissed {
-                    Button("Restore") { Task { await viewModel.restore(finding) } }
-                        .controlSize(.small)
-                        .fixedSize()
-                        .help("Make it a proposal again")
-                } else {
-                    Button { Task { await viewModel.dismiss(finding) } } label: {
-                        HStack(spacing: 5) {
-                            Text("Dismiss")
-                            if inHand { Text(Shortcut.dismissFinding.keys).foregroundStyle(Theme.Surfaces.textSecondary) }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .help(Shortcut.dismissFinding.help("It leaves the code and the list"))
-                    keep(primary: inHand)
-                }
+            // A narrow column drops the note, then the keys, before a
+            // button is cut.
+            ViewThatFits(in: .horizontal) {
+                actions(note: true, keys: true)
+                actions(note: false, keys: true)
+                actions(note: false, keys: false)
             }
             .font(Metrics.caption)
         }
@@ -380,12 +362,46 @@ struct FindingCard: View {
         .accessibilityLabel("Finding of the agent on \(lines), \(dismissed ? "dismissed" : "pending")")
     }
 
+    private func actions(note: Bool, keys: Bool) -> some View {
+        HStack(spacing: 12) {
+            if note {
+                Text(dismissed
+                    ? "Dismissed: the next review is told to leave it out."
+                    : "A proposal from the agent. Nothing is kept until you say so.")
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Spacer(minLength: 4)
+            if dismissed {
+                Button("Restore") { Task { await viewModel.restore(finding) } }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Make it a proposal again")
+            } else {
+                Button { Task { await viewModel.dismiss(finding) } } label: {
+                    HStack(spacing: 5) {
+                        Text("Dismiss")
+                        if inHand, keys {
+                            Text(Shortcut.dismissFinding.keys).foregroundStyle(Theme.Surfaces.textSecondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(Shortcut.dismissFinding.help("It leaves the code and the list"))
+                keep(primary: inHand, keys: keys)
+            }
+        }
+    }
+
     @ViewBuilder
-    private func keep(primary: Bool) -> some View {
+    private func keep(primary: Bool, keys: Bool) -> some View {
         let button = Button { Task { await viewModel.keep(finding) } } label: {
             HStack(spacing: 5) {
                 Text("Keep as My Comment")
-                if primary { Text(Shortcut.keepFinding.keys).opacity(0.8) }
+                if primary, keys { Text(Shortcut.keepFinding.keys).opacity(0.8) }
             }
         }
         .controlSize(.small)

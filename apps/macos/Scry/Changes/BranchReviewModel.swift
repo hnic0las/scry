@@ -79,6 +79,8 @@ final class BranchReviewModel {
     /// comment is being written, another review is opening), and the
     /// next change of the repository asks again.
     @ObservationIgnored var reload: () async -> Bool = { true }
+    /// The branch moved and the review could not be read again then.
+    @ObservationIgnored private var reloadHeld = false
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshAgain = false
 
@@ -139,10 +141,17 @@ final class BranchReviewModel {
         guard let watcher else { return }
         let source = source
         for await _ in watcher() {
-            if await Task.detached(operation: { source.moved() }).value, await reload() {
-                return
-            }
+            guard await Task.detached(operation: { source.moved() }).value else { continue }
+            if await reload() { return }
+            reloadHeld = true
         }
+    }
+
+    /// Reads the review again when the branch moved while it could not
+    /// be: the comment that held it is saved or dropped.
+    func reloadIfHeld() async {
+        guard reloadHeld else { return }
+        reloadHeld = await !reload()
     }
 
     // MARK: Ranges

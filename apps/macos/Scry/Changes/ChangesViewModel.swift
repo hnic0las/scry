@@ -1508,6 +1508,7 @@ final class ChangesViewModel {
         self.composer = nil
         clearSelection()
         await reloadComments()
+        await review?.reloadIfHeld()
     }
 
     /// Esc: closes the composer, after asking when text was typed.
@@ -1534,6 +1535,7 @@ final class ChangesViewModel {
         composer = nil
         asksToDiscardComment = false
         commentError = nil
+        if let review { Task { await review.reloadIfHeld() } }
     }
 
     func setDone(_ comment: LineComment, _ done: Bool) async {
@@ -1543,8 +1545,14 @@ final class ChangesViewModel {
     /// Delete, once the window asked.
     func deleteComment() async {
         guard let comment = commentToDelete else { return }
+        await delete(comment)
+    }
+
+    func delete(_ comment: LineComment) async {
         commentToDelete = nil
         await changeComment { try self.source.deleteComment(id: comment.id) }
+        // A finding it was kept from is a proposal again.
+        await refreshAgentReview()
     }
 
     /// The comment ⌥⌘R marks done: the one not done on the selected
