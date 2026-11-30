@@ -8,6 +8,8 @@ final class FakeReview: BranchReviewSource, @unchecked Sendable {
     var commits: [BranchCommit]
     var read = BranchProgress(commits: [], viewedByCommits: [])
     var hasMoved = false
+    /// The pull request the review reads, when it reads one.
+    var pull: ReviewedPull?
     /// The change each range gives; one is made for a range not set.
     var changes: [BranchRange: FakeChanges] = [:]
     private(set) var asked: [BranchRange] = []
@@ -26,7 +28,7 @@ final class FakeReview: BranchReviewSource, @unchecked Sendable {
     func info() -> BranchReviewInfo {
         BranchReviewInfo(
             repository: "offline-sync", root: "/r", branch: "feature/offline-sync", base: "main",
-            mergeBase: "4d5e6f7", commits: commits
+            mergeBase: "4d5e6f7", commits: commits, pull: pull
         )
     }
 

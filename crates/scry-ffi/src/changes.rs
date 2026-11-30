@@ -564,9 +564,15 @@ impl ChangeSet {
                 title: scope.title.clone(),
                 detail: scope.detail.clone(),
                 sentence: match review {
-                    Some((review, _)) => {
-                        format!("Review of {} against {}", review.branch, review.base)
-                    }
+                    Some((review, _)) => match &review.pull {
+                        Some(pull) => format!(
+                            "Pull request #{}, {} into {}",
+                            pull.number, pull.head, pull.base
+                        ),
+                        None => {
+                            format!("Review of {} against {}", review.branch, review.base)
+                        }
+                    },
                     None => scope.sentence(),
                 },
                 branch: scope.branch.clone(),
@@ -966,6 +972,17 @@ impl ChangeSet {
                 git_dir,
                 &review.key(branch_review::Range::All),
             )),
+            _ => None,
+        }
+    }
+
+    /// The pull request this change is a range of; `None` outside one.
+    pub(crate) fn pull(&self) -> Option<Arc<branch_review::Pull>> {
+        match &self.source {
+            Source::Repository {
+                review: Some((review, _)),
+                ..
+            } => review.pull.clone(),
             _ => None,
         }
     }

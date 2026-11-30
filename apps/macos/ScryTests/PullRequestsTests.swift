@@ -1,0 +1,387 @@
+import Foundation
+import Testing
+@testable import Scry
+
+/// What the sheet reads in a test: a queue and pages in memory.
+final class FakePulls: @unchecked Sendable {
+    var queue: PullQueue
+    var pages: [UInt32: PullPage] = [:]
+    var failure: ScryError?
+    private(set) var pagesAsked: [UInt32] = []
+    private(set) var queuesAsked = 0
+
+    init(rows: [PullRow], total: UInt32? = nil) {
+        queue = PullQueue(repository: "acme/app", viewer: "me", pulls: rows, total: total ?? UInt32(rows.count))
+        for row in rows { pages[row.number] = Self.page(row) }
+    }
+
+    static func row(
+        _ number: UInt32, _ title: String, by author: String, why: PullWhy, draft: Bool = false
+    ) -> PullRow {
+        PullRow(
+            number: number, title: title, author: author, draft: draft, age: "3 d", base: "main",
+            head: "feature/\(number)", added: 12, removed: 3, files: 2, commits: 2, decision: .required,
+            checks: .passed, why: why
+        )
+    }
+
+    static func page(_ row: PullRow, threads: UInt32 = 0, open: UInt32 = 0) -> PullPage {
+        PullPage(
+            row: row, state: .open, body: "What it does.", url: "https://github.com/acme/app/pull/\(row.number)",
+            labels: [], reviewers: [], checks: [], remarks: [], threads: threads, openThreads: open
+        )
+    }
+
+    var reader: PullRequestsViewModel.Reader {
+        PullRequestsViewModel.Reader(
+            queue: { [self] _ in
+                queuesAsked += 1
+                if let failure { throw failure }
+                return queue
+            },
+            page: { [self] _, number in
+                pagesAsked.append(number)
+                guard let page = pages[number] else {
+                    throw ScryError.Refused(message: "Pull request #\(number) was not found in acme/app.")
+                }
+                return page
+            }
+        )
+    }
+}
+
+/// The sheet of a repository's pull requests: the queue's groups, the
+/// page of the one selected, and what Review does.
+@MainActor
+struct PullRequestsTests {
+    private func sample() -> FakePulls {
+        FakePulls(rows: [
+            FakePulls.row(428, "Migrate settings storage", by: "sam", why: .reviewRequested),
+            FakePulls.row(433, "Fix crash on an empty project", by: "priya", why: .reviewRequested),
+            FakePulls.row(431, "Retry failed uploads", by: "me", why: .mine, draft: true),
+            FakePulls.row(425, "Bump NetworkKit", by: "dependabot", why: .other),
+        ])
+    }
+
+    /// Opening the sheet reads the queue, grouped by why each pull
+    /// request concerns the user, and the page of the first one.
+    @Test func theQueueIsGroupedAndTheFirstPullRequestShown() async {
+        let pulls = sample()
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { _ in nil }
+        #expect(viewModel.repository == "app")
+
+        await viewModel.load()
+
+        #expect(viewModel.repository == "acme/app")
+        #expect(viewModel.sections.map(\.title) == ["Needs my review", "My pull requests", "Others"])
+        #expect(viewModel.sections.map { $0.rows.map(\.number) } == [[428, 433], [431], [425]])
+        #expect(viewModel.selection == 428)
+        #expect(viewModel.page?.row.number == 428)
+        #expect(viewModel.canOpen && viewModel.moreText == nil)
+    }
+
+    /// The filter narrows the list by title, author or number, and an
+    /// empty group is left out.
+    @Test func theFilterNarrowsTheList() async {
+        let pulls = sample()
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { _ in nil }
+        await viewModel.load()
+
+        viewModel.filter = "Priya"
+        #expect(viewModel.sections.map { $0.rows.map(\.number) } == [[433]])
+        viewModel.filter = "#43"
+        #expect(viewModel.sections.map { $0.rows.map(\.number) } == [[433], [431]])
+        viewModel.filter = "retry uploads"
+        #expect(viewModel.sections.map(\.title) == ["My pull requests"])
+        viewModel.filter = "nothing like it"
+        #expect(viewModel.sections.isEmpty && viewModel.numberAsked == nil)
+    }
+
+    /// A number that is not listed (not among the last changed, merged
+    /// or closed) can be read all the same.
+    @Test func aNumberNotListedCanBeRead() async {
+        let pulls = sample()
+        let merged = FakePulls.row(419, "Localise onboarding in German", by: "alex", why: .other)
+        pulls.pages[419] = FakePulls.page(merged)
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { _ in nil }
+        await viewModel.load()
+
+        viewModel.filter = "#428"
+        #expect(viewModel.numberAsked == nil)
+        viewModel.filter = " 419 "
+        #expect(viewModel.sections.isEmpty && viewModel.numberAsked == 419)
+
+        await viewModel.select(419)
+        #expect(viewModel.selectedRow?.title == "Localise onboarding in German")
+        #expect(viewModel.canOpen)
+    }
+
+    /// Another row shows its page; one that cannot be read says why and
+    /// can still be opened.
+    @Test func aPullRequestIsReadWhenSelected() async {
+        let pulls = sample()
+        pulls.pages[431] = FakePulls.page(pulls.queue.pulls[2], threads: 3, open: 2)
+        pulls.pages[425] = nil
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { _ in nil }
+        await viewModel.load()
+
+        await viewModel.select(431)
+        #expect(viewModel.page?.row.number == 431)
+        #expect(viewModel.page.flatMap(PullRequestsViewModel.threads) == "3 threads, 2 open")
+        // The same row again asks nothing.
+        await viewModel.select(431)
+        #expect(pulls.pagesAsked == [428, 431])
+
+        await viewModel.select(425)
+        #expect(viewModel.page == nil)
+        #expect(viewModel.pageError == "Pull request #425 was not found in acme/app.")
+        // The queue's row still heads the page.
+        #expect(viewModel.selectedRow?.number == 425)
+    }
+
+    /// The sheet opened from a review stays on its pull request, and
+    /// reading the queue again keeps the selection.
+    @Test func theSelectionIsKeptWhenTheQueueIsReadAgain() async {
+        let pulls = sample()
+        let viewModel = PullRequestsViewModel(root: "/r/app", selection: 431, reader: pulls.reader) { _ in nil }
+        await viewModel.load()
+        #expect(viewModel.selection == 431)
+
+        pulls.queue.pulls.removeAll { $0.number == 431 }
+        await viewModel.load()
+        #expect(pulls.queuesAsked == 2)
+        #expect(viewModel.selection == 428)
+    }
+
+    /// Review opens the selected pull request; what stops it is said in
+    /// the sheet, which stays.
+    @Test func reviewOpensTheSelectedPullRequestOrSaysWhy() async {
+        let pulls = sample()
+        var asked: [UInt32] = []
+        var failure: String? = "git could not fetch pull request #428 from origin: no network"
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { number in
+            asked.append(number)
+            return failure
+        }
+        await viewModel.load()
+
+        await viewModel.confirm()
+        #expect(asked == [428])
+        #expect(viewModel.openError == failure)
+        #expect(!viewModel.opening)
+
+        failure = nil
+        await viewModel.confirm()
+        #expect(asked == [428, 428])
+        #expect(viewModel.openError == nil)
+    }
+
+    /// A repository that is not on GitHub, or `gh` missing, shows why
+    /// and nothing to open.
+    @Test func whatStopsTheQueueIsSaid() async {
+        let pulls = sample()
+        pulls.failure = ScryError.Refused(message: "This repository has no remote on GitHub.")
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { _ in nil }
+
+        await viewModel.load()
+
+        #expect(viewModel.error == "This repository has no remote on GitHub.")
+        #expect(viewModel.queue == nil && !viewModel.canOpen && viewModel.sections.isEmpty)
+
+        // Refresh, once signed in.
+        pulls.failure = nil
+        await viewModel.load()
+        #expect(viewModel.error == nil && viewModel.selection == 428)
+    }
+
+    @Test func theWordsOfAPullRequest() {
+        let row = FakePulls.row(7, "Greet by name", by: "sam", why: .other)
+        #expect(PullRequestsViewModel.sentence(row) == "sam wants to merge 2 commits into main from feature/7")
+        #expect(PullRequestsViewModel.threads(FakePulls.page(row)) == nil)
+        #expect(PullRequestsViewModel.threads(FakePulls.page(row, threads: 1)) == "1 thread, resolved")
+        let checks = [
+            PullCheck(name: "build", state: .passed, url: ""), PullCheck(name: "test", state: .failed, url: ""),
+            PullCheck(name: "lint", state: .pending, url: ""), PullCheck(name: "docs", state: .passed, url: ""),
+        ]
+        #expect(PullRequestsViewModel.checks(checks) == "1 failed, 1 running, 2 passed")
+        let more = FakePulls(rows: [row], total: 73)
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: more.reader) { _ in nil }
+        #expect(viewModel.moreText == nil)
+    }
+
+    /// What bots write in HTML reads as text; Markdown and code stay.
+    @Test func aDescriptionReadsWithoutItsHTML() {
+        let body = """
+        <!-- template -->
+        Bumps [go-tuf](https://github.com/x/go-tuf) from 2.4.2 to 2.5.0.\r
+        <details>
+        <summary>Release notes</summary>
+        <ul>
+        <li><strong>Go 1.27 minimum</strong> (up from Go 1.25).</li>
+        <li><code>Sign</code> rejects a &lt;nil&gt; key &amp; more</li>
+        </ul>
+        </details>
+
+
+
+        Uses `Array<Int>` still.
+        [//]: # (dependabot-automerge-start)
+        """
+        #expect(PullRequestsViewModel.readable(body) == """
+        Bumps [go-tuf](https://github.com/x/go-tuf) from 2.4.2 to 2.5.0.
+
+        Release notes
+
+        - Go 1.27 minimum (up from Go 1.25).
+        - Sign rejects a <nil> key & more
+
+        Uses `Array<Int>` still.
+        """)
+    }
+
+    /// GitHub lists the fifty changed last: the sheet says how many
+    /// more are open.
+    @Test func aLongQueueSaysWhatItLeavesOut() async {
+        let pulls = FakePulls(rows: [FakePulls.row(7, "Greet by name", by: "sam", why: .other)], total: 73)
+        let viewModel = PullRequestsViewModel(root: "/r/app", reader: pulls.reader) { _ in nil }
+        await viewModel.load()
+        #expect(viewModel.moreText == "Showing the 1 changed last of 73 open.")
+    }
+
+    // MARK: Threads in the code
+
+    private func thread(
+        _ id: String, _ path: String, lines: ClosedRange<UInt32>, resolved: Bool = false, replies: Int = 0
+    ) -> ReviewThread {
+        ReviewThread(
+            id: id, path: path, oldSide: false, first: lines.lowerBound, last: lines.upperBound,
+            on: lines.map { "line \($0)" }, resolved: resolved,
+            comments: (0...replies).map {
+                ThreadComment(author: $0 == 0 ? "alex" : "sam", text: "Said \($0)", age: "2 d", url: "https://t/\(id)")
+            }
+        )
+    }
+
+    private func changes(_ threads: [ReviewThread]) async -> (ChangesViewModel, FakeChanges) {
+        let source = FakeChanges(files: [
+            FakeChanges.file(0, "Sources/Sync/SyncEngine.swift", group: nil),
+            FakeChanges.file(1, "Sources/Sync/SyncQueue.swift", group: nil),
+        ])
+        source.grouped = false
+        source.keepsCommentsHere = true
+        for index in 0..<2 { source.diffs[UInt32(index)] = FakeChanges.added(lines: 6, addedAt: [2]) }
+        source.threads = threads
+        let viewModel = ChangesViewModel(source: source, defaults: .isolated)
+        viewModel.pollsExplanations = false
+        await viewModel.load()
+        return (viewModel, source)
+    }
+
+    private func row(_ viewModel: ChangesViewModel, newLine line: UInt32) -> Int {
+        viewModel.diff?.unified.firstIndex { $0.new == line } ?? -1
+    }
+
+    /// A pull request's threads show under their last line, after the
+    /// user's own comments; they count in the file list and the
+    /// inspector, where the resolved ones wait behind their chip.
+    @Test func threadsShowUnderTheirLines() async {
+        let (viewModel, source) = await changes([
+            thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...4, replies: 2),
+            thread("T2", "Sources/Sync/SyncEngine.swift", lines: 5...5, resolved: true),
+            thread("T3", "Sources/Sync/SyncQueue.swift", lines: 1...1),
+            thread("T4", "Sources/Gone.swift", lines: 1...1),
+        ])
+        _ = try? source.addComment(index: 0, oldSide: false, first: 4, last: 4, text: "Mine")
+        await viewModel.load()
+
+        #expect(viewModel.fileThreads.map(\.thread.id) == ["T1", "T2"])
+        let cards = viewModel.cards(underRow: row(viewModel, newLine: 4))
+        #expect(cards?.threads.map(\.thread.id) == ["T1"])
+        #expect(cards?.comments.map(\.comment.id) == ["c1"])
+        #expect(viewModel.cards(underRow: row(viewModel, newLine: 3)) == nil)
+        #expect(viewModel.openThreads == [
+            "Sources/Sync/SyncEngine.swift": 1, "Sources/Sync/SyncQueue.swift": 1, "Sources/Gone.swift": 1,
+        ])
+        #expect(viewModel.openThreadCount == 3)
+
+        // What waits: the comment, and the threads not resolved.
+        #expect(viewModel.reviewItems.map(\.id) == ["T1", "c1", "T3", "T4"])
+        #expect(viewModel.reviewItems.map(\.state) == ["2 replies", "draft", "open", "not in this range"])
+        viewModel.itemFilter = .mine
+        #expect(viewModel.reviewItems.map(\.id) == ["c1"])
+        viewModel.itemFilter = .threads
+        #expect(viewModel.reviewItems.map(\.id) == ["T1", "T2", "T3", "T4"])
+        #expect(viewModel.reviewItems[1].state == "resolved")
+    }
+
+    /// A resolved thread is one line until it is unfolded, by Show or
+    /// by going to it from the inspector.
+    @Test func aResolvedThreadIsFoldedUntilAsked() async {
+        let (viewModel, _) = await changes([
+            thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3),
+            thread("T2", "Sources/Sync/SyncQueue.swift", lines: 2...2, resolved: true),
+        ])
+        let (open, resolved) = (viewModel.reviewThreads[0], viewModel.reviewThreads[1])
+        #expect(!viewModel.isFolded(open) && viewModel.isFolded(resolved))
+
+        viewModel.toggleFold(resolved)
+        #expect(!viewModel.isFolded(resolved))
+        viewModel.toggleFold(resolved)
+        #expect(viewModel.isFolded(resolved))
+
+        // From the inspector: its file opens, and it shows whole.
+        await viewModel.show(resolved)
+        #expect(viewModel.selected?.path == "Sources/Sync/SyncQueue.swift")
+        #expect(viewModel.fileThreads.map(\.thread.id) == ["T2"])
+        #expect(!viewModel.isFolded(resolved))
+        #expect(viewModel.itemShown == "T2")
+    }
+
+    /// A change that is no pull request has no thread, and nothing
+    /// under its rows.
+    @Test func outsideAPullRequestNothingShows() async {
+        let (viewModel, _) = await changes([])
+        #expect(viewModel.reviewThreads.isEmpty && viewModel.fileThreads.isEmpty)
+        #expect(viewModel.cards(underRow: row(viewModel, newLine: 2)) == nil)
+        #expect(viewModel.reviewItems.isEmpty)
+    }
+
+    // MARK: The window
+
+    /// Review, in the sheet, shows the pull request's review and closes
+    /// the sheet; Change… opens it again on that pull request.
+    @Test func theWindowOpensAPullRequestsReview() async {
+        let root = RootViewModel(defaults: .isolated)
+        let source = FakeReview()
+        source.pull = ReviewedPull(
+            number: 431, title: "Retry failed uploads", url: "https://github.com/acme/app/pull/431", threads: 2,
+            openThreads: 1
+        )
+        root.showPullRequests(root: "/r")
+        #expect(root.pullRequests?.selection == nil)
+
+        let failure = await root.openPull(root: "/r", number: 431) { _, _ in source }
+
+        #expect(failure == nil)
+        #expect(root.changes?.review?.info.pull?.number == 431)
+
+        root.changes?.review?.change()
+        #expect(root.pullRequests?.selection == 431)
+        #expect(root.reviewStart == nil)
+        root.closePullRequests()
+        #expect(root.pullRequests == nil)
+    }
+
+    /// What stops a pull request from opening is given back, and the
+    /// window stays as it was.
+    @Test func aPullRequestThatCannotBeFetchedSaysWhy() async {
+        let root = RootViewModel(defaults: .isolated)
+
+        let failure = await root.openPull(root: "/r", number: 9) { _, number in
+            throw ScryError.Refused(message: "Pull request #\(number) was not found in acme/app.")
+        }
+
+        #expect(failure == "Pull request #9 was not found in acme/app.")
+        #expect(root.changes == nil && root.openError == nil)
+    }
+}

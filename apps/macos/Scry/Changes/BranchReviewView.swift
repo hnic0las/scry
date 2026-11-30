@@ -56,15 +56,20 @@ struct ReviewSidebarHeader: View {
                 .truncationMode(.middle)
                 .help(review.info.branch)
             HStack(spacing: 4) {
-                Text("Against \(review.info.base) · \(review.commitsText) ·")
+                Text(review.info.pull == nil
+                    ? "Against \(review.info.base) · \(review.commitsText) ·"
+                    : "\(review.info.branch) into \(review.info.base) · \(review.commitsText) ·")
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(review.info.pull.map { "Pull request #" + String($0.number) + ", as GitHub had it when it was opened" } ?? "")
                 Button("Change…") { review.change() }
                     .buttonStyle(.link)
                     .font(Metrics.caption)
-                    .help("Review another branch, or against another base")
+                    .help(review.info.pull == nil
+                        ? "Review another branch, or against another base"
+                        : "Read GitHub again, or another pull request")
             }
         }
     }

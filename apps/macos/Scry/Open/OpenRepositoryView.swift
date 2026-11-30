@@ -13,9 +13,13 @@ struct OpenRepositoryView: View {
     let openFolder: (String) -> Void
     /// Asks for a repository, then for the branch to review in it.
     var chooseReview: () -> Void = {}
+    /// Asks for a repository, then lists its pull requests.
+    var choosePullRequests: () -> Void = {}
     /// Opens the sheet that starts a review in the repository at this
     /// path.
     var review: (String) -> Void = { _ in }
+    /// Shows the pull requests of the repository at this path.
+    var pullRequests: (String) -> Void = { _ in }
     /// Opens the review of this branch of the repository at this path.
     var reviewBranch: (String, ReviewableBranch) -> Void = { _, _ in }
 
@@ -39,6 +43,9 @@ struct OpenRepositoryView: View {
                     // ⇧⌘R is the File menu's too.
                     Button("Review a Branch…", action: chooseReview)
                         .help("Choose a repository, then the branch to read against its base")
+                    // ⇧⌘P is the File menu's too.
+                    Button("Pull Requests…", action: choosePullRequests)
+                        .help("Choose a repository, then one of its open pull requests on GitHub")
                 }
                 .padding(.top, 4)
                 if let error {
@@ -71,6 +78,8 @@ struct OpenRepositoryView: View {
                                 Button("Open") { viewModel.open(row) }
                                     .disabled(row.isMissing)
                                 Button("Review a Branch…") { review(row.path) }
+                                    .disabled(row.isMissing)
+                                Button("Pull Requests…") { pullRequests(row.path) }
                                     .disabled(row.isMissing)
                                 Button("Remove from Recent") { viewModel.remove(row) }
                             }

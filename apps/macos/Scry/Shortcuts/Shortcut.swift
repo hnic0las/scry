@@ -297,6 +297,10 @@ extension Shortcut {
         id: "reviewBranch", title: "Review a Branch…", section: .app, key: .character("r"),
         modifiers: [.shift, .command], note: "A branch's own commits against its base"
     )
+    static let pullRequests = Shortcut(
+        id: "pullRequests", title: "Pull Requests…", section: .app, key: .character("p"),
+        modifiers: [.shift, .command], note: "The repository's open pull requests on GitHub"
+    )
     static let keyboardShortcuts = Shortcut(
         id: "keyboardShortcuts", title: "Keyboard Shortcuts", section: .app, key: .character("/"), modifiers: [.command]
     )
@@ -320,7 +324,7 @@ extension Shortcut {
         blame, explainLines, commentLines, markCommentDone,
         reviewWithClaude, keepFinding, dismissFinding, previousItem, nextItem, history, olderPoint, newerPoint, pinPoint, filterFiles, hideNoise, reviewRange,
         goBack, goForward,
-        openRepository, openConflictedFile, reviewBranch, keyboardShortcuts,
+        openRepository, openConflictedFile, reviewBranch, pullRequests, keyboardShortcuts,
         confirmSheet, cancelSheet,
     ]
 }

@@ -60,6 +60,11 @@ protocol ChangesSource: Sendable {
     func keepFinding(id: String) throws -> String
     func dismissFindings(ids: [String]) throws
     func restoreFinding(id: String) throws
+    /// The threads of the pull request this change is a range of, as
+    /// GitHub has them; empty outside one.
+    func reviewThreads() -> [ReviewThread]
+    /// The threads on the file at `index`, each where it shows.
+    func fileThreads(index: UInt32) -> [PlacedThread]
 }
 
 extension ChangesSource {
@@ -106,6 +111,9 @@ extension ChangesSource {
 
     func dismissFindings(ids: [String]) throws {}
     func restoreFinding(id: String) throws {}
+
+    func reviewThreads() -> [ReviewThread] { [] }
+    func fileThreads(index: UInt32) -> [PlacedThread] { [] }
 
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
@@ -467,6 +475,23 @@ final class ChangesViewModel {
     /// The finding to show once its file is read.
     @ObservationIgnored private var findingToShow: String?
 
+    /// The threads of the pull request the review reads, as GitHub had
+    /// them when it was opened. Read only.
+    private(set) var reviewThreads: [ReviewThread] = []
+    /// Those on the open file, each where it shows.
+    private(set) var fileThreads: [PlacedThread] = [] {
+        didSet {
+            threadsUnder = Dictionary(grouping: fileThreads) {
+                CommentPlace(oldSide: $0.thread.oldSide, line: Int($0.last))
+            }
+        }
+    }
+    private(set) var threadsUnder: [CommentPlace: [PlacedThread]] = [:]
+    /// The resolved threads the user unfolded, by id.
+    private(set) var unfoldedThreads: Set<String> = []
+    /// The thread to show once its file is read.
+    @ObservationIgnored private var threadToShow: String?
+
     init(
         source: ChangesSource,
         defaults: UserDefaults = .standard,
@@ -518,10 +543,10 @@ final class ChangesViewModel {
     func load() async {
         let source = source
         do {
-            let (read, rules, keeps, comments) = try await Task.detached {
+            let (read, rules, keeps, comments, threads) = try await Task.detached {
                 (
                     try source.files(), source.noiseRules(), source.keepsNoiseRules(),
-                    source.keepsComments() ? source.reviewComments() : nil
+                    source.keepsComments() ? source.reviewComments() : nil, source.reviewThreads()
                 )
             }.value
             await review?.refreshProgress()
@@ -531,6 +556,7 @@ final class ChangesViewModel {
             keepsNoiseRules = keeps
             keepsComments = comments != nil
             reviewComments = comments ?? []
+            reviewThreads = threads
             listError = nil
             arrived = [:]
             let kept = selected.flatMap { old in
@@ -618,6 +644,7 @@ final class ChangesViewModel {
         // The lines moved under the selection.
         clearSelection()
         if keepsComments { await readComments(of: file, asked: asked) }
+        await readThreads(of: file, asked: asked)
         guard case .text(let new) = result else {
             currentChange = 0
             return
@@ -1406,13 +1433,39 @@ final class ChangesViewModel {
         var comments: [PlacedComment] = []
         /// The agent's findings, before the comments.
         var findings: [PlacedFinding] = []
+        /// The pull request's threads, after the comments.
+        var threads: [PlacedThread] = []
         /// The new comment's composer.
         var composer = false
-        var isEmpty: Bool { comments.isEmpty && findings.isEmpty && !composer }
+        var isEmpty: Bool { comments.isEmpty && findings.isEmpty && threads.isEmpty && !composer }
     }
 
     /// Comments can be written on the open file: a text file in a review.
     var canComment: Bool { keepsComments && diff != nil }
+
+    /// How many threads not resolved each file has, by path.
+    var openThreads: [String: Int] {
+        Dictionary(reviewThreads.filter { !$0.resolved }.map { ($0.path, 1) }, uniquingKeysWith: +)
+    }
+
+    var openThreadCount: Int { reviewThreads.count { !$0.resolved } }
+
+    /// A resolved thread shows as one line until it is unfolded.
+    func isFolded(_ thread: ReviewThread) -> Bool {
+        thread.resolved && !unfoldedThreads.contains(thread.id)
+    }
+
+    func toggleFold(_ thread: ReviewThread) {
+        if !unfoldedThreads.insert(thread.id).inserted { unfoldedThreads.remove(thread.id) }
+    }
+
+    private func readThreads(of file: ChangesFile, asked: Int) async {
+        guard !reviewThreads.isEmpty else { return }
+        let source = source
+        let placed = await Task.detached { source.fileThreads(index: file.index) }.value
+        guard request == asked else { return }
+        if placed != fileThreads { fileThreads = placed }
+    }
 
     /// How many comments not done each file has, by path.
     var openComments: [String: Int] {
@@ -1422,7 +1475,8 @@ final class ChangesViewModel {
     /// What shows under the row `row` of the layout on screen: the
     /// comments whose last line it holds, and the composer of a new one.
     func cards(underRow row: Int) -> RowCards? {
-        guard keepsComments, !commentsUnder.isEmpty || !findingsUnder.isEmpty || composer != nil, let diff
+        guard keepsComments || !threadsUnder.isEmpty,
+              !commentsUnder.isEmpty || !findingsUnder.isEmpty || !threadsUnder.isEmpty || composer != nil, let diff
         else { return nil }
         let (old, new): (UInt32?, UInt32?)
         if layout == .unified {
@@ -1438,6 +1492,7 @@ final class ChangesViewModel {
             let place = CommentPlace(oldSide: oldSide, line: Int(number))
             cards.comments += commentsUnder[place] ?? []
             cards.findings += findingsUnder[place] ?? []
+            cards.threads += threadsUnder[place] ?? []
             if let composer, composer.id == nil, composer.oldSide == oldSide, composer.lines.upperBound == place.line {
                 cards.composer = true
             }
@@ -1606,6 +1661,8 @@ final class ChangesViewModel {
         case findings
         /// The comments marked done.
         case done
+        /// The pull request's threads, resolved or not.
+        case threads
     }
 
     /// One line of the inspector's list: a comment of the user's, or a
@@ -1614,6 +1671,7 @@ final class ChangesViewModel {
         enum Kind: Equatable {
             case comment(LineComment)
             case finding(ReviewFinding)
+            case thread(ReviewThread)
         }
 
         let kind: Kind
@@ -1624,6 +1682,7 @@ final class ChangesViewModel {
             switch kind {
             case .comment(let comment): comment.id
             case .finding(let finding): finding.id
+            case .thread(let thread): thread.id
             }
         }
 
@@ -1631,6 +1690,7 @@ final class ChangesViewModel {
             switch kind {
             case .comment(let comment): comment.path
             case .finding(let finding): finding.path
+            case .thread(let thread): thread.path
             }
         }
 
@@ -1638,6 +1698,7 @@ final class ChangesViewModel {
             switch kind {
             case .comment(let comment): comment.first
             case .finding(let finding): finding.first
+            case .thread(let thread): thread.first
             }
         }
 
@@ -1645,6 +1706,7 @@ final class ChangesViewModel {
             switch kind {
             case .comment(let comment): comment.last
             case .finding(let finding): finding.last
+            case .thread(let thread): thread.last
             }
         }
 
@@ -1652,12 +1714,23 @@ final class ChangesViewModel {
             switch kind {
             case .comment(let comment): comment.text
             case .finding(let finding): finding.text
+            case .thread(let thread): thread.comments.first?.text ?? ""
+            }
+        }
+
+        /// "open", "2 replies".
+        static func replies(_ thread: ReviewThread) -> String {
+            switch thread.comments.count {
+            case ...1: "open"
+            case 2: "1 reply"
+            default: "\(thread.comments.count - 1) replies"
             }
         }
 
         /// "SyncEngine.swift:14–16".
         var label: String {
             let name = URL(fileURLWithPath: path).lastPathComponent
+            if last == 0 { return name }
             return first == last ? "\(name):\(first)" : "\(name):\(first)–\(last)"
         }
 
@@ -1668,11 +1741,13 @@ final class ChangesViewModel {
             case .comment(let comment): comment.done ? "done" : reachable ? "draft" : "not in this range"
             case .finding(let finding):
                 finding.state == .dismissed ? "dismissed" : reachable ? "pending" : "not in this range"
+            case .thread(let thread):
+                thread.resolved ? "resolved" : reachable ? Self.replies(thread) : "not in this range"
             }
         }
     }
 
-    /// The comments and findings for the inspector, in reading order:
+    /// The comments, findings and threads for the inspector, in reading order:
     /// the files as listed, then the lines.
     var reviewItems: [ReviewItem] {
         let places = Dictionary(files.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1680,7 +1755,7 @@ final class ChangesViewModel {
             .filter { comment in
                 switch itemFilter {
                 case .all, .mine: !comment.done
-                case .findings: false
+                case .findings, .threads: false
                 case .done: comment.done
                 }
             }
@@ -1694,9 +1769,18 @@ final class ChangesViewModel {
                 }
             }
             .map { ReviewItem(kind: .finding($0), reachable: places[$0.path] != nil) }
-        // Stable: a comment and a finding on the same lines keep this
-        // order, the finding first.
-        return (findings + comments).enumerated()
+        let threads = reviewThreads
+            .filter { thread in
+                switch itemFilter {
+                case .all: !thread.resolved
+                case .threads: true
+                case .mine, .findings, .done: false
+                }
+            }
+            .map { ReviewItem(kind: .thread($0), reachable: places[$0.path] != nil) }
+        // Stable: a finding, a comment and a thread on the same lines
+        // keep this order.
+        return (findings + comments + threads).enumerated()
             .sorted { one, other in
                 let (a, b) = (one.element, other.element)
                 let (placeA, placeB) = (places[a.path] ?? Int.max, places[b.path] ?? Int.max)
@@ -1947,7 +2031,21 @@ final class ChangesViewModel {
         switch item.kind {
         case .comment(let comment): await show(comment)
         case .finding(let finding): await show(finding)
+        case .thread(let thread): await show(thread)
         }
+    }
+
+    func show(_ thread: ReviewThread) async {
+        guard composer == nil else { return }
+        itemShown = thread.id
+        if thread.resolved { unfoldedThreads.insert(thread.id) }
+        if selected?.path == thread.path, let placed = fileThreads.first(where: { $0.thread.id == thread.id }) {
+            scroll(toLine: placed.last, oldSide: thread.oldSide)
+            return
+        }
+        guard let file = files.first(where: { $0.path == thread.path }) else { return }
+        threadToShow = thread.id
+        await select(file)
     }
 
     func show(_ finding: ReviewFinding) async {
@@ -2288,6 +2386,7 @@ final class ChangesViewModel {
         later = []
         fileComments = []
         fileFindings = []
+        fileThreads = []
         if !again { composer = nil }
         commentError = nil
         if let file { arrived[file.path] = nil }
@@ -2336,6 +2435,14 @@ final class ChangesViewModel {
             }
         }
         findingToShow = nil
+        if case .text = result {
+            await readThreads(of: file, asked: asked)
+            guard request == asked else { return }
+            if let id = threadToShow, let placed = fileThreads.first(where: { $0.thread.id == id }) {
+                scroll(toLine: placed.last, oldSide: placed.thread.oldSide)
+            }
+        }
+        threadToShow = nil
         if review != nil, range != .all, case .text = result {
             let found = await Task.detached { source.changedLater(index: file.index) }.value
             if request == asked { later = found }

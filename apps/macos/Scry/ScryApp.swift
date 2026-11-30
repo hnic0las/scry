@@ -110,6 +110,9 @@ struct OpenActions {
     /// Starts the review of a branch of the repository on screen; `nil`
     /// with no repository.
     var review: (() -> Void)?
+    /// Shows the pull requests of the repository on screen; `nil` with
+    /// no repository.
+    var pullRequests: (() -> Void)?
 }
 
 /// What View ▸ Layout does in the merge editor that has the focus.
@@ -229,6 +232,9 @@ struct OpenCommands: View {
         Button(Shortcut.reviewBranch.title) { actions?.review?() }
             .keyboardShortcut(Shortcut.reviewBranch)
             .disabled(actions?.review == nil)
+        Button(Shortcut.pullRequests.title) { actions?.pullRequests?() }
+            .keyboardShortcut(Shortcut.pullRequests)
+            .disabled(actions?.pullRequests == nil)
     }
 }
 
@@ -258,6 +264,15 @@ struct RootView: View {
         return { chooseReview() }
     }
 
+    /// What File ▸ Pull Requests… does, as Review a Branch… does.
+    private var pullRequestsAction: (() -> Void)? {
+        if let root = viewModel.reviewRoot {
+            return { viewModel.showPullRequests(root: root) }
+        }
+        guard viewModel.canOpen, viewModel.editor == nil else { return nil }
+        return { choosePullRequests() }
+    }
+
     var body: some View {
         Group {
             if let editor = viewModel.editor {
@@ -283,7 +298,9 @@ struct RootView: View {
                     chooseFile: chooseFile,
                     openFolder: { path in Task { await viewModel.openRepository(path) } },
                     chooseReview: chooseReview,
+                    choosePullRequests: choosePullRequests,
                     review: { path in viewModel.startReview(root: path) },
+                    pullRequests: { path in viewModel.showPullRequests(root: path) },
                     reviewBranch: { path, branch in
                         Task { await viewModel.openReview(root: path, branch: branch.branch, base: branch.base) }
                     }
@@ -313,8 +330,14 @@ struct RootView: View {
             enabled: viewModel.canOpen,
             repository: chooseRepository,
             file: chooseFile,
-            review: reviewAction
+            review: reviewAction,
+            pullRequests: pullRequestsAction
         ))
+        .sheet(item: Binding(
+            get: { viewModel.pullRequests }, set: { if $0 == nil { viewModel.closePullRequests() } }
+        )) { pulls in
+            PullRequestsSheet(viewModel: pulls) { viewModel.closePullRequests() }
+        }
         .sheet(item: Binding(
             get: { viewModel.reviewStart }, set: { if $0 == nil { viewModel.cancelReviewStart() } }
         )) { start in
@@ -367,6 +390,18 @@ struct RootView: View {
         panel.message = "Choose a repository: Scry shows its operation in progress, or what is not committed"
         if panel.runModal() == .OK, let url = panel.url {
             Task { await viewModel.openRepository(url.path) }
+        }
+    }
+
+    /// Asks for a repository, then shows its pull requests.
+    private func choosePullRequests() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a repository: Scry then lists its open pull requests on GitHub"
+        if panel.runModal() == .OK, let url = panel.url {
+            viewModel.showPullRequests(root: url.path)
         }
     }
 

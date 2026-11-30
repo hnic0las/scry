@@ -34,6 +34,7 @@ pub mod operation;
 pub mod overview;
 pub mod pbxproj;
 pub mod presentation;
+pub mod pull_request;
 pub mod rebase_plan;
 pub mod records;
 pub mod resolution;

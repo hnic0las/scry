@@ -75,6 +75,21 @@ pub struct BranchReviewInfo {
     pub base: String,
     pub merge_base: String,
     pub commits: Vec<BranchCommit>,
+    /// The pull request the review reads; `None` for a local branch.
+    #[uniffi(default = None)]
+    pub pull: Option<ReviewedPull>,
+}
+
+/// The pull request a review reads.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReviewedPull {
+    pub number: u32,
+    pub title: String,
+    /// Its page on GitHub.
+    pub url: String,
+    /// Threads on lines of the code, and those not resolved.
+    pub threads: u32,
+    pub open_threads: u32,
 }
 
 /// Which commits are read, by place among the review's, from 0.
@@ -132,14 +147,14 @@ pub struct BranchProgress {
     pub viewed_by_commits: Vec<String>,
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64)
 }
 
 /// The repository holding `path`, with a git that runs at its root.
-fn repository(path: &str) -> Result<(GitCli, PathBuf), ScryError> {
+pub(crate) fn repository(path: &str) -> Result<(GitCli, PathBuf), ScryError> {
     let probe = GitCli::discover(PathBuf::from(path));
     let root = overview::root(&probe).map_err(|error| match error {
         GitError::Spawn(_) => ScryError::from(error),
@@ -245,6 +260,19 @@ pub struct BranchReview {
     files: Mutex<CommitFiles>,
 }
 
+impl BranchReview {
+    /// `review`, read in the repository at `root`.
+    pub(crate) fn of(git: GitCli, root: PathBuf, review: Review) -> Arc<BranchReview> {
+        Arc::new(BranchReview {
+            git_dir: scry_core::asks::git_dir(&git).unwrap_or_default(),
+            git,
+            root,
+            review: Arc::new(review),
+            files: Mutex::new(CommitFiles::default()),
+        })
+    }
+}
+
 #[uniffi::export]
 impl BranchReview {
     /// Reads `branch` against `base` in the repository holding `path`.
@@ -256,13 +284,7 @@ impl BranchReview {
     ) -> Result<Arc<BranchReview>, ScryError> {
         let (git, root) = repository(&path)?;
         let review = Review::open(&git, &branch, &base)?;
-        Ok(Arc::new(BranchReview {
-            git_dir: scry_core::asks::git_dir(&git).unwrap_or_default(),
-            git,
-            root,
-            review: Arc::new(review),
-            files: Mutex::new(CommitFiles::default()),
-        }))
+        Ok(BranchReview::of(git, root, review))
     }
 
     pub fn info(&self) -> BranchReviewInfo {
@@ -270,9 +292,20 @@ impl BranchReview {
         BranchReviewInfo {
             repository: folder_name(&self.root),
             root: self.root.display().to_string(),
-            branch: self.review.branch.clone(),
-            base: self.review.base.clone(),
+            branch: self.review.branch_name().to_string(),
+            base: self.review.base_name().to_string(),
             merge_base: self.review.merge_base_short.clone(),
+            pull: self.review.pull.as_ref().map(|pull| ReviewedPull {
+                number: pull.number,
+                title: pull.title.clone(),
+                url: pull.url.clone(),
+                threads: pull.threads.len() as u32,
+                open_threads: pull
+                    .threads
+                    .iter()
+                    .filter(|thread| !thread.resolved)
+                    .count() as u32,
+            }),
             commits: self
                 .review
                 .commits
@@ -340,10 +373,14 @@ impl BranchReview {
     }
 
     /// Whether the branch or the base moved since the review was read:
-    /// the commits listed are then no longer the branch's.
+    /// the commits listed are then no longer the branch's. A pull
+    /// request's ends move when it is fetched again.
     pub fn moved(&self) -> bool {
         match Review::open(&self.git, &self.review.branch, &self.review.base) {
-            Ok(now) => now != *self.review,
+            Ok(mut now) => {
+                now.pull = self.review.pull.clone();
+                now != *self.review
+            }
             Err(_) => true,
         }
     }

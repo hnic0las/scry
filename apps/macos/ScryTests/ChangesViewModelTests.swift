@@ -143,6 +143,22 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         comments[at].done = done
     }
 
+    /// The pull request's threads, as GitHub has them.
+    var threads: [ReviewThread] = []
+    /// The threads whose lines are not found again.
+    var outdatedThreads: Set<String> = []
+
+    func reviewThreads() -> [ReviewThread] { threads }
+
+    func fileThreads(index: UInt32) -> [PlacedThread] {
+        guard let file = list.first(where: { $0.index == index }) else { return [] }
+        return threads.filter { $0.path == file.path }.map {
+            PlacedThread(
+                thread: $0, first: max($0.first, 1), last: max($0.last, 1), outdated: outdatedThreads.contains($0.id)
+            )
+        }
+    }
+
     /// Where the agent's review stands, and what was asked of it.
     var review = AgentReview(
         available: true, watching: true, askedAt: nil, askedRange: nil, answer: nil, findings: []

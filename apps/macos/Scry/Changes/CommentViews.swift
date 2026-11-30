@@ -32,6 +32,9 @@ struct CommentCardsRow: View {
                     CommentCard(viewModel: viewModel, placed: placed)
                 }
             }
+            ForEach(cards.threads, id: \.thread.id) { placed in
+                ThreadCard(viewModel: viewModel, placed: placed)
+            }
         }
         .frame(maxWidth: Self.maximumWidth, alignment: .leading)
         .padding(.leading, inset)
@@ -264,6 +267,141 @@ struct CommentCard: View {
     }
 }
 
+/// A thread of the pull request under its lines, as GitHub has it: the
+/// first comment and the replies. Read only; a resolved one is folded
+/// to one line.
+struct ThreadCard: View {
+    @Bindable var viewModel: ChangesViewModel
+    let placed: PlacedThread
+    @Environment(\.openURL) private var openURL
+
+    private var thread: ReviewThread { placed.thread }
+
+    /// "line 14", "lines 14–16", "the file".
+    private var lines: String {
+        if thread.last == 0 { return "the file" }
+        return placed.first == placed.last ? "line \(placed.first)" : "lines \(placed.first)–\(placed.last)"
+    }
+
+    var body: some View {
+        Group {
+            if viewModel.isFolded(thread) { folded } else { open }
+        }
+        .background(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).fill(Theme.Surfaces.pane))
+        .overlay(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).stroke(Theme.Surfaces.controlBorder))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Thread on \(lines)")
+    }
+
+    private var open: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                Text("Thread").font(Metrics.captionBold).lineLimit(1).fixedSize()
+                Text(placed.outdated && thread.last != 0 ? "was on \(lines)" : lines)
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                if thread.resolved { tag("Resolved", Theme.Surfaces.textSecondary) }
+                if placed.outdated { tag("Outdated", Theme.States.needsReview) }
+                Spacer(minLength: 4)
+                if thread.resolved {
+                    Button("Fold") { viewModel.toggleFold(thread) }
+                        .buttonStyle(.link)
+                        .font(Metrics.caption)
+                }
+            }
+            if placed.outdated, !thread.on.isEmpty {
+                // The text it was written on.
+                Text(thread.on.joined(separator: "\n"))
+                    .font(Metrics.code)
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                    .lineLimit(8)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Theme.Surfaces.sidebar))
+            }
+            ForEach(Array(thread.comments.enumerated()), id: \.offset) { index, comment in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(comment.author.isEmpty ? "ghost" : comment.author).font(Metrics.captionBold)
+                        Text(comment.age == "now" ? "just now" : "\(comment.age) ago")
+                            .font(Metrics.caption)
+                            .foregroundStyle(Theme.Surfaces.textSecondary)
+                            .monospacedDigit()
+                    }
+                    .lineLimit(1)
+                    Text(CommentCard.rendered(comment.text))
+                        .font(.system(size: 13))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, index == 0 ? 0 : 12)
+                .overlay(alignment: .leading) {
+                    if index > 0 { Rectangle().fill(Theme.Surfaces.hairline).frame(width: 2) }
+                }
+            }
+            HStack(spacing: 12) {
+                Text(placed.outdated ? "The lines changed since. Shown where they were." : "Read only")
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let url = thread.comments.first.flatMap({ URL(string: $0.url) }) {
+                    Button("Open on GitHub") { openURL(url) }
+                        .buttonStyle(.link)
+                        .fixedSize()
+                        .help("Reply or resolve it there")
+                }
+            }
+            .font(Metrics.caption)
+        }
+        .padding(12)
+    }
+
+    private var folded: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+            Text("Resolved")
+                .font(Metrics.captionBold)
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+            Text(summary)
+                .font(Metrics.caption)
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("Show") { viewModel.toggleFold(thread) }
+                .buttonStyle(.link)
+                .font(Metrics.caption)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+    }
+
+    /// "alex: Should this fall back to the old store?"
+    private var summary: String {
+        guard let first = thread.comments.first else { return "" }
+        let text = first.text.replacingOccurrences(of: "\n", with: " ")
+        return first.author.isEmpty ? text : "\(first.author): \(text)"
+    }
+
+    private func tag(_ title: String, _ color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .frame(height: 16)
+            .overlay(Capsule().stroke(color.opacity(0.6)))
+            .fixedSize()
+    }
+}
+
 /// The inspector's one list of a review: the user's comments and the
 /// agent's findings together, in reading order. A click goes to one.
 struct CommentsSection: View {
@@ -273,18 +411,21 @@ struct CommentsSection: View {
         let items = viewModel.reviewItems
         let findings = viewModel.pendingFindingCount
         let hasFindings = !(viewModel.agentReview?.findings.isEmpty ?? true)
+        let hasThreads = !viewModel.reviewThreads.isEmpty
+        let waiting = viewModel.mineCount + findings + viewModel.openThreadCount
         VStack(alignment: .leading, spacing: 8) {
             Text(hasFindings
-                ? "Comments and findings · \(viewModel.mineCount + findings)"
-                : "Comments · \(viewModel.mineCount)")
+                ? "Comments and findings · \(waiting)"
+                : hasThreads ? "Comments and threads · \(waiting)" : "Comments · \(viewModel.mineCount)")
                 .font(Metrics.captionBold)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
                 .monospacedDigit()
-            if hasFindings || viewModel.doneCommentCount > 0 {
+            if hasFindings || hasThreads || viewModel.doneCommentCount > 0 {
                 HStack(spacing: 4) {
                     chip(.all, "All")
                     chip(.mine, "Mine · \(viewModel.mineCount)")
                     if hasFindings { chip(.findings, "Findings · \(findings)") }
+                    if hasThreads { chip(.threads, "Threads · \(viewModel.reviewThreads.count)") }
                     if viewModel.doneCommentCount > 0 { chip(.done, "Done · \(viewModel.doneCommentCount)") }
                     Spacer(minLength: 0)
                 }
@@ -310,6 +451,7 @@ struct CommentsSection: View {
         switch viewModel.itemFilter {
         case .findings: "No finding waits for you."
         case .done: "No comment is marked done."
+        case .threads: "This pull request has no thread."
         case .all, .mine:
             viewModel.reviewComments.isEmpty
                 ? "Select lines by their numbers, then Comment (\(Shortcut.commentLines.keys)). Comments are private drafts: nothing is posted."
@@ -348,6 +490,9 @@ struct CommentsSection: View {
                             .font(.system(size: 10))
                             .foregroundStyle(Theme.Provenance.agent)
                         SeverityBadge(severity: finding.severity)
+                    case .thread(let thread):
+                        Image(systemName: thread.resolved ? "checkmark" : "bubble.left.and.bubble.right")
+                            .font(.system(size: 10))
                     }
                     Text(item.label)
                         .font(.system(size: 11, design: .monospaced))

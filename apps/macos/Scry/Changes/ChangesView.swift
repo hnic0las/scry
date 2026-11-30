@@ -507,7 +507,8 @@ struct ChangesSidebar: View {
                                         depth: depth, underFolder: viewModel.listMode == .folders,
                                         elsewhere: viewModel.viewedElsewhere(file),
                                         reason: viewModel.noiseReason(file),
-                                        comments: viewModel.openComments[file.path] ?? 0,
+                                        comments: (viewModel.openComments[file.path] ?? 0)
+                                            + (viewModel.openThreads[file.path] ?? 0),
                                         findings: viewModel.pendingFindings[file.path] ?? 0,
                                         derived: viewModel.derivedViewed.contains(file.path),
                                         select: { Task { await viewModel.select(file) } },

@@ -42,6 +42,7 @@ mod cli_command;
 mod file_blame;
 mod history;
 mod line_explain;
+mod pull_request;
 pub use agent::{
     AgentSetup, AgentSetupState, agent_setup, allow_plugin_tools, install_plugin,
     remove_old_server, uninstall_plugin,

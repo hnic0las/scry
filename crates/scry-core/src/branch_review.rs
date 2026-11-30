@@ -10,10 +10,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::diff::{self, ChangedFile, Comparison, ContentId, Scope, TextDiff};
 use crate::file_blame;
 use crate::git::{Git, GitError};
+use crate::pull_request::Thread;
 use crate::viewed::{self, Viewed};
 
 /// A branch a review can read.
@@ -228,11 +230,28 @@ pub struct Summary {
     pub removed: usize,
 }
 
+/// The pull request a review reads, when it reads one: its two ends
+/// are then refs Scry fetched, and these are the words that name them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pull {
+    pub number: u32,
+    pub title: String,
+    /// The branches' names on GitHub.
+    pub head: String,
+    pub base: String,
+    pub url: String,
+    /// The threads written on its lines, as last read from GitHub.
+    pub threads: Vec<Thread>,
+}
+
 /// A branch read against a base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
+    /// What git reads: a branch's name, or a ref.
     pub branch: String,
     pub base: String,
+    /// `None` for a local branch.
+    pub pull: Option<Arc<Pull>>,
     /// The commit the branch left the base at.
     pub merge_base: String,
     pub merge_base_short: String,
@@ -296,10 +315,27 @@ impl Review {
         Ok(Review {
             branch: branch.to_string(),
             base: base.to_string(),
+            pull: None,
             merge_base_short: diff::short_id(git, &merge_base),
             merge_base,
             commits,
         })
+    }
+
+    /// The same review, of the pull request `pull`.
+    pub fn of_pull(mut self, pull: Pull) -> Review {
+        self.pull = Some(Arc::new(pull));
+        self
+    }
+
+    /// The branch's name as the window says it: the pull request's own
+    /// on GitHub, not the ref it was fetched under.
+    pub fn branch_name(&self) -> &str {
+        self.pull.as_ref().map_or(&self.branch, |pull| &pull.head)
+    }
+
+    pub fn base_name(&self) -> &str {
+        self.pull.as_ref().map_or(&self.base, |pull| &pull.base)
     }
 
     /// What the sheet says of this review.
@@ -378,9 +414,9 @@ impl Review {
         };
         let (old_label, old_note, new_label, new_note) = match range {
             Range::All => (
-                self.base.clone(),
+                self.base_name().to_string(),
                 format!("merge base {}", self.merge_base_short),
-                self.branch.clone(),
+                self.branch_name().to_string(),
                 format!("all changes · {commits}"),
             ),
             Range::Commit(at) => {
@@ -402,8 +438,14 @@ impl Review {
         Scope {
             comparison: self.comparison(range),
             key: self.key(range),
-            title: format!("Review · {}", self.branch),
-            detail: format!("Against {} · {commits}", self.base),
+            title: match &self.pull {
+                Some(pull) => format!("#{} · {}", pull.number, pull.title),
+                None => format!("Review · {}", self.branch),
+            },
+            detail: match &self.pull {
+                Some(pull) => format!("{} into {} · {commits}", pull.head, pull.base),
+                None => format!("Against {} · {commits}", self.base),
+            },
             branch: None,
             old_label,
             new_label,

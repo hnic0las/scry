@@ -53,6 +53,8 @@ final class RootViewModel {
     }
     /// The sheet that starts a review, while it is shown.
     private(set) var reviewStart: ReviewStartViewModel?
+    /// The sheet of the repository's pull requests, while it is shown.
+    private(set) var pullRequests: PullRequestsViewModel?
     /// Why the last file could not be opened.
     private(set) var openError: String?
     /// What could not be opened over the overview, shown as an alert
@@ -366,6 +368,46 @@ final class RootViewModel {
         return true
     }
 
+    // MARK: Pull requests
+
+    /// Shows the open pull requests of the repository at `root`, on the
+    /// one numbered `number` when the review on screen is its own.
+    func showPullRequests(root: String, number: UInt32? = nil) {
+        pullRequests = PullRequestsViewModel(root: root, selection: number) { [weak self] number in
+            guard let self else { return nil }
+            let failure = await self.openPull(root: root, number: number)
+            if failure == nil { self.pullRequests = nil }
+            return failure
+        }
+    }
+
+    func closePullRequests() {
+        pullRequests = nil
+    }
+
+    /// Fetches the commits of the pull request `number` and shows all
+    /// its changes, on the file at `file` when it is among them. Gives
+    /// why it could not; `nil` once the review is on screen.
+    func openPull(
+        root: String, number: UInt32, file: String? = nil,
+        read: @escaping @Sendable (String, UInt32) throws -> BranchReviewSource = {
+            try openPullRequest(path: $0, number: $1)
+        }
+    ) async -> String? {
+        guard opening == nil else { return "Another review is opening." }
+        opening = "#\(number)"
+        defer { opening = nil }
+        do {
+            let source = try await Task.detached { try read(root, number) }.value
+            open(review: source, file: file)
+            openError = nil
+            recents.add(source.info().root)
+            return nil
+        } catch {
+            return error.message
+        }
+    }
+
     /// Shows the review read from `source`, as the window's first place.
     func open(review source: BranchReviewSource, file: String? = nil) {
         let info = source.info()
@@ -381,7 +423,19 @@ final class RootViewModel {
             self.show(range, of: review, file: file, step: step)
         }
         review.change = { [weak self] in
-            self?.startReview(root: info.root, branch: info.branch, base: info.base)
+            if let pull = info.pull {
+                self?.showPullRequests(root: info.root, number: pull.number)
+            } else {
+                self?.startReview(root: info.root, branch: info.branch, base: info.base)
+            }
+        }
+        // A pull request is read again from GitHub, a branch from git.
+        let reopen: (String?) async -> Bool = { [weak self] file in
+            guard let self else { return false }
+            if let pull = info.pull {
+                return await self.openPull(root: info.root, number: pull.number, file: file) == nil
+            }
+            return await self.openReview(root: info.root, branch: info.branch, base: info.base, file: file)
         }
         review.reload = { [weak self, weak review] in
             guard let self, let review else { return true }
@@ -395,8 +449,7 @@ final class RootViewModel {
             let range = shown?.range ?? .all
             let known = review.info.commits
             let commits = range.ends.map { ends in ends.filter(known.indices.contains).map { known[$0].id } } ?? []
-            guard await self.openReview(root: info.root, branch: info.branch, base: info.base, file: file)
-            else { return false }
+            guard await reopen(file) else { return false }
             if let again = self.changes?.review, again !== review, !commits.isEmpty,
                let first = again.info.commits.firstIndex(where: { $0.id == commits[0] }),
                again.info.commits.dropFirst(first).prefix(commits.count).map(\.id) == commits {
