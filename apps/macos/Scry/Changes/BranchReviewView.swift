@@ -71,6 +71,37 @@ struct ReviewSidebarHeader: View {
                         ? "Review another branch, or against another base"
                         : "Read GitHub again, or another pull request")
             }
+            HStack(spacing: 4) {
+                if let reviewed = review.reviewedText {
+                    Text("\(reviewed) ·")
+                        .font(Metrics.caption)
+                        .foregroundStyle(Theme.Surfaces.textSecondary)
+                        .lineLimit(1)
+                }
+                if review.lastReview?.state == .nothing {
+                    if review.canForgetReviewed {
+                        Button("Forget") { Task { await review.forgetReviewed() } }
+                            .buttonStyle(.link)
+                            .font(Metrics.caption)
+                            .help("Forget that you reviewed this branch")
+                    } else {
+                        Text("nothing new")
+                            .font(Metrics.caption)
+                            .foregroundStyle(Theme.Surfaces.textSecondary)
+                    }
+                } else {
+                    Button("Mark as Reviewed") { Task { await review.markReviewed() } }
+                        .buttonStyle(.link)
+                        .font(Metrics.caption)
+                        .help("Remember that you read this branch up to its last commit. When it changes, Scry shows what is new since, even after a rebase. Nothing is posted.")
+                }
+            }
+            if let error = review.reviewedError {
+                Text(error)
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Severity.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -118,11 +149,12 @@ struct RangeSection: View {
             if review.folded {
                 selectedRow
             } else {
-                let count = review.info.commits.count + 1
+                let count = review.info.commits.count + (review.sinceRow == nil ? 1 : 2)
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         VStack(spacing: 0) {
                             allRow
+                            sinceRow
                             ForEach(review.info.commits.indices, id: \.self) { at in
                                 commitRow(at).id(at)
                             }
@@ -154,6 +186,7 @@ struct RangeSection: View {
     private var selectedRow: some View {
         switch viewModel.range {
         case .all: allRow
+        case let range where range == review.sinceRange: sinceRow
         case .commit(let at): commitRow(Int(at))
         case .commits(let first, let end):
             RangeRow(
@@ -172,6 +205,25 @@ struct RangeSection: View {
         ) { viewModel.showAllChanges() }
     }
 
+    /// "Since your last review", under all changes: the commits not
+    /// read then, when a review is remembered.
+    @ViewBuilder
+    private var sinceRow: some View {
+        if let row = review.sinceRow {
+            let range = review.sinceRange
+            RangeRow(
+                ring: nil, number: nil, title: row.title, detail: row.detail, trailing: nil,
+                state: range == nil ? .dimmed : viewModel.range == range ? .selected : .plain
+            ) {
+                if let range { review.select(range, file: viewModel.selected?.path) }
+            }
+            .disabled(range == nil)
+            .help(range == nil
+                ? row.detail
+                : "Read only what the branch gained since your last review. Commits are matched by what they change, so a rebase does not make them new.")
+        }
+    }
+
     private func commitRow(_ at: Int) -> some View {
         let commit = review.info.commits[at]
         let inside = ends?.contains(at) == true
@@ -186,7 +238,7 @@ struct RangeSection: View {
             title: commit.subject,
             detail: commit.merge
                 ? "\(commit.shortId) · a merge: nothing of its own"
-                : "\(commit.shortId) · \(commit.author) · \(commit.age)",
+                : "\(review.isNew(at) ? "New · " : "")\(commit.shortId) · \(commit.author) · \(commit.age)",
             trailing: commit.merge ? nil : commit.files == 1 ? "1 file" : "\(commit.files) files",
             state: state
         ) {

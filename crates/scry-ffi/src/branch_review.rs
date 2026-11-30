@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use scry_core::branch_review::{self, CommitFiles, Range, Review, Ring};
 use scry_core::file_blame;
 use scry_core::git::{GitCli, GitError};
+use scry_core::last_review;
 use scry_core::overview;
 
 use crate::ScryError;
@@ -152,6 +153,38 @@ pub struct BranchProgress {
     /// The files of all changes, by path, viewed in every commit that
     /// touched them: they count as viewed in all changes.
     pub viewed_by_commits: Vec<String>,
+}
+
+/// What is new since the user's last review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum SinceReview {
+    /// No review is remembered.
+    Never,
+    /// Every commit was read.
+    Nothing,
+    /// The commits from `LastReview::first` on are new.
+    New,
+    /// The branch was rewritten and the commits read then are gone.
+    Unknown,
+}
+
+/// The user's last review of the branch, against what it holds now.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct LastReview {
+    pub state: SinceReview,
+    /// With `New`: the place of the first commit not read, from 0.
+    pub first: u32,
+    /// How many commits were not read.
+    pub new_commits: u32,
+    /// The branch was rebased or force-pushed since: its commits were
+    /// matched to those read by what they change.
+    pub rebased: bool,
+    /// "2 d"; empty with `Never`.
+    pub age: String,
+    /// It is a review given on GitHub, not one marked in Scry.
+    pub on_github: bool,
+    /// For each commit, whether it was read then.
+    pub read: Vec<bool>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -381,6 +414,75 @@ impl BranchReview {
         }
     }
 
+    /// The user's last review against the branch as it is: the later of
+    /// the one marked in Scry and, for a pull request, the one given on
+    /// GitHub.
+    pub fn last_review(&self) -> LastReview {
+        let commits = self.review.commits.len();
+        let never = LastReview {
+            state: SinceReview::Never,
+            first: 0,
+            new_commits: 0,
+            rebased: false,
+            age: String::new(),
+            on_github: false,
+            read: vec![false; commits],
+        };
+        let kept = (!self.git_dir.as_os_str().is_empty())
+            .then(|| last_review::Store::new(&self.git_dir).get(&self.review.key(Range::All)))
+            .flatten();
+        let given = self
+            .review
+            .pull
+            .as_ref()
+            .and_then(|pull| pull.reviewed.clone());
+        let (tip, read_then, seconds, on_github) = match (kept, given) {
+            (Some(kept), Some((_, time))) if (kept.at / 1000) as i64 >= time => {
+                (kept.tip, kept.commits, (kept.at / 1000) as i64, false)
+            }
+            (_, Some((commit, time))) => (commit, Vec::new(), time, true),
+            (Some(kept), None) => (kept.tip, kept.commits, (kept.at / 1000) as i64, false),
+            (None, None) => return never,
+        };
+        let standing = last_review::since(&self.git, &self.review, &tip, &read_then);
+        let (state, first, rebased) = match standing.since {
+            last_review::Since::Nothing { rebased } => (SinceReview::Nothing, 0, rebased),
+            last_review::Since::From { first, rebased } => (SinceReview::New, first, rebased),
+            last_review::Since::Unknown => (SinceReview::Unknown, 0, true),
+        };
+        LastReview {
+            state,
+            first: first as u32,
+            new_commits: standing.read.iter().filter(|read| !**read).count() as u32,
+            rebased,
+            age: file_blame::short_age(seconds, now()),
+            on_github,
+            read: standing.read,
+        }
+    }
+
+    /// Mark as Reviewed: remembers the branch's last commit, and what
+    /// each of its commits changes, as read.
+    pub fn mark_reviewed(&self) -> Result<(), ScryError> {
+        if self.git_dir.as_os_str().is_empty() {
+            return Err(ScryError::Refused {
+                message: String::from("A review is remembered in a git repository."),
+            });
+        }
+        mark_reviewed(&self.git, &self.git_dir, &self.review)
+            .map_err(|error| crate::failed(format!("The review could not be remembered: {error}")))
+    }
+
+    /// Forgets the review marked in Scry; one given on GitHub stays.
+    pub fn forget_reviewed(&self) -> Result<(), ScryError> {
+        if self.git_dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        last_review::Store::new(&self.git_dir)
+            .forget(&self.review.key(Range::All))
+            .map_err(|error| crate::failed(format!("The review could not be forgotten: {error}")))
+    }
+
     /// Whether the branch or the base moved since the review was read:
     /// the commits listed are then no longer the branch's. A pull
     /// request's ends move when it is fetched again.
@@ -393,6 +495,16 @@ impl BranchReview {
             Err(_) => true,
         }
     }
+}
+
+/// Remembers `review`, as it is now, as read.
+pub(crate) fn mark_reviewed(
+    git: &GitCli,
+    git_dir: &std::path::Path,
+    review: &Review,
+) -> std::io::Result<()> {
+    let record = last_review::record(git, review, crate::changes::millis());
+    last_review::Store::new(git_dir).set(&review.key(Range::All), record)
 }
 
 #[cfg(test)]
@@ -718,5 +830,55 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "one\n").unwrap();
         git(dir.path(), &["commit", "--quiet", "-am", "less"]);
         assert!(review.moved());
+    }
+
+    /// Marked as reviewed, a branch has nothing new; a commit more is
+    /// new from its place; forgotten, no review is remembered.
+    #[test]
+    fn what_is_new_since_the_review_marked() {
+        let dir = repository();
+        let path = dir.path().display().to_string();
+        let open = || BranchReview::open(path.clone(), "feature".into(), "main".into()).unwrap();
+        let review = open();
+        let never = review.last_review();
+        assert_eq!(never.state, SinceReview::Never);
+        assert_eq!(never.read, [false, false]);
+
+        review.mark_reviewed().unwrap();
+        let marked = review.last_review();
+        assert_eq!(marked.state, SinceReview::Nothing);
+        assert_eq!(
+            (marked.new_commits, marked.rebased, marked.on_github),
+            (0, false, false)
+        );
+        assert_eq!(marked.age, "now");
+
+        fs::write(dir.path().join("a.txt"), "one\ntwo\nTHREE\nfour\n").unwrap();
+        git(dir.path(), &["commit", "--quiet", "-am", "add four"]);
+        let grown = open().last_review();
+        assert_eq!(grown.state, SinceReview::New);
+        assert_eq!((grown.first, grown.new_commits), (2, 1));
+        assert_eq!(grown.read, [true, true, false]);
+
+        // Rewritten: every commit is replayed by another committer, so
+        // each has a new id and changes what it changed.
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Someone Else",
+                "rebase",
+                "--quiet",
+                "--force-rebase",
+                "main",
+            ],
+        );
+        let rewritten = open().last_review();
+        assert_eq!(rewritten.state, SinceReview::New);
+        assert!(rewritten.rebased);
+        assert_eq!(rewritten.read, [true, true, false]);
+
+        open().forget_reviewed().unwrap();
+        assert_eq!(open().last_review().state, SinceReview::Never);
     }
 }

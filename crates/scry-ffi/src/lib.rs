@@ -56,8 +56,8 @@ pub use agent_review::{
 };
 pub use branch_review::{
     BranchChoice, BranchCommit, BranchOptions, BranchProgress, BranchRange, BranchReview,
-    BranchReviewInfo, BranchRing, BranchSummary, ReviewableBranch, branch_options, branch_summary,
-    reviewable_branch, suggested_base,
+    BranchReviewInfo, BranchRing, BranchSummary, LastReview, ReviewableBranch, SinceReview,
+    branch_options, branch_summary, reviewable_branch, suggested_base,
 };
 pub use changes::{
     ChangeGroup, ChangeSet, ChangeState, ChangesFile, ChangesHeader, DiffChange, DiffLine, DiffRow,

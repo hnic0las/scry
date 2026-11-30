@@ -1,0 +1,268 @@
+//! Coming back to a review: what the user had read last time, and what
+//! is new since.
+//!
+//! The last review is the branch's last commit when the user said they
+//! had reviewed it (Mark as Reviewed, or a review posted on a pull
+//! request), kept with the patch id of each commit read then. When the
+//! branch only grew, what is new is the commits after that one. When it
+//! was rebased or force-pushed, its commits have other ids: each one is
+//! matched to those read by what it changes (`git patch-id`), and what
+//! is new starts at the first commit not read before.
+//!
+//! Kept per review (`main...topic`) in `<git dir>/scry/reviewed.json`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent_review::read_stored;
+use crate::branch_review::Review;
+use crate::git::Git;
+use crate::session::write_atomically;
+
+/// One commit read, with what it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Read {
+    pub id: String,
+    /// `git patch-id --stable` of its change against its first parent;
+    /// empty for a commit that changes nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub patch: String,
+}
+
+/// What the user had reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The branch's last commit then; its merge base when it had none.
+    pub tip: String,
+    /// Milliseconds since 1970.
+    pub at: u64,
+    /// The branch's commits then, oldest first.
+    #[serde(default)]
+    pub commits: Vec<Read>,
+}
+
+/// The file's content: `{"reviews": {"main...topic": {…}}}`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    reviews: BTreeMap<String, Record>,
+}
+
+/// The last reviews of one repository.
+pub struct Store {
+    file: PathBuf,
+}
+
+impl Store {
+    pub fn new(git_dir: &Path) -> Store {
+        Store {
+            file: git_dir.join("scry").join("reviewed.json"),
+        }
+    }
+
+    /// What was last reviewed of `review` (`main...topic`).
+    pub fn get(&self, review: &str) -> Option<Record> {
+        let stored: Stored = serde_json::from_slice(&fs::read(&self.file).ok()?).ok()?;
+        stored.reviews.get(review).cloned()
+    }
+
+    pub fn set(&self, review: &str, record: Record) -> io::Result<()> {
+        self.change(|reviews| {
+            reviews.insert(review.to_string(), record);
+        })
+    }
+
+    pub fn forget(&self, review: &str) -> io::Result<()> {
+        if self.get(review).is_none() {
+            return Ok(());
+        }
+        self.change(|reviews| {
+            reviews.remove(review);
+        })
+    }
+
+    /// A file that is there and cannot be read is left as it is.
+    fn change(&self, change: impl FnOnce(&mut BTreeMap<String, Record>)) -> io::Result<()> {
+        let mut stored: Stored = read_stored(&self.file)?;
+        change(&mut stored.reviews);
+        if let Some(folder) = self.file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        write_atomically(&self.file, &serde_json::to_string_pretty(&stored)?)
+    }
+}
+
+/// The patch id of each commit of `range` (`a..b`) on its first-parent
+/// line, by commit id. A commit that changes nothing has none; empty
+/// when git cannot read the range.
+pub fn patch_ids(git: &dyn Git, range: &str) -> HashMap<String, String> {
+    let Ok(log) = git.output(&[
+        "log",
+        "--first-parent",
+        "--diff-merges=first-parent",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--format=commit %H",
+        "--end-of-options",
+        range,
+    ]) else {
+        return HashMap::new();
+    };
+    if log.status != Some(0) || log.stdout.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(ids) = git.run_with_input(&["patch-id", "--stable"], &log.stdout) else {
+        return HashMap::new();
+    };
+    ids.lines()
+        .filter_map(|line| {
+            let (patch, commit) = line.split_once(' ')?;
+            Some((commit.trim().to_string(), patch.to_string()))
+        })
+        .collect()
+}
+
+/// The branch's last commit, or its merge base when it has none.
+pub fn tip(review: &Review) -> &str {
+    review
+        .commits
+        .last()
+        .map_or(&review.merge_base, |commit| &commit.id)
+}
+
+/// What reviewing `review` now records.
+pub fn record(git: &dyn Git, review: &Review, now: u64) -> Record {
+    let tip = tip(review).to_string();
+    let mut patches = patch_ids(git, &format!("{}..{tip}", review.merge_base));
+    Record {
+        commits: review
+            .commits
+            .iter()
+            .map(|commit| Read {
+                patch: patches.remove(&commit.id).unwrap_or_default(),
+                id: commit.id.clone(),
+            })
+            .collect(),
+        tip,
+        at: now,
+    }
+}
+
+/// What is new since the last review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Since {
+    /// Nothing: every commit was read. `rebased` when they were read
+    /// under other ids.
+    Nothing { rebased: bool },
+    /// The commits from `first` (a place in `Review::commits`) on.
+    From { first: usize, rebased: bool },
+    /// The branch was rewritten and the commits read then are gone:
+    /// nothing tells what is new.
+    Unknown,
+}
+
+/// Where a review stands against the last one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    pub since: Since,
+    /// For each commit of the review, whether it was read last time,
+    /// under this id or another.
+    pub read: Vec<bool>,
+}
+
+/// What `review` holds that was not in the review that ended at `tip`.
+/// `commits` are those read then, when they were kept; without them
+/// they are read from the repository, if it still has them.
+pub fn since(git: &dyn Git, review: &Review, tip: &str, commits: &[Read]) -> Standing {
+    let count = review.commits.len();
+    if tip == self::tip(review) {
+        return Standing {
+            since: Since::Nothing { rebased: false },
+            read: vec![true; count],
+        };
+    }
+    // The branch only grew: its commits up to that one were read.
+    if tip == review.merge_base {
+        return Standing {
+            since: Since::From {
+                first: 0,
+                rebased: false,
+            },
+            read: vec![false; count],
+        };
+    }
+    if let Some(at) = review.commits.iter().position(|commit| commit.id == tip) {
+        return Standing {
+            since: Since::From {
+                first: at + 1,
+                rebased: false,
+            },
+            read: (0..count).map(|place| place <= at).collect(),
+        };
+    }
+    // Rewritten: the commits are matched by what they change.
+    let read_then: HashSet<String> = if commits.is_empty() {
+        earlier_patches(git, review, tip)
+    } else {
+        commits
+            .iter()
+            .map(|read| read.patch.clone())
+            .filter(|patch| !patch.is_empty())
+            .collect()
+    };
+    let ids_then: HashSet<&str> = commits.iter().map(|read| read.id.as_str()).collect();
+    if read_then.is_empty() && ids_then.is_empty() {
+        return Standing {
+            since: Since::Unknown,
+            read: vec![false; count],
+        };
+    }
+    let now = patch_ids(
+        git,
+        &format!("{}..{}", review.merge_base, self::tip(review)),
+    );
+    let read: Vec<bool> = review
+        .commits
+        .iter()
+        .map(|commit| {
+            ids_then.contains(commit.id.as_str())
+                || match now.get(&commit.id) {
+                    Some(patch) => read_then.contains(patch),
+                    // It changes nothing: there is nothing to read.
+                    None => true,
+                }
+        })
+        .collect();
+    let since = match read.iter().position(|read| !read) {
+        Some(first) => Since::From {
+            first,
+            rebased: true,
+        },
+        None => Since::Nothing { rebased: true },
+    };
+    Standing { since, read }
+}
+
+/// The patch ids of the branch as it was at `tip`, when the repository
+/// still has that commit: from where it left the base to it.
+fn earlier_patches(git: &dyn Git, review: &Review, tip: &str) -> HashSet<String> {
+    let commit = format!("{tip}^{{commit}}");
+    let there = git
+        .output(&["cat-file", "-e", &commit])
+        .is_ok_and(|output| output.status == Some(0));
+    if !there {
+        return HashSet::new();
+    }
+    let Ok(base) = git.run(&["merge-base", "--end-of-options", &review.base, tip]) else {
+        return HashSet::new();
+    };
+    patch_ids(git, &format!("{}..{tip}", base.trim()))
+        .into_values()
+        .collect()
+}

@@ -13,6 +13,21 @@ protocol BranchReviewSource: Sendable {
     func progress() -> BranchProgress
     /// The branch or the base moved since the review was read.
     func moved() -> Bool
+    /// The user's last review against the branch as it is.
+    func lastReview() -> LastReview
+    /// Remembers the branch's last commit as read.
+    func markReviewed() throws
+    /// Forgets the review marked in Scry.
+    func forgetReviewed() throws
+}
+
+extension BranchReviewSource {
+    func lastReview() -> LastReview {
+        LastReview(state: .never, first: 0, newCommits: 0, rebased: false, age: "", onGithub: false, read: [])
+    }
+
+    func markReviewed() throws {}
+    func forgetReviewed() throws {}
 }
 
 extension BranchReview: BranchReviewSource {
@@ -58,6 +73,11 @@ final class BranchReviewModel {
     private(set) var viewedByCommits: Set<String> = []
     /// The files viewed in all changes, by path.
     private(set) var viewedInAll: Set<String> = []
+    /// The user's last review against the branch as it is; `nil` until
+    /// read.
+    private(set) var lastReview: LastReview?
+    /// Why the review could not be remembered, or forgotten.
+    private(set) var reviewedError: String?
     /// The Range section shows the selected row only.
     var folded: Bool {
         didSet { defaults.set(folded, forKey: Self.foldedKey) }
@@ -122,12 +142,13 @@ final class BranchReviewModel {
     /// Reads what was viewed, commit by commit and in all changes.
     func refreshProgress() async {
         let source = source
-        let read = await Task.detached { () -> (BranchProgress, [ChangesFile]) in
+        let read = await Task.detached { () -> (BranchProgress, [ChangesFile], LastReview) in
             let progress = source.progress()
             let files = (try? source.changesSource(range: .all).files()) ?? []
-            return (progress, files)
+            return (progress, files, source.lastReview())
         }.value
-        let (progress, files) = read
+        let (progress, files, last) = read
+        if last != lastReview { lastReview = last }
         rings = progress.commits
         let paths = Set(files.map(\.path))
         viewedByCommits = Set(progress.viewedByCommits).intersection(paths)
@@ -152,6 +173,84 @@ final class BranchReviewModel {
     func reloadIfHeld() async {
         guard reloadHeld else { return }
         reloadHeld = await !reload()
+    }
+
+    // MARK: Since the last review
+
+    /// The commits not read at the last review, as a range; `nil` when
+    /// there is none, or nothing tells.
+    var sinceRange: BranchRange? {
+        guard let lastReview, lastReview.state == .new, commitCount > 0 else { return nil }
+        let first = min(Int(lastReview.first), commitCount - 1)
+        return source.normalized(range: .commits(first: UInt32(first), end: UInt32(commitCount - 1)))
+    }
+
+    /// The commit at `at` was not read at the last review.
+    func isNew(_ at: Int) -> Bool {
+        guard let lastReview, lastReview.state == .new else { return false }
+        return lastReview.read[safe: at] == false
+    }
+
+    /// "Reviewed 2 d ago", "Reviewed on GitHub 2 d ago".
+    var reviewedText: String? {
+        guard let lastReview, lastReview.state != .never else { return nil }
+        let age = lastReview.age == "now" ? "just now" : "\(lastReview.age) ago"
+        return lastReview.onGithub ? "Reviewed on GitHub \(age)" : "Reviewed \(age)"
+    }
+
+    /// The row under "All changes": its title and what it says below.
+    var sinceRow: (title: String, detail: String)? {
+        guard let lastReview else { return nil }
+        switch lastReview.state {
+        case .never:
+            return nil
+        case .nothing:
+            return (
+                "Nothing new since your last review",
+                lastReview.rebased ? "Rebased since, with the same changes" : "Every commit was read"
+            )
+        case .new:
+            let count = lastReview.newCommits == 1 ? "1 new commit" : "\(lastReview.newCommits) new commits"
+            return ("Since your last review", "\(count)\(lastReview.rebased ? " · rebased since" : "")")
+        case .unknown:
+            return (
+                "Since your last review: cannot tell",
+                "The branch was rewritten; the commits you read are gone"
+            )
+        }
+    }
+
+    /// Mark as Reviewed: the branch is read up to its last commit.
+    func markReviewed() async {
+        await changeReviewed { try $0.markReviewed() }
+    }
+
+    /// Forgets the review marked in Scry.
+    func forgetReviewed() async {
+        await changeReviewed { try $0.forgetReviewed() }
+    }
+
+    /// The review marked here can be forgotten: not one given on GitHub.
+    var canForgetReviewed: Bool {
+        guard let lastReview else { return false }
+        return lastReview.state != .never && !lastReview.onGithub
+    }
+
+    private func changeReviewed(_ change: @escaping @Sendable (BranchReviewSource) throws -> Void) async {
+        let source = source
+        let result = await Task.detached { () -> Result<LastReview, Error> in
+            Result {
+                try change(source)
+                return source.lastReview()
+            }
+        }.value
+        switch result {
+        case .success(let last):
+            lastReview = last
+            reviewedError = nil
+        case .failure(let failure):
+            reviewedError = failure.message
+        }
     }
 
     // MARK: Ranges

@@ -282,6 +282,7 @@ pub(crate) fn open_with(
         head_id: page.head_id,
         mine: !page.viewer.is_empty() && page.listed.author == page.viewer,
         author: page.listed.author,
+        reviewed: page.reviewed,
         viewer: page.viewer,
         threads: page.threads,
     });
@@ -601,6 +602,14 @@ impl ChangeSet {
             &text,
             &on_lines,
         )?;
+        // What was read is what the review was given on.
+        if let Some(reviewed) = self.reviewed() {
+            let _ = crate::branch_review::mark_reviewed(
+                &reviewed.git,
+                &reviewed.git_dir,
+                &reviewed.review,
+            );
+        }
         // Posted, they are threads on GitHub: the drafts go.
         for id in ids {
             let _ = self.delete_comment(id.clone());
@@ -743,6 +752,7 @@ mod tests {
         commit(&github, "hello\nworld\n", "start");
         let base = git(&github, &["rev-parse", "HEAD"]);
         commit(&github, "hello\ndear\nworld\n", "dear");
+        let first = git(&github, &["rev-parse", "HEAD"]);
         commit(&github, "hello\ndear\nname\nbye\n", "name");
         let head = git(&github, &["rev-parse", "HEAD"]);
         git(&github, &["update-ref", "refs/pull/7/head", &head]);
@@ -763,6 +773,7 @@ mod tests {
             r#"{{"data":{{"viewer":{{"login":"me"}},"repository":{{"pullRequest":{{
   "id":"PR_7","number":7,"title":"Greet by name","author":{{"login":"sam"}},"baseRefName":"main","headRefName":"feature/greet",
   "state":"OPEN","body":"","url":"https://github.com/acme/app/pull/7","baseRefOid":"{base}","headRefOid":"{head}",
+  "viewerLatestReview":{{"state":"COMMENTED","submittedAt":"2026-11-29T12:00:00Z","commit":{{"oid":"{first}"}}}},
   "commits":{{"totalCount":2,"nodes":[]}},
   "reviewThreads":{{"nodes":[
     {{"id":"T1","isResolved":false,"isOutdated":false,"path":"greet.txt","line":3,"startLine":null,"originalLine":3,"originalStartLine":null,"diffSide":"RIGHT",
@@ -1053,6 +1064,32 @@ mod tests {
         all.delete_comment(comment.clone()).unwrap();
         assert!(all.advice().items.is_empty());
         assert!(store.find(&plan).is_none());
+    }
+
+    /// A review given on GitHub at the first commit leaves the second
+    /// new; one posted from Scry leaves nothing new.
+    #[test]
+    fn a_review_given_on_github_says_what_is_new() {
+        use crate::branch_review::SinceReview;
+
+        let (dir, host) = repositories();
+        let mine = dir.path().join("mine").display().to_string();
+        let review = open_with(&host, &mine, 7).unwrap();
+        let since = review.last_review();
+        assert_eq!(since.state, SinceReview::New);
+        assert_eq!(
+            (since.first, since.new_commits, since.on_github),
+            (1, 1, true)
+        );
+        assert_eq!(since.read, [true, false]);
+
+        let all = review.changes(BranchRange::All);
+        all.files().unwrap();
+        all.submit_with(&Taking::default(), ReviewVerdict::Approve, "", &[])
+            .unwrap();
+        let since = review.last_review();
+        assert_eq!(since.state, SinceReview::Nothing);
+        assert!(!since.on_github);
     }
 
     #[test]

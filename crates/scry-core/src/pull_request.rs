@@ -446,6 +446,9 @@ pub struct Page {
     /// The commits its two branches are at on GitHub.
     pub base_id: String,
     pub head_id: String,
+    /// The commit the user's last submitted review was made at, and
+    /// when, in seconds since 1970; `None` when they gave none.
+    pub reviewed: Option<(String, i64)>,
     pub reviewers: Vec<Reviewer>,
     pub checks: Vec<Check>,
     /// Comments and reviews with a text, oldest first.
@@ -465,7 +468,7 @@ fn queue_query() -> String {
 
 fn page_query() -> String {
     format!(
-        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(first:100){{nodes{{author{{login}} state body submittedAt url}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{state}}}}}}}}}}}}}}}}"
+        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid viewerLatestReview{{state submittedAt commit{{oid}}}} labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(first:100){{nodes{{author{{login}} state body submittedAt url}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{state}}}}}}}}}}}}}}}}"
     )
 }
 
@@ -592,6 +595,22 @@ struct Pull {
     reviews: Nodes<Said>,
     #[serde(default)]
     review_threads: Nodes<ThreadNode>,
+    viewer_latest_review: Option<OwnReview>,
+}
+
+/// The last review the user gave.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnReview {
+    #[serde(default)]
+    state: String,
+    submitted_at: Option<String>,
+    commit: Option<Oid>,
+}
+
+#[derive(Deserialize)]
+struct Oid {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -1045,6 +1064,12 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         labels: pull.labels.all().map(|label| label.name).collect(),
         base_id: pull.base_ref_oid,
         head_id: pull.head_ref_oid,
+        reviewed: pull
+            .viewer_latest_review
+            .filter(|review| review.state != "PENDING")
+            .and_then(|review| {
+                Some((review.commit?.oid, seconds(review.submitted_at.as_deref()?)))
+            }),
         reviewers,
         checks,
         remarks,

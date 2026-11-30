@@ -24,6 +24,7 @@ pub mod git;
 pub mod highlight;
 pub mod history;
 pub mod indent;
+pub mod last_review;
 pub mod layout;
 pub mod line_asks;
 pub mod lockfile;

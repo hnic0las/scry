@@ -251,6 +251,9 @@ pub struct Pull {
     pub mine: bool,
     /// Who opened it.
     pub author: String,
+    /// The commit the user's last review on GitHub was made at, and
+    /// when, in seconds since 1970.
+    pub reviewed: Option<(String, i64)>,
     /// The threads written on its lines, as last read from GitHub.
     pub threads: Vec<Thread>,
 }

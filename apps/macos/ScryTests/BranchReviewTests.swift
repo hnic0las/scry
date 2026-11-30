@@ -59,6 +59,24 @@ final class FakeReview: BranchReviewSource, @unchecked Sendable {
 
     func progress() -> BranchProgress { read }
     func moved() -> Bool { hasMoved }
+
+    /// The user's last review, as the core would give it.
+    var last = LastReview(state: .never, first: 0, newCommits: 0, rebased: false, age: "", onGithub: false, read: [])
+    var refusal: ScryError?
+
+    func lastReview() -> LastReview { last }
+
+    func markReviewed() throws {
+        if let refusal { throw refusal }
+        last = LastReview(
+            state: .nothing, first: 0, newCommits: 0, rebased: false, age: "now", onGithub: false,
+            read: commits.map { _ in true }
+        )
+    }
+
+    func forgetReviewed() throws {
+        last = LastReview(state: .never, first: 0, newCommits: 0, rebased: false, age: "", onGithub: false, read: [])
+    }
 }
 
 @MainActor
@@ -73,6 +91,64 @@ struct BranchReviewTests {
         let shown = Shown()
         review.show = { shown.ranges.append(($0, $1, $2)) }
         return (review, shown)
+    }
+
+    /// With no review remembered there is no row; marked as reviewed,
+    /// nothing is new; when commits come, the row reads them alone, and
+    /// says when the branch was rebased or cannot be told.
+    @Test func whatIsNewSinceTheLastReviewIsARange() async {
+        let source = FakeReview()
+        let (review, shown) = model(source)
+        await review.refreshProgress()
+        #expect(review.sinceRow == nil && review.sinceRange == nil && !review.canForgetReviewed)
+
+        await review.markReviewed()
+        #expect(review.sinceRow?.title == "Nothing new since your last review")
+        #expect(review.sinceRow?.detail == "Every commit was read")
+        #expect(review.reviewedText == "Reviewed just now")
+        #expect(review.sinceRange == nil && review.canForgetReviewed)
+
+        // Two commits were pushed since, after a rebase.
+        source.last = LastReview(
+            state: .new, first: 1, newCommits: 2, rebased: true, age: "2 d", onGithub: false,
+            read: [true, false, false]
+        )
+        await review.refreshProgress()
+        #expect(review.sinceRow?.title == "Since your last review")
+        #expect(review.sinceRow?.detail == "2 new commits · rebased since")
+        #expect(review.sinceRange == .commits(first: 1, end: 2))
+        #expect(!review.isNew(0) && review.isNew(1) && review.isNew(2))
+        if let range = review.sinceRange { review.select(range, file: "a.swift") }
+        #expect(shown.ranges.last?.range == .commits(first: 1, end: 2))
+
+        // One new commit is read alone; a review given on GitHub is not
+        // Scry's to forget.
+        source.last = LastReview(
+            state: .new, first: 2, newCommits: 1, rebased: false, age: "3 h", onGithub: true,
+            read: [true, true, false]
+        )
+        await review.refreshProgress()
+        #expect(review.sinceRange == .commit(at: 2))
+        #expect(review.sinceRow?.detail == "1 new commit")
+        #expect(review.reviewedText == "Reviewed on GitHub 3 h ago")
+        #expect(!review.canForgetReviewed)
+
+        source.last = LastReview(
+            state: .unknown, first: 0, newCommits: 3, rebased: true, age: "1 w", onGithub: true,
+            read: [false, false, false]
+        )
+        await review.refreshProgress()
+        #expect(review.sinceRow?.title == "Since your last review: cannot tell")
+        #expect(review.sinceRange == nil && !review.isNew(0))
+
+        // A refusal is said, and nothing changes.
+        source.refusal = ScryError.Refused(message: "A review is remembered in a git repository.")
+        await review.markReviewed()
+        #expect(review.reviewedError == "A review is remembered in a git repository.")
+        #expect(review.lastReview?.state == .unknown)
+        source.refusal = nil
+        await review.forgetReviewed()
+        #expect(review.sinceRow == nil && review.reviewedError == nil)
     }
 
     /// The branch moved while the review could not be read again (a
