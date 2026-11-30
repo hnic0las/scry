@@ -5,8 +5,10 @@ import Observation
 /// settles better: a file deleted on one side (keep or delete), a binary
 /// file (take a version), an Xcode project (keep both sides' additions),
 /// a string catalog or a `Package.resolved` (merged key by key or package
-/// by package, a choice per value both sides changed), or a lockfile
-/// (take a side, then let the package manager write it again).
+/// by package, a choice per value both sides changed), a lockfile (take a
+/// side, then let the package manager write it again), or a Jupyter
+/// notebook (merged cell by cell, the cells both changed left to the
+/// merge editor).
 @MainActor
 @Observable
 final class SpecialFileViewModel {
@@ -88,6 +90,15 @@ final class SpecialFileViewModel {
         let pick: FileVersion?
     }
 
+    /// What merging a notebook settled, or a cell it leaves.
+    struct NotebookRow: Identifiable, Equatable {
+        let id: Int
+        let symbol: String
+        let text: String
+        /// A cell's first line, in the code font.
+        let code: String?
+    }
+
     let file: OverviewFile
     private(set) var error: String?
 
@@ -98,6 +109,9 @@ final class SpecialFileViewModel {
     private(set) var packages: PackagesInfo?
     private(set) var lockfile: LockfileInfo?
     private(set) var unusual: UnusualInfo?
+    private(set) var notebook: NotebookInfo?
+    /// Whose outputs to keep for the cells both sides ran.
+    var outputs: NotebookOutputs = .ours
     /// The side of the lockfile written, waiting for the command.
     private(set) var taken: FileVersion?
     private(set) var picks: [FileVersion?] = []
@@ -151,6 +165,7 @@ final class SpecialFileViewModel {
         case .lockfile: lockfile.map { "\($0.tool) lockfile, written by \($0.tool) from \($0.manifest)" } ?? "Lockfile"
         case .notMerged: "Not merged by git"
         case .unusual: file.kind
+        case .notebook: "Jupyter notebook"
         }
     }
 
@@ -202,6 +217,13 @@ final class SpecialFileViewModel {
             }
             let lines = lockfile.mergesByLines ? ", or keep both sides' lines" : ""
             return "\(lockfile.tool) writes this file: don't merge it by hand. Take one side\(lines), then run the command below to bring in the other side's changes."
+        case .notebook:
+            guard let notebook else { return "" }
+            let again = notebookIsResolved ? "This notebook has no conflict left: merging it again replaces what the file holds. " : ""
+            let left = notebook.conflicts.count
+            return left == 0
+                ? "\(again)Merged cell by cell, nothing is left to choose: the notebook opens in Jupyter again."
+                : "\(again)Merged cell by cell, \(left) \(left == 1 ? "cell is" : "cells are") left: both sides changed \(left == 1 ? "its" : "their") source. The merge editor opens on \(left == 1 ? "it" : "them")."
         }
     }
 
@@ -213,7 +235,7 @@ final class SpecialFileViewModel {
         switch kind {
         case .deletedOnOneSide, .binary, .notMerged:
             "Your choice is staged at once. Unstage it from the list to choose again."
-        case .projectFile, .stringCatalog, .packageResolved:
+        case .projectFile, .stringCatalog, .packageResolved, .notebook:
             "The file is written, not staged: stage it from the list."
         case .lockfile, .unusual:
             nil
@@ -378,6 +400,52 @@ final class SpecialFileViewModel {
 
     var canMergeLines: Bool { lockfile?.mergesByLines ?? false }
 
+    // MARK: Notebook
+
+    /// The file has no markers left: merging again would write over it.
+    var notebookIsResolved: Bool { file.state == .resolved }
+
+    var canMergeNotebook: Bool { notebook != nil }
+
+    var mergeNotebookTitle: String { notebookIsResolved ? "Merge Again" : "Merge the Notebook" }
+
+    /// Both sides ran cells with the same source: there is a side to choose.
+    var choosesOutputs: Bool { (notebook?.outputs ?? 0) > 0 }
+
+    /// What merging settles without asking.
+    var notebookSettled: [NotebookRow] {
+        guard let notebook else { return [] }
+        let cells = { (count: UInt32) in "\(count) \(count == 1 ? "cell" : "cells")" }
+        let kept = switch outputs {
+        case .ours: "outputs kept from \(notebook.oursLabel)"
+        case .theirs: "outputs kept from \(notebook.theirsLabel)"
+        case .clear: "outputs cleared"
+        }
+        let rows: [(UInt32, String, String)] = [
+            (notebook.outputs, "play.rectangle", "\(cells(notebook.outputs)) both sides ran, with the same source: \(kept)"),
+            (notebook.sources, "arrow.triangle.merge", "\(cells(notebook.sources)) with lines from both sides, merged"),
+            (notebook.cleared, "eraser", "\(cells(notebook.cleared)) with outputs cleared: the source comes from both sides, run \(notebook.cleared == 1 ? "it" : "them") again"),
+            (notebook.keptBoth, "plus.rectangle.on.rectangle", "\(notebook.keptBoth) \(notebook.keptBoth == 1 ? "place" : "places") where both sides added cells: all kept, \(notebook.oursLabel) first"),
+            (notebook.keptChanged, "arrow.uturn.backward", "\(cells(notebook.keptChanged)) one side deleted and the other changed: kept"),
+            (notebook.metadata, "tag", "\(notebook.metadata) metadata \(notebook.metadata == 1 ? "value" : "values") both sides changed: kept from \(notebook.oursLabel)"),
+        ]
+        return rows.enumerated().filter { $0.element.0 > 0 }.map { index, row in
+            NotebookRow(id: index, symbol: row.1, text: row.2, code: nil)
+        }
+    }
+
+    /// The cells left to the merge editor.
+    var notebookLeft: [NotebookRow] {
+        (notebook?.conflicts ?? []).map { conflict in
+            NotebookRow(
+                id: Int(conflict.cell),
+                symbol: conflict.kind == "markdown" ? "text.alignleft" : "chevron.left.forwardslash.chevron.right",
+                text: "Cell \(conflict.cell) · \(conflict.kind)",
+                code: conflict.preview.isEmpty ? nil : conflict.preview
+            )
+        }
+    }
+
     // MARK: Unusual
 
     /// What marking it resolved stages.
@@ -393,11 +461,11 @@ final class SpecialFileViewModel {
     // MARK: Labels
 
     var oursLabel: String {
-        project?.oursLabel ?? catalog?.oursLabel ?? packages?.oursLabel ?? lockfile?.oursLabel ?? binary?.ours.label ?? "Yours"
+        notebook?.oursLabel ?? project?.oursLabel ?? catalog?.oursLabel ?? packages?.oursLabel ?? lockfile?.oursLabel ?? binary?.ours.label ?? "Yours"
     }
 
     var theirsLabel: String {
-        project?.theirsLabel ?? catalog?.theirsLabel ?? packages?.theirsLabel ?? lockfile?.theirsLabel ?? binary?.theirs.label ?? "Theirs"
+        notebook?.theirsLabel ?? project?.theirsLabel ?? catalog?.theirsLabel ?? packages?.theirsLabel ?? lockfile?.theirsLabel ?? binary?.theirs.label ?? "Theirs"
     }
 
     /// A catalog or `Package.resolved` with a pick for every value both
@@ -470,6 +538,16 @@ final class SpecialFileViewModel {
         run(.mergeLockfileLines(path: file.path))
     }
 
+    /// Writes the notebook merged cell by cell; when cells are left, the
+    /// merge editor opens on them.
+    func mergeNotebook() {
+        guard let notebook else { return }
+        let left = !notebook.conflicts.isEmpty
+        run(.mergeNotebook(path: file.path, outputs: outputs)) { [file, done, openInEditor] in
+            if left { openInEditor(file) } else { done() }
+        }
+    }
+
     /// Stages the file as it is in the folder, or its removal.
     func markResolved() {
         guard canMarkResolved else { return }
@@ -497,6 +575,7 @@ final class SpecialFileViewModel {
         case catalog(CatalogInfo)
         case packages(PackagesInfo)
         case lockfile(LockfileInfo)
+        case notebook(NotebookInfo)
     }
 
     private func load() async {
@@ -515,6 +594,7 @@ final class SpecialFileViewModel {
             packages = info
             picks = Array(repeating: nil, count: info.conflicts.count)
         case .success(.lockfile(let info)): lockfile = info
+        case .success(.notebook(let info)): notebook = info
         case .failure(let failure): error = failure.message
         }
     }
@@ -528,6 +608,7 @@ final class SpecialFileViewModel {
         case .stringCatalog: .catalog(try source.catalog(path: path))
         case .packageResolved: .packages(try source.packages(path: path))
         case .lockfile: .lockfile(try source.lockfile(path: path))
+        case .notebook: .notebook(try source.notebook(path: path, outputs: .ours))
         }
     }
 

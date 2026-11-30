@@ -39,6 +39,10 @@ pub fn conflict_commits(
     file: &str,
     session: &MergeSession,
 ) -> Vec<ConflictCommits> {
+    // A notebook shown as code has other lines than the file git blames.
+    if session.shows_notebook() {
+        return vec![ConflictCommits::default(); session.conflict_count()];
+    }
     let mut commits = Commits::default();
     let ours = side_commits(
         git,

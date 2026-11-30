@@ -67,7 +67,7 @@ impl Language {
             "rb" | "podspec" | "gemspec" => Some(Language::Ruby),
             "sh" | "bash" => Some(Language::Bash),
             // String catalogs are JSON.
-            "json" | "xcstrings" => Some(Language::Json),
+            "json" | "xcstrings" | "ipynb" => Some(Language::Json),
             "yml" | "yaml" => Some(Language::Yaml),
             "toml" => Some(Language::Toml),
             _ => None,

@@ -1950,3 +1950,186 @@ fn the_marker_size_attribute_is_read_for_the_list() {
     assert_eq!(notes.conflicts, Some(1));
     assert_eq!(notes.state, State::Unresolved);
 }
+
+/// A notebook as Jupyter writes it: (source, execution count, output) per
+/// code cell.
+fn notebook(cells: &[(&str, u32, &str)]) -> String {
+    let cells: Vec<serde_json::Value> = cells
+        .iter()
+        .enumerate()
+        .map(|(index, (source, count, output))| {
+            serde_json::json!({
+                "cell_type": "code",
+                "execution_count": count,
+                "id": format!("cell-{index}"),
+                "metadata": {},
+                "outputs": [{"name": "stdout", "output_type": "stream", "text": [output]}],
+                "source": source.split_inclusive('\n').collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let root = serde_json::json!({
+        "cells": cells,
+        "metadata": {"language_info": {"name": "python"}},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    });
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(
+        &mut bytes,
+        serde_json::ser::PrettyFormatter::with_indent(b" "),
+    );
+    serde::Serialize::serialize(&root, &mut serializer).unwrap();
+    format!("{}\n", String::from_utf8(bytes).unwrap())
+}
+
+/// A notebook both sides ran, with one cell both changed: git leaves
+/// markers through execution counts and outputs. Merged cell by cell, only
+/// the cell both changed is left, for the merge editor, and the file saved
+/// from there is a notebook.
+#[test]
+fn a_notebook_is_merged_cell_by_cell_then_resolved_in_the_editor() {
+    let repo = stopped_merge(|repo, side| {
+        let text = match side {
+            "base" => notebook(&[
+                ("import pandas as pd\n", 1, "\n"),
+                (
+                    "df = pd.read_csv(\"data.csv\")\ndf.head()",
+                    2,
+                    "base rows\n",
+                ),
+                ("df.describe()", 3, "base stats\n"),
+            ]),
+            "feature" => notebook(&[
+                ("import pandas as pd\n", 4, "\n"),
+                (
+                    "df = pd.read_csv(\"new.csv\")\ndf.head()",
+                    5,
+                    "feature rows\n",
+                ),
+                ("df.describe()", 6, "feature stats\n"),
+            ]),
+            _ => notebook(&[
+                ("import pandas as pd\n", 7, "\n"),
+                (
+                    "df = pd.read_csv(\"data.csv\", sep=\";\")\ndf.head()",
+                    8,
+                    "main rows\n",
+                ),
+                ("df.describe()", 9, "main stats\n"),
+            ]),
+        };
+        fs::write(repo.path().join("study.ipynb"), text).unwrap();
+        repo.ok(&["add", "--all"]);
+    });
+    let git = repo.cli();
+    let mut overview = Overview::new(repo.path());
+    let found = file(&mut overview, &git, "study.ipynb");
+    assert_eq!(found.kind, "Jupyter notebook");
+    assert_eq!(found.special, Some(Special::Notebook));
+    assert!(found.conflicts.unwrap() > 1);
+
+    // Opened as git left it, the editor merges it cell by cell itself and
+    // shows the one cell left, as code; the file is not written yet.
+    let as_git_left = fs::read_to_string(repo.path().join("study.ipynb")).unwrap();
+    let mut direct = scry_core::session::open_file(&git, &repo.path().join("study.ipynb")).unwrap();
+    assert!(direct.shows_notebook());
+    assert_eq!(direct.conflict_count(), 1);
+    assert_eq!(
+        direct.conflict(0).ours.text,
+        "df = pd.read_csv(\"data.csv\", sep=\";\")\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("study.ipynb")).unwrap(),
+        as_git_left
+    );
+    direct
+        .apply(scry_core::command::Command::Choose {
+            conflict: 0,
+            candidate: scry_core::resolution::CandidateKind::Ours,
+        })
+        .unwrap();
+    direct
+        .apply(scry_core::command::Command::Save { overwrite: false })
+        .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(repo.path().join("study.ipynb")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["cells"][1]["source"],
+        serde_json::json!(["df = pd.read_csv(\"data.csv\", sep=\";\")\n", "df.head()"])
+    );
+    assert_eq!(saved["cells"][0]["execution_count"], 7);
+    fs::write(repo.path().join("study.ipynb"), &as_git_left).unwrap();
+
+    let outputs = scry_core::notebook::Outputs::Ours;
+    let merge = overview.notebook(&git, "study.ipynb", outputs).unwrap();
+    assert_eq!(merge.conflicts.len(), 1);
+    assert_eq!(merge.conflicts[0].cell, 2);
+    assert_eq!(merge.settled.outputs, 2);
+    assert_eq!(merge.settled.cleared, 1);
+
+    let events = overview
+        .apply(
+            &git,
+            OverviewCommand::MergeNotebook {
+                path: String::from("study.ipynb"),
+                outputs,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![OverviewEvent::Written {
+            path: String::from("study.ipynb")
+        }]
+    );
+    let found = file(&mut overview, &git, "study.ipynb");
+    assert_eq!(found.special, None);
+    assert_eq!(found.conflicts, Some(1));
+    assert!(found.openable);
+    let written = fs::read_to_string(repo.path().join("study.ipynb")).unwrap();
+    assert!(written.contains(
+        "<<<<<<< HEAD\n    \"df = pd.read_csv(\\\"data.csv\\\", sep=\\\";\\\")\\n\",\n||||||| base\n    \"df = pd.read_csv(\\\"data.csv\\\")\\n\",\n=======\n    \"df = pd.read_csv(\\\"new.csv\\\")\\n\",\n>>>>>>> feature\n    \"df.head()\\n\",\n    \"\"\n"
+    ));
+
+    let path = repo.path().join("study.ipynb");
+    let mut session = scry_core::session::open_file(&git, &path).unwrap();
+    // The editor shows the cells as code, in the notebook's language.
+    assert!(session.shows_notebook());
+    assert_eq!(
+        session.language(),
+        Some(scry_core::syntax::Language::Python)
+    );
+    assert_eq!(
+        session.conflict(0).theirs.text,
+        "df = pd.read_csv(\"new.csv\")\n"
+    );
+    assert_eq!(session.context(0, 2).0, "\n# %% Cell 2\n");
+    session
+        .apply(scry_core::command::Command::Choose {
+            conflict: 0,
+            candidate: scry_core::resolution::CandidateKind::Theirs,
+        })
+        .unwrap();
+    session
+        .apply(scry_core::command::Command::Save { overwrite: false })
+        .unwrap();
+    assert!(!session.changed_on_disk());
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let cells = saved["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 3);
+    // Both ran the first and the last: ours (main) is kept.
+    assert_eq!(cells[0]["execution_count"], 7);
+    assert_eq!(cells[2]["outputs"][0]["text"][0], "main stats\n");
+    assert_eq!(
+        cells[1]["source"],
+        serde_json::json!(["df = pd.read_csv(\"new.csv\")\n", "df.head()"])
+    );
+    assert_eq!(cells[1]["outputs"], serde_json::json!([]));
+    assert_eq!(cells[1]["execution_count"], serde_json::Value::Null);
+    let found = file(&mut overview, &git, "study.ipynb");
+    assert_eq!(found.state, State::Resolved);
+    assert_eq!(found.review, None);
+}

@@ -18,6 +18,7 @@ use crate::conflict::{self, Conflict, ParseError, Segment};
 use crate::git::{Git, GitError};
 use crate::highlight::{Highlighter, Span};
 use crate::indent::{self, Newline};
+use crate::notebook;
 use crate::operation::{self, Operation};
 use crate::presentation;
 use crate::records::{Chosen, Record, Store};
@@ -214,6 +215,9 @@ pub struct MergeSession {
     /// Where the review of a file resolved outside Scry is kept, and the
     /// file's path from the repository root.
     reviews: Option<(Store, String)>,
+    /// A notebook shown as code: the session's text is that view, and
+    /// saving writes the notebook's own file from it.
+    notebook: Option<notebook::View>,
 }
 
 impl MergeSession {
@@ -373,6 +377,7 @@ impl MergeSession {
             final_breaks: None,
             outside_break: None,
             reviews: None,
+            notebook: None,
         };
         session.indent_unit = indent::indent_unit(&session.side_text(Pane::Ours));
         let ours: Vec<&str> = session
@@ -616,6 +621,12 @@ impl MergeSession {
         self.language
     }
 
+    /// Whether the session shows a notebook as code: its lines are not the
+    /// file's.
+    pub fn shows_notebook(&self) -> bool {
+        self.notebook.is_some()
+    }
+
     /// Whether the merged text parses; `NotChecked` without a language,
     /// when no reference version of the file parses, or while a conflict has
     /// no choice.
@@ -841,6 +852,20 @@ impl MergeSession {
                 Err(error) => return Err(SaveError::Io(path.to_path_buf(), error)),
             }
         }
+        let text = match (&self.notebook, path.to_str()) {
+            (Some(view), _) => {
+                let resolutions: Vec<&str> = (0..self.conflicts.len())
+                    .filter_map(|index| self.chosen_text(index))
+                    .collect();
+                view.file(&resolutions)
+                    .ok_or(SaveError::Unresolved(self.unresolved()))?
+            }
+            // A notebook's resolved cells end as Jupyter writes them.
+            (None, Some(name)) if notebook::is_notebook(name) => {
+                notebook::finish(&text).unwrap_or(text)
+            }
+            _ => text,
+        };
         write_atomically(path, &text).map_err(|error| SaveError::Io(path.to_path_buf(), error))?;
         self.on_disk = text;
         Ok(())
@@ -1723,6 +1748,9 @@ pub fn open_file(git: &dyn Git, path: &Path) -> Result<MergeSession, LoadError> 
         Some(name) => conflict::marker_size(git, Path::new(name)),
         None => conflict::DEFAULT_MARKER_SIZE,
     };
+    if let Some(session) = open_notebook(git, path, &text, marker_size) {
+        return Ok(session);
+    }
     let session = match MergeSession::from_text_with_marker_size(
         &text,
         Language::from_path(path),
@@ -1749,6 +1777,123 @@ pub fn open_file(git: &dyn Git, path: &Path) -> Result<MergeSession, LoadError> 
         (Some(ours), Some(theirs)) => session.with_final_breaks(ours, theirs),
         _ => session,
     })
+}
+
+/// A notebook opened on its view as code (`notebook::View`), highlighted
+/// in the notebook's language: as the file has it when its conflicts are
+/// all in its cells' sources, else merged cell by cell from the index
+/// first, since git's own conflicts cut through the JSON. Saving writes
+/// the notebook's file. `None` when it cannot be merged that way, or has
+/// no cell left in conflict: the file is then shown as it is.
+fn open_notebook(
+    git: &dyn Git,
+    path: &Path,
+    text: &str,
+    marker_size: usize,
+) -> Option<MergeSession> {
+    let name = path.file_name()?.to_str()?;
+    if !notebook::is_notebook(name) {
+        return None;
+    }
+    let segments = conflict::parse_with_marker_size(text, marker_size).ok()?;
+    let view = match notebook::View::of(text, &segments, marker_size) {
+        Some(view) => view,
+        None => {
+            conflict::conflicts(&segments).next()?;
+            let merged = merge_notebook(
+                git,
+                path,
+                &format!("./{name}"),
+                text,
+                notebook::Outputs::default(),
+            )
+            .ok()?;
+            let segments = conflict::parse_with_marker_size(&merged.text, marker_size).ok()?;
+            notebook::View::of(&merged.text, &segments, marker_size)?
+        }
+    };
+    let language = view.language().and_then(|name| {
+        Language::from_path(Path::new(&format!("cell.{}", notebook::extension_of(name))))
+    });
+    let shown = conflict::parse_with_marker_size(view.text(), view.marker_size()).ok()?;
+    let mut session = MergeSession::from_segments(shown, Origin::File, text.to_string(), language)
+        .with_file(path.to_path_buf());
+    session.notebook = Some(view);
+    Some(session)
+}
+
+/// A notebook's three versions, read from the index, merged cell by cell
+/// (`notebook::merge`), its cells' sources by `git merge-file`. `file` is
+/// the notebook, `in_index` its path as `git` names it where it runs
+/// ("./name" beside the file), and `written` the file's text, whose
+/// markers give the sides' labels.
+pub(crate) fn merge_notebook(
+    git: &dyn Git,
+    file: &Path,
+    in_index: &str,
+    written: &str,
+    outputs: notebook::Outputs,
+) -> Result<notebook::NotebookMerge, String> {
+    let size = conflict::marker_size(git, Path::new(in_index));
+    let label = |marker: &str, default: &str| {
+        written
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{} ", marker.repeat(size))))
+            .unwrap_or(default)
+            .to_string()
+    };
+    let (ours_label, theirs_label) = (label("<", "ours"), label(">", "theirs"));
+    let stage = |stage: u8| -> Result<String, String> {
+        let output = git
+            .output(&["cat-file", "blob", &format!(":{stage}:{in_index}")])
+            .map_err(|error| error.to_string())?;
+        // No base: both sides added the file.
+        Ok(match output.status {
+            Some(0) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            _ => String::new(),
+        })
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let folder = std::env::temp_dir().join(format!("scry-notebook-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let files = MergetoolFiles {
+        base: folder.join("base"),
+        local: folder.join("ours"),
+        remote: folder.join("theirs"),
+        merged: file.to_path_buf(),
+    };
+    let mut merge_lines = |base: &str, ours: &str, theirs: &str| -> Result<String, String> {
+        for (file, text) in [
+            (&files.base, base),
+            (&files.local, ours),
+            (&files.remote, theirs),
+        ] {
+            fs::write(file, text).map_err(|error| error.to_string())?;
+        }
+        merge_file(
+            git,
+            &files,
+            &ours_label,
+            &theirs_label,
+            size,
+            Some("--zdiff3"),
+        )
+        .map_err(|error| error.to_string())
+    };
+    let merged = (|| {
+        notebook::merge(
+            &stage(1)?,
+            &stage(2)?,
+            &stage(3)?,
+            outputs,
+            size,
+            &mut merge_lines,
+        )
+    })();
+    let _ = fs::remove_dir_all(&folder);
+    merged
 }
 
 /// `rebuild_with_longer_markers` for a file opened from the repository: its

@@ -95,6 +95,14 @@ final class FakeOverview: OverviewSource, @unchecked Sendable {
 
     func lockfile(path: String) throws -> LockfileInfo { lockfileInfo }
 
+    var notebookInfo = NotebookInfo(
+        oursLabel: "main", theirsLabel: "feature", cells: 12,
+        conflicts: [NotebookCellInfo(cell: 4, kind: "code", preview: "df = load()")],
+        outputs: 5, cleared: 1, sources: 0, metadata: 1, keptBoth: 0, keptChanged: 0
+    )
+
+    func notebook(path: String, outputs: NotebookOutputs) throws -> NotebookInfo { notebookInfo }
+
     var unusualInfo = UnusualInfo(what: "A submodule both sides moved to different commits.", advice: "Check out the commit you want.", inFolder: true)
 
     func unusual(path: String) throws -> UnusualInfo { unusualInfo }
@@ -129,7 +137,7 @@ final class FakeOverview: OverviewSource, @unchecked Sendable {
         case .keepFile(let path), .deleteFile(let path), .takeVersion(let path, _):
             files = files.map { $0.path == path ? file(path, .staged) : $0 }
         case .keepBothAdditions(let path, _), .resolveCatalog(let path, _), .resolvePackages(let path, _),
-             .takeLockfile(let path, _), .mergeLockfileLines(let path):
+             .takeLockfile(let path, _), .mergeLockfileLines(let path), .mergeNotebook(let path, _):
             files = files.map { $0.path == path ? file(path, .resolved) : $0 }
         case .markResolved(let path):
             files = files.map { $0.path == path ? file(path, .staged) : $0 }

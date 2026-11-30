@@ -1175,6 +1175,8 @@ pub enum SpecialKind {
     StringCatalog,
     PackageResolved,
     Lockfile,
+    /// A Jupyter notebook, merged cell by cell.
+    Notebook,
     /// `.gitattributes` kept git from merging it: take one version.
     NotMerged,
     /// Renamed on both sides, a submodule, a symbolic link…: settled in
@@ -1255,6 +1257,57 @@ pub struct ProjectInfo {
     pub missing: Vec<String>,
     /// Removing the missing objects' list entries repairs the project.
     pub missing_removable: bool,
+}
+
+/// Whose outputs a notebook keeps for a cell both sides ran, with the same
+/// source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NotebookOutputs {
+    Ours,
+    Theirs,
+    Clear,
+}
+
+fn core_outputs(outputs: NotebookOutputs) -> scry_core::notebook::Outputs {
+    match outputs {
+        NotebookOutputs::Ours => scry_core::notebook::Outputs::Ours,
+        NotebookOutputs::Theirs => scry_core::notebook::Outputs::Theirs,
+        NotebookOutputs::Clear => scry_core::notebook::Outputs::Clear,
+    }
+}
+
+/// A cell of a notebook whose source both sides changed.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NotebookCellInfo {
+    /// Its position in the merged notebook, from 1.
+    pub cell: u32,
+    /// "code", "markdown" or "raw".
+    pub kind: String,
+    /// Its first line, as ours has it.
+    pub preview: String,
+}
+
+/// What merging a notebook cell by cell gives.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NotebookInfo {
+    pub ours_label: String,
+    pub theirs_label: String,
+    /// Cells of the merged notebook.
+    pub cells: u32,
+    /// Cells left to the merge editor.
+    pub conflicts: Vec<NotebookCellInfo>,
+    /// Cells both sides ran, with the same source: one side's outputs kept.
+    pub outputs: u32,
+    /// Cells whose outputs are cleared: their source comes from both sides.
+    pub cleared: u32,
+    /// Cells whose source both sides changed on different lines.
+    pub sources: u32,
+    /// Metadata values both changed, kept as ours.
+    pub metadata: u32,
+    /// Places where both sides added cells, all kept.
+    pub kept_both: u32,
+    /// Cells one side deleted and the other changed, kept.
+    pub kept_changed: u32,
 }
 
 /// A string catalog value both sides changed differently.
@@ -1547,6 +1600,11 @@ pub enum OverviewAction {
     MergeLockfileLines {
         path: String,
     },
+    /// Writes a notebook merged cell by cell, unstaged.
+    MergeNotebook {
+        path: String,
+        outputs: NotebookOutputs,
+    },
     ResolvePackages {
         path: String,
         picks: Vec<FileVersion>,
@@ -1820,6 +1878,7 @@ impl RepositoryOverview {
                         overview::Special::StringCatalog => SpecialKind::StringCatalog,
                         overview::Special::PackageResolved => SpecialKind::PackageResolved,
                         overview::Special::Lockfile => SpecialKind::Lockfile,
+                        overview::Special::Notebook => SpecialKind::Notebook,
                         overview::Special::NotMerged => SpecialKind::NotMerged,
                         overview::Special::Unusual => SpecialKind::Unusual,
                     }),
@@ -1868,6 +1927,12 @@ impl RepositoryOverview {
             }
             OverviewAction::MergeLockfileLines { path } => {
                 overview::OverviewCommand::MergeLockfileLines { path }
+            }
+            OverviewAction::MergeNotebook { path, outputs } => {
+                overview::OverviewCommand::MergeNotebook {
+                    path,
+                    outputs: core_outputs(outputs),
+                }
             }
             OverviewAction::ResolvePackages { path, picks } => {
                 overview::OverviewCommand::ResolvePackages {
@@ -1978,6 +2043,42 @@ impl RepositoryOverview {
                     theirs: conflict.theirs,
                 })
                 .collect(),
+        })
+    }
+}
+
+#[uniffi::export]
+impl RepositoryOverview {
+    /// A notebook merged cell by cell: what it settles and the cells left.
+    /// Nothing is written.
+    pub fn notebook(
+        &self,
+        path: String,
+        outputs: NotebookOutputs,
+    ) -> Result<NotebookInfo, ScryError> {
+        let merge = self
+            .lock()
+            .notebook(&self.git, &path, core_outputs(outputs))?;
+        let (ours_label, theirs_label) = overview::side_labels(&self.git)?;
+        Ok(NotebookInfo {
+            ours_label,
+            theirs_label,
+            cells: merge.cells as u32,
+            conflicts: merge
+                .conflicts
+                .into_iter()
+                .map(|conflict| NotebookCellInfo {
+                    cell: conflict.cell as u32,
+                    kind: conflict.kind,
+                    preview: conflict.preview,
+                })
+                .collect(),
+            outputs: merge.settled.outputs as u32,
+            cleared: merge.settled.cleared as u32,
+            sources: merge.settled.sources as u32,
+            metadata: merge.settled.metadata as u32,
+            kept_both: merge.settled.kept_both as u32,
+            kept_changed: merge.settled.kept_changed as u32,
         })
     }
 }

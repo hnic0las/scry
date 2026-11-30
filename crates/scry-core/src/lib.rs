@@ -25,6 +25,7 @@ pub mod line_asks;
 pub mod lockfile;
 pub mod merge_graph;
 pub mod mergetool;
+pub mod notebook;
 pub mod operation;
 pub mod overview;
 pub mod pbxproj;

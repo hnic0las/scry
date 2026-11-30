@@ -383,6 +383,11 @@ impl Tools {
     ) -> Result<String, String> {
         let repo = self.repo()?;
         let path = repo.text_file(path)?;
+        if scry_core::notebook::is_notebook(&path) {
+            return Err(format!(
+                "{path} is a notebook: its cells are resolved in Scry, which writes the notebook's own file. Tell the user what you would pick and why instead."
+            ));
+        }
         let fill = match resolution.resolve {
             Resolve::Text(text) => Fill::Text(text),
             Resolve::Pick(kind) => repo.picked(&path, id, kind)?,

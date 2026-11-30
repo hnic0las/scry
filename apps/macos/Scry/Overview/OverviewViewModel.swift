@@ -15,6 +15,8 @@ protocol OverviewSource: Sendable {
     func catalog(path: String) throws -> CatalogInfo
     func packages(path: String) throws -> PackagesInfo
     func lockfile(path: String) throws -> LockfileInfo
+    /// A notebook merged cell by cell, without writing it.
+    func notebook(path: String, outputs: NotebookOutputs) throws -> NotebookInfo
     func unusual(path: String) throws -> UnusualInfo
     func commitDiff(commit: String, path: String) throws -> [CommitDiffLine]
     /// Where Explain stands: files explained or waiting, and whether a
@@ -26,6 +28,9 @@ extension OverviewSource {
     /// Nothing asked, nobody watching: previews and tests that do not
     /// look at Explain.
     func explanations() throws -> ExplainOverview { ExplainOverview(watching: false, files: []) }
+
+    /// No notebook: previews and tests that do not look at one.
+    func notebook(path: String, outputs: NotebookOutputs) throws -> NotebookInfo { throw CancellationError() }
 }
 
 extension RepositoryOverview: OverviewSource {}

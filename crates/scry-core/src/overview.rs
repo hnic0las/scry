@@ -19,6 +19,7 @@ use crate::conflict;
 use crate::git::{Git, GitError};
 use crate::lockfile::{self, PackageChange};
 use crate::merge_graph::{self, MergeGraph};
+use crate::notebook::{self, NotebookMerge};
 use crate::operation::{self, Operation, OperationKind};
 use crate::pbxproj::{self, ProjectReview};
 use crate::rebase_plan::{self, Action, Plan};
@@ -91,6 +92,10 @@ pub enum Special {
     /// A lockfile (`package-lock.json`, `Podfile.lock`…): take a side, then
     /// let the package manager write it again.
     Lockfile,
+    /// `.ipynb`: merged cell by cell, which settles outputs, execution
+    /// counts and metadata. No longer special once the conflicts left are
+    /// in its cells' sources, in the form the merge editor can resolve.
+    Notebook,
     /// `.gitattributes` tells git not to merge it (`-merge`, `binary`):
     /// git left ours without markers. Take one version, as for a binary.
     NotMerged,
@@ -299,6 +304,12 @@ pub enum OverviewCommand {
     TakeLockfile { path: String, version: Version },
     /// Keeps both sides' lines of a `go.sum`.
     MergeLockfileLines { path: String },
+    /// Writes a notebook merged cell by cell: a valid notebook, or one with
+    /// markers only in the sources both sides changed.
+    MergeNotebook {
+        path: String,
+        outputs: notebook::Outputs,
+    },
     /// Writes a `Package.resolved` merged package by package, with one
     /// pick per package both sides changed.
     ResolvePackages { path: String, picks: Vec<Version> },
@@ -319,6 +330,7 @@ impl OverviewCommand {
             | OverviewCommand::ResolveCatalog { path, .. }
             | OverviewCommand::TakeLockfile { path, .. }
             | OverviewCommand::MergeLockfileLines { path }
+            | OverviewCommand::MergeNotebook { path, .. }
             | OverviewCommand::ResolvePackages { path, .. }
             | OverviewCommand::MarkResolved { path } => Some(path),
             OverviewCommand::StageResolved
@@ -670,6 +682,11 @@ impl Overview {
                 write_atomically(&self.root.join(&path), &merged).map_err(OverviewError::Io)?;
                 Ok(vec![OverviewEvent::Written { path }])
             }
+            OverviewCommand::MergeNotebook { path, outputs } => {
+                let merge = self.notebook(git, &path, outputs)?;
+                write_atomically(&self.root.join(&path), &merge.text).map_err(OverviewError::Io)?;
+                Ok(vec![OverviewEvent::Written { path }])
+            }
             OverviewCommand::ResolvePackages { path, picks } => {
                 let merge = self.packages(git, &path)?;
                 write_atomically(
@@ -908,6 +925,22 @@ impl Overview {
         .map_err(OverviewError::Invalid)
     }
 
+    /// A notebook's three versions merged cell by cell, with the labels
+    /// the file's markers have.
+    pub fn notebook(
+        &self,
+        git: &dyn Git,
+        path: &str,
+        outputs: notebook::Outputs,
+    ) -> Result<NotebookMerge, OverviewError> {
+        if !notebook::is_notebook(path) {
+            return Err(OverviewError::NotThatKind(path.to_string()));
+        }
+        let written = std::fs::read_to_string(self.root.join(path)).unwrap_or_default();
+        session::merge_notebook(git, &self.root.join(path), path, &written, outputs)
+            .map_err(OverviewError::Invalid)
+    }
+
     /// What each side changed in a lockfile, and how to write it again.
     pub fn lockfile(&self, git: &dyn Git, path: &str) -> Result<LockfileReview, OverviewError> {
         let Some(format) = lockfile::Format::of(path) else {
@@ -1054,6 +1087,8 @@ impl Overview {
             Some(Special::PackageResolved)
         } else if lockfile::Format::of(path).is_some() {
             Some(Special::Lockfile)
+        } else if notebook::is_notebook(path) {
+            Some(Special::Notebook)
         } else {
             None
         };
@@ -1063,6 +1098,10 @@ impl Overview {
             let count = conflict::conflicts(&segments).count();
             view.conflicts = Some(count);
             view.openable = true;
+            if view.special == Some(Special::Notebook) && count > 0 && notebook::editable(&segments)
+            {
+                view.special = None;
+            }
             if count == 0 {
                 let merge = attributes.map_or("", |found| found.merge.as_str());
                 if left_as_ours(git, path, merge, text.as_bytes())? {
@@ -1343,6 +1382,9 @@ fn kind(path: &str) -> String {
     }
     if let Some(format) = lockfile::Format::of(path) {
         return format!("{} lockfile", format.tool());
+    }
+    if notebook::is_notebook(path) {
+        return String::from("Jupyter notebook");
     }
     match Language::from_path(Path::new(path)) {
         Some(language) => language.name().to_string(),

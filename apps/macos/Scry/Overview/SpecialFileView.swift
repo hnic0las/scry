@@ -127,6 +127,28 @@ struct SpecialFileView: View {
             if let note = viewModel.folderNote {
                 NoteBanner(text: note, symbol: "folder", color: Theme.Interaction.accent)
             }
+        case .notebook:
+            VStack(alignment: .leading, spacing: 16) {
+                if !viewModel.notebookSettled.isEmpty {
+                    NotebookRows(title: "Settled without asking", rows: viewModel.notebookSettled)
+                }
+                if viewModel.choosesOutputs {
+                    HStack(spacing: 10) {
+                        Text("Where both sides ran a cell, keep the outputs of")
+                            .font(Metrics.callout)
+                        Picker("Outputs to keep", selection: $viewModel.outputs) {
+                            Text(viewModel.oursLabel).tag(NotebookOutputs.ours)
+                            Text(viewModel.theirsLabel).tag(NotebookOutputs.theirs)
+                            Text("Neither").tag(NotebookOutputs.clear)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                }
+                if !viewModel.notebookLeft.isEmpty {
+                    NotebookRows(title: "Left for the merge editor", rows: viewModel.notebookLeft)
+                }
+            }
         }
     }
 
@@ -208,6 +230,11 @@ struct SpecialFileView: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(Shortcut.confirmSheet)
             }
+        case .notebook:
+            Button(viewModel.mergeNotebookTitle) { viewModel.mergeNotebook() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(Shortcut.confirmSheet)
+                .disabled(!viewModel.canMergeNotebook)
         case .unusual:
             Button("Mark Resolved") { viewModel.markResolved() }
                 .buttonStyle(.borderedProminent)
@@ -231,6 +258,7 @@ extension SpecialKind {
         case .lockfile: "lock.doc"
         case .notMerged: "doc.on.doc"
         case .unusual: "questionmark.folder"
+        case .notebook: "text.book.closed"
         }
     }
 
@@ -245,6 +273,7 @@ extension SpecialKind {
         case .lockfile: "Take a side, then write it again"
         case .notMerged: "Take one version"
         case .unusual: "Settle it in the folder, then mark it resolved"
+        case .notebook: "Merge it cell by cell"
         }
     }
 }
@@ -550,6 +579,46 @@ struct NoteBanner: View {
     }
 }
 
+/// What merging a notebook settled, or the cells it leaves: a titled list.
+struct NotebookRows: View {
+    let title: String
+    let rows: [SpecialFileViewModel.NotebookRow]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(Metrics.callout.weight(.semibold))
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(rows) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: row.symbol)
+                            .foregroundStyle(Theme.Surfaces.textSecondary)
+                            .frame(width: 20)
+                        Text(row.text)
+                            .font(Metrics.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let code = row.code {
+                            Text(code)
+                                .font(Metrics.code)
+                                .foregroundStyle(Theme.Surfaces.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    if row.id != rows.last?.id {
+                        Divider()
+                    }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).fill(Theme.Surfaces.chrome))
+        }
+    }
+}
+
 /// The command that writes a lockfile again, to copy into a terminal.
 struct CommandBox: View {
     let command: String
@@ -760,6 +829,17 @@ struct SpecialSamples: OverviewSource {
         )
     }
 
+    func notebook(path: String, outputs: NotebookOutputs) throws -> NotebookInfo {
+        NotebookInfo(
+            oursLabel: "feature/sync-v2 · current branch", theirsLabel: "main · being merged", cells: 42,
+            conflicts: [
+                NotebookCellInfo(cell: 7, kind: "code", preview: "df = pd.read_csv(\"data/visits.csv\", sep=\";\")"),
+                NotebookCellInfo(cell: 19, kind: "markdown", preview: "## Results by region"),
+            ],
+            outputs: 23, cleared: 3, sources: 1, metadata: 2, keptBoth: 1, keptChanged: 0
+        )
+    }
+
     func lockfile(path: String) throws -> LockfileInfo {
         LockfileInfo(
             oursLabel: "feature/sync-v2 · current branch", theirsLabel: "main · being merged",
@@ -831,6 +911,10 @@ struct SpecialSamples: OverviewSource {
     let viewModel = SpecialSamples.viewModel("ios/Atlas.xcworkspace/xcshareddata/swiftpm/Package.resolved", .packageResolved)
     viewModel.choose(.theirs, for: 0)
     return SpecialFileView(viewModel: viewModel) {}
+}
+
+#Preview("Notebook") {
+    SpecialFileView(viewModel: SpecialSamples.viewModel("analysis/visits.ipynb", .notebook)) {}
 }
 
 #Preview("Lockfile") {

@@ -125,6 +125,53 @@ struct SpecialFileViewModelTests {
         #expect(source.actions == [.resolvePackages(path: "Sources/X", picks: [.theirs])])
     }
 
+    /// A notebook says what merging it cell by cell settles and which
+    /// cells it leaves; merging writes it with the outputs chosen, then
+    /// the merge editor opens on the cells left, or the sheet closes when
+    /// there are none.
+    @Test func notebookIsMergedThenItsCellsGoToTheEditor() async {
+        let source = FakeOverview(files: [])
+        var (closed, edited) = (0, [String]())
+        let open = { (state: ConflictState) in
+            let viewModel = SpecialFileViewModel(
+                file: file("study.ipynb", state, special: .notebook), source: source,
+                done: { closed += 1 }, openInEditor: { edited.append($0.path) }
+            )
+            await viewModel.idle()
+            return viewModel
+        }
+        let viewModel = await open(.unresolved)
+
+        #expect(viewModel.subtitle == "Jupyter notebook")
+        #expect(viewModel.explanation == "Merged cell by cell, 1 cell is left: both sides changed its source. The merge editor opens on it.")
+        #expect(viewModel.notebookSettled.map(\.text) == [
+            "5 cells both sides ran, with the same source: outputs kept from main",
+            "1 cell with outputs cleared: the source comes from both sides, run it again",
+            "1 metadata value both sides changed: kept from main",
+        ])
+        #expect(viewModel.notebookLeft.map(\.text) == ["Cell 4 · code"])
+        #expect(viewModel.notebookLeft.first?.code == "df = load()")
+        #expect(viewModel.choosesOutputs)
+        #expect(viewModel.mergeNotebookTitle == "Merge the Notebook")
+        viewModel.outputs = .theirs
+        #expect(viewModel.notebookSettled.first?.text.contains("outputs kept from feature") == true)
+        viewModel.mergeNotebook()
+        await viewModel.idle()
+        #expect(source.actions == [.mergeNotebook(path: "study.ipynb", outputs: .theirs)])
+        #expect(edited == ["study.ipynb"])
+        #expect(closed == 0)
+
+        // Nothing left: the sheet closes. A resolved notebook warns first.
+        source.notebookInfo.conflicts = []
+        let resolved = await open(.resolved)
+        #expect(resolved.explanation == "This notebook has no conflict left: merging it again replaces what the file holds. Merged cell by cell, nothing is left to choose: the notebook opens in Jupyter again.")
+        #expect(resolved.mergeNotebookTitle == "Merge Again")
+        resolved.mergeNotebook()
+        await resolved.idle()
+        #expect(edited == ["study.ipynb"])
+        #expect(closed == 1)
+    }
+
     /// A lockfile is never edited by hand: taking a side keeps the sheet
     /// open on the command to run; a conflicted manifest is named first,
     /// and go.sum can keep both sides' lines.

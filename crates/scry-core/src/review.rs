@@ -118,7 +118,9 @@ pub fn opened(
     path: &str,
     (ours, theirs): (&str, &str),
 ) -> Result<MergeSession, LoadError> {
-    if let Ok(Some(session)) = open(git, root, path, ours, theirs)
+    // A notebook is not written from git's line merge: nothing to lay it over.
+    if !crate::notebook::is_notebook(path)
+        && let Ok(Some(session)) = open(git, root, path, ours, theirs)
         && session.unreviewed() + session.reviewed().len() > 0
     {
         return Ok(session);
