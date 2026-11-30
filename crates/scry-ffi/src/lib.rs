@@ -52,8 +52,8 @@ pub use changes::{
 pub use cli_command::{CliCommandState, cli_command_state, install_cli_command};
 pub use file_blame::{BlameCommitInfo, BlameLines, BlameProgress, FileBlame, blame_age};
 pub use history::{
-    FileHistory, HistoryHeader, HistoryList, HistoryPin, HistoryPoint, HistoryPointKind,
-    PointCounts,
+    CommitDetails, FileHistory, HistoryHeader, HistoryList, HistoryPin, HistoryPoint,
+    HistoryPointKind, PointCounts,
 };
 pub use line_explain::{LineExplanation, LineExplanations};
 

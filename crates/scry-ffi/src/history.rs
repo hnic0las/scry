@@ -10,7 +10,7 @@ use scry_core::history::{self, Order, Pin, Point, PointKind};
 use scry_core::overview;
 
 use crate::ScryError;
-use crate::changes::{ChangeSet, ChangesHeader};
+use crate::changes::{ChangeSet, ChangesFile, ChangesHeader, listed_file};
 
 /// What the history is of.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -84,6 +84,22 @@ pub struct PointCounts {
     pub removed: Option<u32>,
     /// Nothing differs, or the point is the pin.
     pub same: bool,
+}
+
+/// The commit of a point, for the inspector.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CommitDetails {
+    pub id: String,
+    pub subject: String,
+    /// The message after its subject; empty without one.
+    pub body: String,
+    pub author: String,
+    /// When the commit was written, in seconds since 1970.
+    pub time: i64,
+    /// Its parents' short ids, the first one first.
+    pub parents: Vec<String>,
+    /// The files it changed, against its first parent.
+    pub files: Vec<ChangesFile>,
 }
 
 /// A pin, with the commit it names when it names one.
@@ -256,6 +272,36 @@ impl FileHistory {
                 history_from: None,
             },
         ))
+    }
+
+    /// The commit of the point `index`, with its whole message and the
+    /// files it changed; `None` for a point that is not a commit.
+    pub fn commit_details(&self, index: u32) -> Result<Option<CommitDetails>, ScryError> {
+        let (point, _, _) = self.asked(index, None)?;
+        if point.kind != PointKind::Commit {
+            return Ok(None);
+        }
+        let Some(commit) = history::commit(&self.git, &point.id)? else {
+            return Ok(None);
+        };
+        let files = history::commit_files(&self.git, &self.root, &commit)?;
+        Ok(Some(CommitDetails {
+            files: files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| listed_file(index, file))
+                .collect(),
+            parents: commit
+                .parents
+                .iter()
+                .map(|parent| parent.get(..7).unwrap_or(parent).to_string())
+                .collect(),
+            id: commit.id,
+            subject: commit.subject,
+            body: commit.body,
+            author: commit.author,
+            time: commit.time,
+        }))
     }
 
     /// What differs between the point `index` and `pin`, for the list.
@@ -433,6 +479,7 @@ fn labels(point: &Point, pin: Option<&Pinned>, order: Order) -> (String, String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changes::ChangeState;
     use std::fs;
     use std::process::Command;
 
@@ -450,6 +497,53 @@ mod tests {
             .args(args)
             .status();
         assert!(status.unwrap().success(), "git {args:?}");
+    }
+
+    /// The inspector gets a point's commit with its message, its parent
+    /// and every file it changed; a point that is not a commit has none.
+    #[test]
+    fn a_point_gives_its_commit_for_the_inspector() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet", "--initial-branch=main"]);
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "Start"]);
+        fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "Add two\n\nAnd a file."]);
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let path = root.display().to_string();
+        let history = FileHistory::open(path, String::from("a.txt"), None).unwrap();
+        let list = history.start().unwrap();
+        assert_eq!(history.commit_details(0).unwrap(), None);
+        let commit = history.commit_details(1).unwrap().unwrap();
+        assert_eq!(commit.id, list.points[1].id);
+        assert_eq!(
+            (commit.subject.as_str(), commit.body.as_str()),
+            ("Add two", "And a file.")
+        );
+        assert_eq!(commit.author, "Scry Test");
+        assert_eq!(commit.time, list.points[1].time);
+        assert_eq!(commit.parents, [list.points[2].short_id.clone()]);
+        let files: Vec<_> = commit
+            .files
+            .iter()
+            .map(|file| (file.index, file.path.as_str(), file.state, file.added))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (0, "a.txt", ChangeState::Modified, Some(1)),
+                (1, "b.txt", ChangeState::Added, Some(1)),
+            ]
+        );
+        let first = history.commit_details(2).unwrap().unwrap();
+        assert!(first.parents.is_empty() && first.body.is_empty());
+        assert_eq!(first.files.len(), 1);
+        assert!(history.commit_details(9).is_err());
     }
 
     /// The window gets the points of a file, the file at each one as a

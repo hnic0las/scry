@@ -261,6 +261,78 @@ pub fn parse_log(text: &str, head: &str) -> Vec<Point> {
         .collect()
 }
 
+/// A commit as the inspector shows it beside a history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    /// Its parents, the first one first; none for a first commit.
+    pub parents: Vec<String>,
+    pub author: String,
+    /// When it was written, in seconds since 1970.
+    pub time: i64,
+    pub subject: String,
+    /// The message after its subject, without the blank lines around it.
+    pub body: String,
+}
+
+/// The commit `id`, with its whole message.
+pub fn commit(git: &dyn Git, id: &str) -> Result<Option<Commit>, GitError> {
+    let output = git.run(&[
+        "log",
+        "-1",
+        "--no-color",
+        "--format=%H%x1f%P%x1f%an%x1f%at%x1f%s%x1f%b",
+        "--end-of-options",
+        id,
+    ])?;
+    Ok(parse_commit(&output))
+}
+
+/// The output of `git log -1` as `commit` asks for it.
+pub fn parse_commit(text: &str) -> Option<Commit> {
+    let mut fields = text.splitn(6, FIELD);
+    let id = fields.next()?.trim_start().to_string();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let parents = fields
+        .next()?
+        .split(' ')
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_string)
+        .collect();
+    let author = fields.next()?.to_string();
+    let time = fields.next()?.parse().ok()?;
+    let subject = fields.next()?.to_string();
+    let body = fields.next()?.trim().to_string();
+    Some(Commit {
+        id,
+        parents,
+        author,
+        time,
+        subject,
+        body,
+    })
+}
+
+/// The files `commit` changed, against its first parent, or against
+/// nothing for a first commit: what "Show the Whole Commit" lists.
+pub fn commit_files(
+    git: &dyn Git,
+    root: &Path,
+    commit: &Commit,
+) -> Result<Vec<ChangedFile>, GitError> {
+    let old = match commit.parents.first() {
+        Some(parent) => parent.clone(),
+        None => empty_tree(git)?,
+    };
+    let comparison = Comparison::Commits {
+        old,
+        new: commit.id.clone(),
+    };
+    diff::changed_files(git, root, &comparison, &[])
+}
+
 /// The empty tree's id, to compare a first commit with.
 fn empty_tree(git: &dyn Git) -> Result<String, GitError> {
     let tree = git.run_with_input(&["hash-object", "-t", "tree", "--stdin"], b"")?;
@@ -564,6 +636,33 @@ mod tests {
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].path, "");
         assert_eq!(points[0].short_id(), "aaa");
+    }
+
+    #[test]
+    fn a_commit_is_read_with_its_whole_message() {
+        let text =
+            "abc123\u{1f}d1 d2\u{1f}Alex\u{1f}17\u{1f}Subject\u{1f}Body \u{1f} one\n\ntwo\n\n";
+        let commit = parse_commit(text).unwrap();
+        assert_eq!(commit.id, "abc123");
+        assert_eq!(commit.parents, ["d1", "d2"]);
+        assert_eq!((commit.author.as_str(), commit.time), ("Alex", 17));
+        assert_eq!(commit.subject, "Subject");
+        // The body is the rest, whatever it holds.
+        assert_eq!(commit.body, "Body \u{1f} one\n\ntwo");
+        assert_eq!(
+            parse_commit("abc\u{1f}\u{1f}A\u{1f}1\u{1f}s\u{1f}")
+                .unwrap()
+                .parents
+                .len(),
+            0
+        );
+        assert_eq!(parse_commit("xyz\u{1f}\u{1f}A\u{1f}1\u{1f}s\u{1f}"), None);
+        assert_eq!(parse_commit("\u{1f}\u{1f}A\u{1f}1\u{1f}s\u{1f}"), None);
+        assert_eq!(
+            parse_commit("abc\u{1f}\u{1f}A\u{1f}soon\u{1f}s\u{1f}"),
+            None
+        );
+        assert_eq!(parse_commit("abc\u{1f}\u{1f}A\u{1f}1\u{1f}s"), None);
     }
 
     /// Found by fuzzing: a record whose id is not a commit's (here with a

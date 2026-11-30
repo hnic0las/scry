@@ -16,6 +16,14 @@ protocol HistorySource: Sendable {
     func changes(index: UInt32, pin: HistoryPin?) throws -> ChangesSource
     /// What differs between the point `index` and `pin`.
     func pinnedCounts(index: UInt32, pin: HistoryPin) throws -> PointCounts
+    /// The commit of the point `index` with its message and its files;
+    /// `nil` off a commit.
+    func commitDetails(index: UInt32) throws -> CommitDetails?
+}
+
+extension HistorySource {
+    /// A source with no commit to describe.
+    func commitDetails(index: UInt32) throws -> CommitDetails? { nil }
 }
 
 extension FileHistory: HistorySource {
@@ -56,6 +64,9 @@ final class HistoryViewModel {
     private(set) var pin: HistoryPin?
     /// The file at the selected point.
     private(set) var file: ChangesViewModel?
+    /// The selected point's commit, for the inspector; `nil` off a commit
+    /// and until it is read.
+    private(set) var commit: CommitDetails?
     /// What differs between each point and the pin, by the point's place.
     private(set) var pinnedCounts: [UInt32: PointCounts] = [:]
 
@@ -70,8 +81,9 @@ final class HistoryViewModel {
     @ObservationIgnored private let source: HistorySource
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let now: () -> Date
-    /// Opens the whole commit of a point.
-    @ObservationIgnored private let showCommit: (HistoryPoint) -> Void
+    /// Opens the whole commit of a point, on the file at a path when one
+    /// is given.
+    @ObservationIgnored private let showCommit: (HistoryPoint, String?) -> Void
     /// Back to the changed files.
     @ObservationIgnored private let leave: () -> Void
     /// The latest point asked: a slower, older answer is dropped.
@@ -83,7 +95,7 @@ final class HistoryViewModel {
         source: HistorySource,
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
-        showCommit: @escaping (HistoryPoint) -> Void = { _ in },
+        showCommit: @escaping (HistoryPoint, String?) -> Void = { _, _ in },
         leave: @escaping () -> Void = {},
         blame: BlameSwitch = BlameSwitch(),
         inspector: InspectorSwitch? = nil,
@@ -242,6 +254,7 @@ final class HistoryViewModel {
     func select(_ point: HistoryPoint?) async {
         request += 1
         let asked = request
+        if point.map({ $0.kind != .commit || $0.id != commit?.id }) ?? true { commit = nil }
         selected = point
         guard let point else {
             file = nil
@@ -250,16 +263,25 @@ final class HistoryViewModel {
         let source = source
         let pin = activePin
         let empty = emptyMessage(for: point)
+        // The commit is read beside the file, for the inspector: one that
+        // cannot be read leaves the inspector to the file.
+        let known = commit
+        let details = Task.detached {
+            point.kind == .commit ? known ?? (try? source.commitDetails(index: point.index)) : nil
+        }
         do {
             let changes = try await Task.detached { try source.changes(index: point.index, pin: pin) }.value
             let file = fileModel(changes, empty: empty)
             await file.load()
+            let commit = await details.value
             guard request == asked else { return }
             self.file = file
+            self.commit = commit
             error = nil
         } catch {
             guard request == asked else { return }
             file = nil
+            commit = nil
             self.error = error.message
         }
     }
@@ -417,7 +439,65 @@ final class HistoryViewModel {
 
     func showWholeCommit(_ point: HistoryPoint) {
         guard point.kind == .commit else { return }
-        showCommit(point)
+        showCommit(point, nil)
+    }
+
+    /// The Changes window for the selected commit, on one of its files.
+    func showWholeCommit(on file: ChangesFile) {
+        guard let selected, selected.kind == .commit else { return }
+        showCommit(selected, file.path)
+    }
+
+    // MARK: The commit inspector
+
+    /// Who, when and which commit, under the message.
+    var commitFacts: [ChangesViewModel.Fact] {
+        guard let commit else { return [] }
+        let author = !header.me.isEmpty && commit.author == header.me ? "You" : commit.author
+        let date = Date(timeIntervalSince1970: TimeInterval(commit.time))
+        let ago = ExplainBlock.relative(UInt64(max(commit.time, 0)) * 1000, now: now())
+        var facts = [
+            ChangesViewModel.Fact(title: "Author", value: author, help: commit.author),
+            ChangesViewModel.Fact(
+                title: "Date", value: "\(date.formatted(date: .abbreviated, time: .shortened)) · \(ago)",
+                help: date.formatted(date: .complete, time: .complete)
+            ),
+            ChangesViewModel.Fact(title: "Commit", value: String(commit.id.prefix(10)), help: commit.id),
+        ]
+        if !commit.parents.isEmpty {
+            facts.append(ChangesViewModel.Fact(
+                title: commit.parents.count == 1 ? "Parent" : "Parents", value: commit.parents.joined(separator: "  ")
+            ))
+        }
+        return facts
+    }
+
+    /// A commit's body with the lines of each paragraph joined: a message
+    /// is wrapped at 72 columns, the inspector at its own width. Lines of
+    /// a list, of a trailer ("Fixes: #3") or indented stay on their own.
+    nonisolated static func paragraphs(_ body: String) -> String {
+        var lines: [String] = []
+        for line in body.components(separatedBy: "\n") {
+            let own = line.isEmpty || line.first?.isWhitespace == true
+                || ["- ", "* ", "+ ", "> "].contains { line.hasPrefix($0) }
+                || line.range(of: #"^(\d+[.)] |[A-Za-z-]+: )"#, options: .regularExpression) != nil
+            if own || lines.isEmpty || lines[lines.count - 1].isEmpty {
+                lines.append(line)
+            } else {
+                lines[lines.count - 1] += " " + line
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// The file of the commit the history is showing: the point's path.
+    func isCurrent(_ file: ChangesFile) -> Bool { file.path == selected?.path }
+
+    /// Under "Show the Whole Commit": "Opens its three files as a change."
+    var wholeCommitSentence: String {
+        let count = commit?.files.count ?? 0
+        let files = count == 1 ? "its file" : "its \(count) files"
+        return "Opens \(files) as a change. Back (\(Shortcut.goBack.keys)) returns to this history."
     }
 
     // MARK: Shortcut hints

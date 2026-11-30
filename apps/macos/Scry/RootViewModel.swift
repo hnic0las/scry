@@ -267,7 +267,9 @@ final class RootViewModel {
         OpenRepository.path = root.isEmpty ? nil : root
     }
 
-    private func changesViewModel(_ source: ChangesSource, queue: ChangesViewModel.Queue? = nil) -> ChangesViewModel {
+    private func changesViewModel(
+        _ source: ChangesSource, queue: ChangesViewModel.Queue? = nil, startAt: String? = nil
+    ) -> ChangesViewModel {
         let header = source.header()
         let root = header.root
         return ChangesViewModel(
@@ -290,7 +292,8 @@ final class RootViewModel {
                 Task {
                     await self?.openHistory(root: root, path: file.path, from: header.historyFrom, at: commit.id)
                 }
-            }
+            },
+            startAt: startAt
         )
     }
 
@@ -334,8 +337,8 @@ final class RootViewModel {
         let root = source.header().root
         let history = HistoryViewModel(
             source: source,
-            showCommit: { [weak self] point in
-                Task { await self?.openCommit(root: root, commit: point.id) }
+            showCommit: { [weak self] point, file in
+                Task { await self?.openCommit(root: root, commit: point.id, file: file) }
             },
             leave: { [weak self] in self?.leaveHistory(root: root) },
             blame: blame,
@@ -349,10 +352,10 @@ final class RootViewModel {
     }
 
     /// Shows one whole commit against its parent: a new place.
-    func openCommit(root: String, commit: String) async {
+    func openCommit(root: String, commit: String, file: String? = nil) async {
         do {
             let source = try await Task.detached { try ChangeSet.openCommit(path: root, commit: commit) }.value
-            open(commit: source)
+            open(commit: source, file: file)
             openError = nil
         } catch {
             openError = error.message
@@ -360,8 +363,8 @@ final class RootViewModel {
     }
 
     /// Shows the commit read from `source`.
-    func open(commit source: ChangesSource) {
-        go(to: .changes(changesViewModel(source)))
+    func open(commit source: ChangesSource, file: String? = nil) {
+        go(to: .changes(changesViewModel(source, startAt: file)))
     }
 
     /// A new place after the one on screen: those that Forward led to

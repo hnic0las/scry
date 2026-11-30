@@ -309,8 +309,10 @@ final class ChangesViewModel {
         openHistory: ((ChangesFile) -> Void)? = nil,
         blame: BlameSwitch = BlameSwitch(),
         inspector: InspectorSwitch? = nil,
-        openBlamed: ((BlameCommitInfo, ChangesFile) -> Void)? = nil
+        openBlamed: ((BlameCommitInfo, ChangesFile) -> Void)? = nil,
+        startAt: String? = nil
     ) {
+        self.startAt = startAt
         inspectorSwitch = inspector ?? InspectorSwitch(defaults: defaults)
         self.openHistory = openHistory
         blameSwitch = blame
@@ -328,6 +330,10 @@ final class ChangesViewModel {
         listMode = defaults.string(forKey: Self.listModeKey).flatMap(ListMode.init) ?? .folders
     }
 
+    /// The file to show first, by its path, when the change was opened
+    /// on one.
+    @ObservationIgnored private var startAt: String?
+
     // MARK: The list
 
     /// Reads the files, again when called again, and keeps the selected
@@ -344,7 +350,9 @@ final class ChangesViewModel {
             }
             loadingFiles = false
             // Read again, the file stays on the block it was on.
-            await select(kept ?? listed.first, at: kept == nil ? 0 : currentChange)
+            let asked = startAt.flatMap { path in files.first { $0.path == path } }
+            startAt = nil
+            await select(kept ?? asked ?? listed.first, at: kept == nil ? 0 : currentChange)
         } catch {
             loadingFiles = false
             listError = error.message

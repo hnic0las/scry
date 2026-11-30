@@ -40,6 +40,15 @@ final class FakeHistory: HistorySource, @unchecked Sendable {
         total ?? UInt32(points.count { $0.kind == .commit } + older.count)
     }
 
+    /// The commits the inspector can read, by the point's place.
+    var commits: [UInt32: CommitDetails] = [:]
+    private(set) var commitsRead: [UInt32] = []
+
+    func commitDetails(index: UInt32) throws -> CommitDetails? {
+        commitsRead.append(index)
+        return commits[index]
+    }
+
     func changes(index: UInt32, pin: HistoryPin?) throws -> ChangesSource {
         asked.append((index, pin))
         guard let point = points.first(where: { $0.index == index }) else {
@@ -176,6 +185,69 @@ struct HistoryViewModelTests {
         #expect(history.file?.inspectorShown == true)
     }
 
+    /// On a commit the inspector says its message, who, when, its id and
+    /// its parent, and lists its files with the history's own marked; off
+    /// a commit it has nothing of the kind.
+    @Test func theInspectorDescribesThePointsCommit() async {
+        let source = sample()
+        source.commits[1] = CommitDetails(
+            id: "idRetry", subject: "Retry", body: "Uploads could hang.", author: "Alex Martin",
+            time: 1_000, parents: ["id2"],
+            files: [
+                FakeChanges.file(0, "Sources/SyncClient.swift", group: nil),
+                FakeChanges.file(1, "Sources/SyncEngine.swift", group: nil),
+            ]
+        )
+        source.commits[2] = CommitDetails(
+            id: "idRename", subject: "Rename", body: "", author: "Sam Lee", time: 1_000, parents: ["a", "b"], files: []
+        )
+        let history = viewModel(source)
+        await history.load()
+        #expect(history.commit == nil && history.commitFacts.isEmpty)
+        #expect(source.commitsRead.isEmpty)
+
+        await history.older()
+        #expect(history.commit?.body == "Uploads could hang.")
+        let facts = history.commitFacts
+        #expect(facts.map(\.title) == ["Author", "Date", "Commit", "Parent"])
+        #expect(facts[0].value == "You")
+        #expect(facts[1].value.contains(" · "))
+        #expect(facts[2].value == "idRetry" && facts[2].help == "idRetry")
+        #expect(facts[3].value == "id2")
+        #expect(history.commit?.files.map { history.isCurrent($0) } == [false, true])
+        #expect(history.wholeCommitSentence.hasPrefix("Opens its 2 files as a change."))
+
+        // A merge names its parents; an author who is not the user, by name.
+        await history.older()
+        #expect(history.commitFacts.map(\.title) == ["Author", "Date", "Commit", "Parents"])
+        #expect(history.commitFacts[0].value == "Sam Lee")
+        #expect(history.commitFacts[3].value == "a  b")
+
+        // A commit that cannot be read leaves the inspector to the file;
+        // back on what is not committed there is no commit.
+        await history.older()
+        #expect(history.commit == nil && history.file != nil)
+        await history.select(history.points[0])
+        #expect(history.commit == nil)
+
+        // The same commit is not read twice: the mode changes what it is
+        // compared with, not what it is.
+        await history.select(history.points[1])
+        let read = source.commitsRead.count
+        await history.setMode(.againstPin)
+        #expect(source.commitsRead.count == read)
+        #expect(history.commit?.subject == "Retry")
+    }
+
+    /// A message wrapped at 72 columns reads as paragraphs in the
+    /// inspector; lists, trailers and indented lines keep their lines.
+    @Test func aCommitsBodyReadsAsParagraphs() {
+        let body = "Uploads could hang\nfor minutes.\n\n- one\n- two\n  more\n\nFixes: #3\nRefs: #4\n1. first\nthen"
+        #expect(HistoryViewModel.paragraphs(body)
+            == "Uploads could hang for minutes.\n\n- one\n- two\n  more\n\nFixes: #3\nRefs: #4\n1. first then")
+        #expect(HistoryViewModel.paragraphs("") == "")
+    }
+
     /// "Against a pin" pins the newest commit, reads each point against
     /// it and counts what differs; the pin itself has nothing to show.
     @Test func againstAPinComparesEveryPointWithIt() async {
@@ -278,7 +350,7 @@ struct HistoryViewModelTests {
         var shown: [String] = []
         var left = 0
         let history = HistoryViewModel(
-            source: sample(), defaults: .isolated, showCommit: { shown.append($0.id) }, leave: { left += 1 }
+            source: sample(), defaults: .isolated, showCommit: { point, file in shown.append(file.map { "\(point.id) \($0)" } ?? point.id) }, leave: { left += 1 }
         )
         await history.load()
         #expect(!history.canShowWholeCommit)
@@ -288,6 +360,9 @@ struct HistoryViewModelTests {
         #expect(history.canShowWholeCommit)
         history.showWholeCommit()
         #expect(shown == ["idRetry"])
+        // A file of the commit's list opens the whole commit on it.
+        history.showWholeCommit(on: FakeChanges.file(1, "Sources/SyncClient.swift", group: nil))
+        #expect(shown == ["idRetry", "idRetry Sources/SyncClient.swift"])
         history.showChangedFiles()
         #expect(left == 1)
     }

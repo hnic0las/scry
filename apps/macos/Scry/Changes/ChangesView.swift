@@ -69,6 +69,9 @@ struct ChangesFileArea: View {
     let scroll: SideScroll
     /// More buttons at the end of the file's header.
     var trailing: AnyView?
+    /// What the inspector says first in place of the file's facts: the
+    /// commit, in a history.
+    var inspectorLead: AnyView?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -80,7 +83,7 @@ struct ChangesFileArea: View {
                 content
                 if viewModel.showsInspector {
                     Rectangle().fill(Theme.Surfaces.hairline).frame(width: 1)
-                    ChangesInspector(viewModel: viewModel)
+                    ChangesInspector(viewModel: viewModel, lead: inspectorLead)
                         .frame(width: Metrics.inspectorWidth)
                 }
             }

@@ -900,7 +900,6 @@ impl ChangeSet {
 }
 
 fn changed_file(index: usize, listed: &Listed, state: viewed::State) -> ChangesFile {
-    let file = &listed.file;
     ChangesFile {
         content_id: format!("{}>{}", listed.id.old, listed.id.new),
         viewed: match state {
@@ -908,6 +907,16 @@ fn changed_file(index: usize, listed: &Listed, state: viewed::State) -> ChangesF
             viewed::State::Viewed => ViewedState::Viewed,
             viewed::State::ChangedSince => ViewedState::ChangedSince,
         },
+        ..listed_file(index, &listed.file)
+    }
+}
+
+/// A file as a list shows it, outside a change: with no "Viewed" mark
+/// and no content id.
+pub(crate) fn listed_file(index: usize, file: &diff::ChangedFile) -> ChangesFile {
+    ChangesFile {
+        content_id: String::new(),
+        viewed: ViewedState::NotViewed,
         index: index as u32,
         path: file.path.clone(),
         old_path: file.old_path.clone(),

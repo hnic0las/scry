@@ -86,10 +86,12 @@ struct HistoryView: View {
         if let file = viewModel.file {
             ChangesFileArea(
                 viewModel: file, scroll: scroll,
-                trailing: viewModel.canShowWholeCommit
+                // The inspector has the button, with the commit's files.
+                trailing: viewModel.canShowWholeCommit && !(file.showsInspector && viewModel.commit != nil)
                     ? AnyView(Button("Show the Whole Commit") { viewModel.showWholeCommit() }
                         .help("Every file this commit changed"))
-                    : nil
+                    : nil,
+                inspectorLead: viewModel.commit.map { AnyView(CommitSection(viewModel: viewModel, commit: $0)) }
             )
             // Another point is another file to read from its first block.
             .id(ObjectIdentifier(file))
@@ -381,5 +383,86 @@ struct HistoryPointRow: View {
             .padding(.top, 7)
         }
         .frame(width: Self.rail)
+    }
+}
+
+/// "Commit" in the inspector of a history: the whole message, who and
+/// when, the commit's files, and Show the Whole Commit.
+struct CommitSection: View {
+    let viewModel: HistoryViewModel
+    let commit: CommitDetails
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            title("Commit")
+            VStack(alignment: .leading, spacing: 6) {
+                Text(commit.subject.isEmpty ? "(no message)" : commit.subject)
+                    .font(Metrics.headline)
+                    .foregroundStyle(Theme.Surfaces.text)
+                if !commit.body.isEmpty {
+                    Text(HistoryViewModel.paragraphs(commit.body))
+                        .font(Metrics.callout)
+                        .foregroundStyle(Theme.Surfaces.textSecondary)
+                }
+            }
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(card)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(viewModel.commitFacts) { fact in
+                    let isId = fact.title == "Commit"
+                    FactRow(
+                        fact: fact, monospaced: isId || fact.title.hasPrefix("Parent"),
+                        trailing: isId ? AnyView(copy) : nil, lines: fact.title == "Date" ? 2 : 1
+                    )
+                }
+            }
+            title("Files in this commit · \(commit.files.count)")
+                .padding(.top, 6)
+            VStack(spacing: 0) {
+                ForEach(commit.files, id: \.index) { file in
+                    ChangesFileRow(
+                        file: file, selected: viewModel.isCurrent(file), underFolder: true,
+                        select: { viewModel.showWholeCommit(on: file) }
+                    )
+                    .help("\(file.path)\nOpen the whole commit on this file")
+                }
+            }
+            .padding(.vertical, 4)
+            .background(card)
+            Button("Show the Whole Commit") { viewModel.showWholeCommit() }
+            Text(viewModel.wholeCommitSentence)
+                .font(Metrics.caption)
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var card: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .fill(Theme.Surfaces.pane)
+            .stroke(Theme.Surfaces.hairline)
+    }
+
+    private var copy: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(commit.id, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").font(.system(size: 10))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Theme.Surfaces.textSecondary)
+        .help("Copy the commit's ID")
+        .accessibilityLabel("Copy the commit's ID")
+    }
+
+    private func title(_ text: String) -> some View {
+        Text(text)
+            .font(Metrics.captionBold)
+            .foregroundStyle(Theme.Surfaces.textSecondary)
+            .monospacedDigit()
     }
 }

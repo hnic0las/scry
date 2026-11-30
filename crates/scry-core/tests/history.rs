@@ -343,6 +343,47 @@ fn a_whole_commit_is_compared_with_its_parent() {
     assert!(Scope::commit(&git, "no-such").is_err());
 }
 
+/// The inspector's commit: the whole message, the parents, and the
+/// files against the first parent, whatever file the history is of.
+#[test]
+fn a_commit_says_its_message_its_parents_and_its_files() {
+    let repo = Repo::new();
+    repo.commit("src/a.txt", ONE, "Start");
+    repo.write("src/a.txt", TWO);
+    repo.write("docs/b.md", "b\n");
+    repo.git(&["add", "--", "src/a.txt", "docs/b.md"]);
+    let message = "Add a line\n\nThe ninth line was missing.\n\nFixes #3.\n";
+    repo.git(&["commit", "--quiet", "-m", message]);
+    let git = repo.scry_git();
+    let points = repo.points("src/a.txt");
+
+    let commit = history::commit(&git, &points[0].id).unwrap().unwrap();
+    assert_eq!(commit.id, points[0].id);
+    assert_eq!(commit.parents, [points[1].id.clone()]);
+    assert_eq!(commit.author, "Alex Martin");
+    assert_eq!(commit.time, points[0].time);
+    assert_eq!(commit.subject, "Add a line");
+    assert_eq!(commit.body, "The ninth line was missing.\n\nFixes #3.");
+    let files = history::commit_files(&git, &repo.path(), &commit).unwrap();
+    let listed: Vec<String> = files
+        .iter()
+        .map(|file| format!("{} {:?} +{:?}", file.path, file.state, file.added))
+        .collect();
+    assert_eq!(
+        listed,
+        ["docs/b.md Added +Some(1)", "src/a.txt Modified +Some(1)"]
+    );
+
+    // A first commit has no parent and no body: its files are all added.
+    let first = history::commit(&git, &points[1].id).unwrap().unwrap();
+    assert!(first.parents.is_empty());
+    assert_eq!(first.body, "");
+    let files = history::commit_files(&git, &repo.path(), &first).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].state, FileState::Added);
+    assert!(history::commit(&git, "no-such").is_err());
+}
+
 /// Far apart in the history, the file under its old name and under its
 /// new one are no longer alike: against a pin they are still one file,
 /// compared by content, not one deleted and one added.

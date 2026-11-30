@@ -143,13 +143,15 @@ struct SelectionBar: View {
 /// hand whole and the others folded.
 struct ChangesInspector: View {
     let viewModel: ChangesViewModel
+    /// In place of the file's facts: the commit, in a history.
+    var lead: AnyView?
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if !viewModel.inspectorIsAboutLines {
-                        FileFactsSection(viewModel: viewModel)
+                        if let lead { lead } else { FileFactsSection(viewModel: viewModel) }
                         ChangeRowsSection(viewModel: viewModel)
                     }
                     if viewModel.inspectorIsAboutLines, let selection = viewModel.selection,
@@ -277,21 +279,39 @@ struct FileFactsSection: View {
                 .font(Metrics.captionBold)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
             ForEach(viewModel.fileFacts) { fact in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(fact.title)
-                        .foregroundStyle(Theme.Surfaces.textSecondary)
-                        .frame(width: 84, alignment: .leading)
-                    Text(fact.value)
-                        .foregroundStyle(Theme.Surfaces.text)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 0)
-                }
-                .font(Metrics.callout)
-                .help(fact.help ?? "")
+                FactRow(fact: fact)
             }
         }
+    }
+}
+
+/// A fact of the inspector: its name, then its value on one line.
+struct FactRow: View {
+    let fact: ChangesViewModel.Fact
+    /// The value is an id: in the code's font.
+    var monospaced = false
+    /// What follows the value: a Copy button.
+    var trailing: AnyView?
+    /// How many lines the value may take.
+    var lines = 1
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(fact.title)
+                .foregroundStyle(Theme.Surfaces.textSecondary)
+                .frame(width: 84, alignment: .leading)
+            Text(fact.value)
+                .font(monospaced ? .system(size: 11, design: .monospaced) : Metrics.callout)
+                .foregroundStyle(Theme.Surfaces.text)
+                .monospacedDigit()
+                .lineLimit(lines)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: lines > 1)
+            if let trailing { trailing }
+            Spacer(minLength: 0)
+        }
+        .font(Metrics.callout)
+        .help(fact.help ?? "")
     }
 }
 
