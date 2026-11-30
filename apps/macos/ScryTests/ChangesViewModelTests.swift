@@ -202,6 +202,49 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         threads[at].resolved = resolved
     }
 
+    /// The opinions and plans asked about comments, and their asks:
+    /// the comment, then whether a plan.
+    var advised = ReviewAdvice(available: true, watching: true, items: [])
+    private(set) var adviceAsks: [(subject: String, plan: Bool)] = []
+
+    func advice() -> ReviewAdvice { advised }
+
+    private func change(_ subject: String, plan: Bool, _ state: AdviceState?) {
+        var item = advised.items.first { $0.subject == subject }
+            ?? CommentAdvice(subject: subject, opinion: nil, plan: nil)
+        if plan { item.plan = state } else { item.opinion = state }
+        advised.items.removeAll { $0.subject == subject }
+        if item.opinion != nil || item.plan != nil { advised.items.append(item) }
+    }
+
+    func askAdvice(subject: String, plan: Bool) throws -> String {
+        if let refusal { throw refusal }
+        adviceAsks.append((subject, plan))
+        let earlier = advised.items.first { $0.subject == subject }.flatMap { plan ? $0.plan : $0.opinion }
+        change(subject, plan: plan, AdviceState(askedAt: askTime, answer: earlier?.answer))
+        return "\(plan ? "P" : "O")\(adviceAsks.count)"
+    }
+
+    func cancelAdvice(subject: String, plan: Bool) throws {
+        let earlier = advised.items.first { $0.subject == subject }.flatMap { plan ? $0.plan : $0.opinion }
+        change(subject, plan: plan, earlier?.answer.map { AdviceState(askedAt: nil, answer: $0) })
+    }
+
+    func forgetAdvice(subject: String, plan: Bool) throws {
+        change(subject, plan: plan, nil)
+    }
+
+    /// The agent answers the ask about `subject`.
+    func answerAdvice(
+        _ subject: String, plan: Bool, text: String, verdict: AdviceVerdict? = nil,
+        standing: PlanStanding? = nil, failed: Bool = false
+    ) {
+        change(subject, plan: plan, AdviceState(askedAt: nil, answer: AdviceAnswer(
+            byName: "Claude Code", at: askTime + 1000, text: text, failed: failed, verdict: verdict,
+            standing: standing
+        )))
+    }
+
     /// Where the agent's review stands, and what was asked of it.
     var review = AgentReview(
         available: true, watching: true, askedAt: nil, askedRange: nil, answer: nil, findings: []

@@ -34,6 +34,7 @@ use scry_core::words;
 
 uniffi::setup_scaffolding!();
 
+mod advice;
 mod agent;
 mod agent_review;
 mod branch_review;
@@ -43,6 +44,9 @@ mod file_blame;
 mod history;
 mod line_explain;
 mod pull_request;
+pub use advice::{
+    AdviceAnswer, AdviceState, AdviceVerdict, CommentAdvice, PlanStanding, ReviewAdvice,
+};
 pub use agent::{
     AgentSetup, AgentSetupState, agent_setup, allow_plugin_tools, install_plugin,
     remove_old_server, uninstall_plugin,

@@ -220,12 +220,17 @@ fn an_agent_connects_and_lists_the_tools() {
             "suggest",
             "review",
             "review_file",
-            "findings"
+            "findings",
+            "comment",
+            "opinion",
+            "plan"
         ]
     );
     for tool in tools.as_array().unwrap() {
-        let read_only = !["resolve", "explain", "suggest", "findings"]
-            .contains(&tool["name"].as_str().unwrap());
+        let read_only = ![
+            "resolve", "explain", "suggest", "findings", "opinion", "plan",
+        ]
+        .contains(&tool["name"].as_str().unwrap());
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{tool}");
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
     }
@@ -1707,4 +1712,247 @@ fn a_review_asked_in_scry_is_read_and_answered() {
     assert!(kept.starts_with("Kept why you could not review"), "{kept}");
     let answer = store.answer("main...feature").unwrap();
     assert!(answer.failed && answer.findings.is_empty());
+}
+
+/// An opinion and a plan asked about a comment in Scry: `comment` shows
+/// the comment, its replies and the code; `opinion` answers once; `plan`
+/// keeps the plan, then where it stands.
+#[test]
+fn a_comment_asked_about_in_scry_gets_an_opinion_then_a_plan() {
+    use scry_core::advice::{AdviceAsk, AdviceStore, InPull, Kind, PlanState, Said, Verdict};
+    use scry_core::comments::Side;
+    use scry_core::git::Git;
+
+    let repo = Repo::new();
+    repo.commit(&[("Sources/a.swift", BASE)]);
+    repo.ok(&["switch", "--quiet", "-c", "feature"]);
+    repo.commit(&[("Sources/a.swift", THEIRS)]);
+    let git = repo.cli(&repo.path());
+    let sha = |name: &str| git.run(&["rev-parse", name]).unwrap().trim().to_string();
+    let store = AdviceStore::new(&repo.path().join(".git"));
+    let asked = |kind: Kind, id: &str, at: u64| AdviceAsk {
+        id: id.to_string(),
+        kind,
+        subject: String::from("PRRT_1"),
+        path: String::from("Sources/a.swift"),
+        side: Side::New,
+        first: 2,
+        last: 2,
+        on: vec![String::from("    let x = 3")],
+        outdated: false,
+        said: vec![
+            Said {
+                author: String::from("alex"),
+                mine: false,
+                text: String::from("Why 3? Callers expect 1."),
+            },
+            Said {
+                author: String::from("ann"),
+                mine: true,
+                text: String::from("The spec changed."),
+            },
+        ],
+        excerpt: String::from("     1   func first() {\n>     2 +     let x = 3\n"),
+        branch: String::from("feature"),
+        base: String::from("main"),
+        old: sha("main"),
+        new: sha("feature"),
+        pull: Some(InPull {
+            number: 12,
+            title: String::from("Bump x"),
+            author: String::from("ann"),
+            mine: true,
+        }),
+        at,
+    };
+    store
+        .ask("main...feature", asked(Kind::Opinion, "O1a2b3c4d", 10))
+        .unwrap();
+
+    let mut server = connected(&repo);
+    let shown = text(&mut server, "comment", json!({ "id": "O1a2b3c4d" }));
+    assert!(
+        shown.starts_with(
+            "The user asked in Scry for your opinion on a comment on pull request #12 \"Bump x\", which the user opened (feature into main)"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("It is on Sources/a.swift, line 2. When it was written they read:\n```\n    let x = 3\n```\n"),
+        "{shown}"
+    );
+    assert!(shown.contains(">     2 +     let x = 3\n"), "{shown}");
+    assert!(
+        shown.contains("The comment and 1 reply, oldest first:\n\nalex wrote:\n```\nWhy 3? Callers expect 1.\n```\n\nthe user wrote:\n```\nThe spec changed.\n```\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("opinion(id: \"O1a2b3c4d\", verdict, text)"),
+        "{shown}"
+    );
+    let whole = text(
+        &mut server,
+        "comment",
+        json!({ "id": "O1a2b3c4d", "whole": true }),
+    );
+    assert!(
+        whole.starts_with("Sources/a.swift as feature leaves it against main, every line")
+            && whole.contains("     2 +     let x = 3\n")
+            && whole.contains("    12   }\n"),
+        "{whole}"
+    );
+
+    // What is refused says what to give.
+    for (arguments, why) in [
+        (
+            json!({ "id": "O1a2b3c4d", "text": "It holds, callers were not changed." }),
+            "Missing verdict",
+        ),
+        (
+            json!({ "id": "O1a2b3c4d", "verdict": "yes", "text": "It holds, callers were not changed." }),
+            "is not one of agree, partly, disagree, cannot-tell",
+        ),
+        (
+            json!({ "id": "O1a2b3c4d", "verdict": "agree", "text": "Yes." }),
+            "has 4 characters",
+        ),
+        (
+            json!({ "id": "O00000000", "verdict": "agree", "text": "It holds, callers were not changed." }),
+            "Nobody asked in Scry about a comment as O00000000",
+        ),
+        (
+            json!({ "id": "R1a2b3c4d", "verdict": "agree", "text": "It holds, callers were not changed." }),
+            "is not an ask about a comment",
+        ),
+    ] {
+        let (refused, is_error) = call(&mut server, "opinion", arguments);
+        assert!(is_error && refused.contains(why), "{refused}");
+    }
+    let (refused, is_error) = call(
+        &mut server,
+        "plan",
+        json!({ "id": "O1a2b3c4d", "text": "1. Change the callers of first.", "state": "proposed" }),
+    );
+    assert!(
+        is_error && refused.contains("asks for an opinion, not a plan"),
+        "{refused}"
+    );
+
+    let kept = text(
+        &mut server,
+        "opinion",
+        json!({ "id": "O1a2b3c4d", "verdict": "partly", "text": "The callers do expect 1, in `b.swift:4`; the value itself is right." }),
+    );
+    assert!(kept.starts_with("Kept: Scry shows your opinion"), "{kept}");
+    let answer = store
+        .answer("main...feature", Kind::Opinion, "PRRT_1")
+        .unwrap();
+    assert_eq!(answer.verdict, Some(Verdict::Partly));
+    assert_eq!(answer.by, "claude-code 2.1");
+    assert!(!answer.failed && answer.state.is_none());
+    // Once.
+    let (refused, is_error) = call(
+        &mut server,
+        "opinion",
+        json!({ "id": "O1a2b3c4d", "verdict": "agree", "text": "It holds, callers were not changed." }),
+    );
+    assert!(
+        is_error && refused.contains("already answered"),
+        "{refused}"
+    );
+
+    // The plan, which reads the opinion and says where the folder is.
+    store
+        .ask("main...feature", asked(Kind::Plan, "P1a2b3c4d", 20))
+        .unwrap();
+    let shown = text(&mut server, "comment", json!({ "id": "P1a2b3c4d" }));
+    assert!(
+        shown.starts_with("The user asked in Scry for a plan to fix what is asked by a comment on pull request #12"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("An opinion on this comment was given to the user earlier (it holds in part):\n```\nThe callers do expect 1"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("The working folder is at the commit the comment was read on ("),
+        "{shown}"
+    );
+    repo.ok(&["switch", "--quiet", "main"]);
+    let shown = text(&mut server, "comment", json!({ "id": "P1a2b3c4d" }));
+    assert!(
+        shown.contains("The working folder is on main, at ")
+            && shown.contains("while the comment was read on feature at "),
+        "{shown}"
+    );
+
+    let (refused, is_error) = call(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "state": "approved" }),
+    );
+    assert!(
+        is_error && refused.contains("no plan is kept for this ask yet"),
+        "{refused}"
+    );
+    let (refused, is_error) = call(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "text": "1. Change the callers of first." }),
+    );
+    assert!(is_error && refused.contains("Missing state"), "{refused}");
+    let kept = text(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "text": "1. Change the callers of first.\n2. Run the tests.", "state": "proposed" }),
+    );
+    assert!(kept.starts_with("Kept as proposed"), "{kept}");
+    let plan = store
+        .answer("main...feature", Kind::Plan, "PRRT_1")
+        .unwrap();
+    assert_eq!(plan.state, Some(PlanState::Proposed));
+    // Where it stands changes, the text stays.
+    let kept = text(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "state": "approved" }),
+    );
+    assert!(kept.starts_with("Kept as approved"), "{kept}");
+    let kept = text(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "state": "done" }),
+    );
+    assert!(kept.starts_with("Kept as done"), "{kept}");
+    let plan = store
+        .answer("main...feature", Kind::Plan, "PRRT_1")
+        .unwrap();
+    assert_eq!(plan.state, Some(PlanState::Done));
+    assert_eq!(
+        plan.text,
+        "1. Change the callers of first.\n2. Run the tests."
+    );
+    let (refused, is_error) = call(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "failed": true, "text": "The file is gone." }),
+    );
+    assert!(
+        is_error && refused.contains("A plan is already kept"),
+        "{refused}"
+    );
+
+    // Taken back in Scry: nobody asked.
+    store
+        .forget("main...feature", Kind::Plan, "PRRT_1")
+        .unwrap();
+    let (refused, is_error) = call(
+        &mut server,
+        "plan",
+        json!({ "id": "P1a2b3c4d", "state": "done" }),
+    );
+    assert!(
+        is_error && refused.starts_with("Nobody asked in Scry"),
+        "{refused}"
+    );
 }

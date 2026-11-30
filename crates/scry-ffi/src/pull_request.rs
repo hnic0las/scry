@@ -281,6 +281,7 @@ pub(crate) fn open_with(
         host: remote.host,
         head_id: page.head_id,
         mine: !page.viewer.is_empty() && page.listed.author == page.viewer,
+        author: page.listed.author,
         viewer: page.viewer,
         threads: page.threads,
     });
@@ -923,6 +924,135 @@ mod tests {
         // Posted, the drafts are gone; the one done stays.
         assert!(all.review_drafts().is_empty());
         assert_eq!(all.review_comments().len(), 1);
+    }
+
+    /// An opinion asked about a thread carries the thread, its lines in
+    /// the whole change and the change around them; a plan about a
+    /// private comment, the comment; answers are read back per comment.
+    #[test]
+    fn the_agent_is_asked_about_a_thread_and_a_private_comment() {
+        use crate::advice::{AdviceVerdict, PlanStanding};
+        use scry_core::advice::{Advice, AdviceStore, Kind, PlanState, Verdict};
+
+        let (dir, host) = repositories();
+        let mine = dir.path().join("mine").display().to_string();
+        let review = open_with(&host, &mine, 7).unwrap();
+        // Asked from the first commit, where the thread's line is not.
+        let first = review.changes(BranchRange::Commit { at: 0 });
+        first.files().unwrap();
+        assert!(first.advice().available);
+        assert!(first.advice().items.is_empty());
+
+        let opinion = first.ask_advice(String::from("T1"), false).unwrap();
+        assert!(opinion.starts_with('O'), "{opinion}");
+        let store = AdviceStore::new(&dir.path().join("mine").join(".git"));
+        let (key, ask, answer) = store.find(&opinion).unwrap();
+        assert_eq!(answer, None);
+        assert_eq!(
+            (ask.path.as_str(), ask.first, ask.last),
+            ("greet.txt", 3, 3)
+        );
+        assert_eq!(ask.on, ["name"]);
+        assert!(!ask.outdated);
+        assert!(ask.excerpt.contains(">     3 + name\n"), "{}", ask.excerpt);
+        assert_eq!(
+            (ask.branch.as_str(), ask.base.as_str()),
+            ("feature/greet", "main")
+        );
+        let pull = ask.pull.clone().unwrap();
+        assert_eq!(
+            (pull.number, pull.author.as_str(), pull.mine),
+            (7, "sam", false)
+        );
+        assert_eq!(ask.said.len(), 1);
+        assert_eq!(
+            (ask.said[0].author.as_str(), ask.said[0].text.as_str()),
+            ("alex", "Whose name?")
+        );
+
+        // A thread whose lines the change no longer holds.
+        let outdated = first.ask_advice(String::from("T2"), false).unwrap();
+        let (_, ask, _) = store.find(&outdated).unwrap();
+        assert!(ask.outdated && ask.excerpt.is_empty());
+
+        // A private comment.
+        let comment = first
+            .add_comment(0, false, 2, 2, String::from("Dear who?"))
+            .unwrap();
+        let plan = first.ask_advice(comment.clone(), true).unwrap();
+        assert!(plan.starts_with('P'), "{plan}");
+        let (_, ask, _) = store.find(&plan).unwrap();
+        assert!(ask.said[0].mine && ask.said[0].text == "Dear who?");
+        assert_eq!(
+            (ask.first, ask.on.as_slice()),
+            (2, [String::from("dear")].as_slice())
+        );
+        assert!(first.ask_advice(String::from("nothing"), false).is_err());
+
+        let waiting = first.advice();
+        let of = |subject: &str| {
+            waiting
+                .items
+                .iter()
+                .find(|item| item.subject == subject)
+                .unwrap()
+                .clone()
+        };
+        assert!(of("T1").opinion.unwrap().asked_at.is_some() && of("T1").plan.is_none());
+        assert!(of(&comment).plan.unwrap().asked_at.is_some());
+
+        let give = |kind: Kind, subject: &str, id: &str, verdict, state| {
+            store
+                .give(
+                    &key,
+                    kind,
+                    subject,
+                    Advice {
+                        id: id.to_string(),
+                        by: String::from("claude-code 2.1.332"),
+                        at: 5,
+                        text: String::from("Checked."),
+                        failed: false,
+                        verdict,
+                        state,
+                    },
+                )
+                .unwrap();
+        };
+        give(Kind::Opinion, "T1", &opinion, Some(Verdict::Disagree), None);
+        give(Kind::Plan, &comment, &plan, None, Some(PlanState::Approved));
+        // Read from any range of the review.
+        let all = review.changes(BranchRange::All);
+        let read = all.advice();
+        let given = |subject: &str, plan: bool| {
+            let item = read
+                .items
+                .iter()
+                .find(|item| item.subject == subject)
+                .unwrap();
+            let state = if plan {
+                item.plan.clone()
+            } else {
+                item.opinion.clone()
+            }
+            .unwrap();
+            assert_eq!(state.asked_at, None);
+            state.answer.unwrap()
+        };
+        assert_eq!(given("T1", false).verdict, Some(AdviceVerdict::Disagree));
+        assert_eq!(given("T1", false).by_name, "Claude Code");
+        assert_eq!(given(&comment, true).standing, Some(PlanStanding::Approved));
+
+        // Taken back while waiting, the ask is gone; forgotten, so is
+        // the answer.
+        all.cancel_advice(String::from("T2"), false).unwrap();
+        assert!(store.find(&outdated).is_none());
+        all.forget_advice(String::from("T1"), false).unwrap();
+        assert!(!all.advice().items.iter().any(|item| item.subject == "T1"));
+        // A comment deleted takes what was asked about it.
+        all.delete_comment(comment.clone()).unwrap();
+        assert!(all.advice().items.is_empty());
+        assert!(store.find(&plan).is_none());
     }
 
     #[test]

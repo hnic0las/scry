@@ -3,12 +3,14 @@
 //! and the few methods a server offering tools answers. Moving to an SDK
 //! later replaces this module only; the tools stay plain functions.
 
+use scry_core::advice::{PlanState, Verdict};
 use scry_core::agent_review;
 use scry_core::git::GitCli;
 use serde_json::{Value, json};
 
 use scry_core::resolution::CandidateKind;
 
+use crate::advice;
 use crate::branch_review::{self, Proposed};
 use crate::tools::{self, Resolution, Resolve, Tools};
 
@@ -23,7 +25,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 /// What the server tells the agent about itself when it connects.
-const INSTRUCTIONS: &str = "Scry's view of the merge, rebase, cherry-pick or revert in progress in this repository: start with overview, then conflicts(path), then conflict(path, id), and resolve(path, id, ...) to write a conflict's resolution with a reason. When git scry wait prints \"Scry asks: explain <path> <id>\", read that conflict and answer with explain(path, id, text), or explain(path, id, text, failed: true) saying why you could not. When the id starts with L, the ask is about lines the user selected in Scry's Changes window, with or without an operation in progress: read them with lines(path, id) and answer with explain the same way. When it prints \"Scry asks: resolve <path> <id>\", read that conflict and propose a resolution with suggest(path, id, pick or text, reason): nothing is written, the user accepts it in Scry or not; or suggest(path, id, reason, failed: true) saying why you could not. When it prints \"Scry asks: review <branches> <id>\" (an id starting with R), the user asked for a review of a range of a branch, with or without an operation in progress: read it with review(id), each file's change with review_file(id, path), and answer once with findings(id, findings); each finding is a proposal the user keeps or dismisses in Scry, and nothing is posted. Conflict ids come from the content: they survive other conflicts being resolved. Prefer picking a candidate to writing text. Never stage, commit or continue the operation: the user reviews each resolution in Scry first.";
+const INSTRUCTIONS: &str = "Scry's view of the merge, rebase, cherry-pick or revert in progress in this repository: start with overview, then conflicts(path), then conflict(path, id), and resolve(path, id, ...) to write a conflict's resolution with a reason. When git scry wait prints \"Scry asks: explain <path> <id>\", read that conflict and answer with explain(path, id, text), or explain(path, id, text, failed: true) saying why you could not. When the id starts with L, the ask is about lines the user selected in Scry's Changes window, with or without an operation in progress: read them with lines(path, id) and answer with explain the same way. When it prints \"Scry asks: resolve <path> <id>\", read that conflict and propose a resolution with suggest(path, id, pick or text, reason): nothing is written, the user accepts it in Scry or not; or suggest(path, id, reason, failed: true) saying why you could not. When it prints \"Scry asks: review <branches> <id>\" (an id starting with R), the user asked for a review of a range of a branch, with or without an operation in progress: read it with review(id), each file's change with review_file(id, path), and answer once with findings(id, findings); each finding is a proposal the user keeps or dismisses in Scry, and nothing is posted. When it prints \"Scry asks: opinion <branches> <id>\" (an id starting with O), the user asked what you think of a comment of a review: read it with comment(id) and answer once with opinion(id, verdict, text), for the user alone. When it prints \"Scry asks: plan <branches> <id>\" (an id starting with P), the user asked for a plan to fix what a comment asks: read it with comment(id), show the plan to the user in the session, and keep it and where it stands with plan(id, text, state); change no file before the user approved. Conflict ids come from the content: they survive other conflicts being resolved. Prefer picking a candidate to writing text. Never stage, commit or continue the operation: the user reviews each resolution in Scry first.";
 
 /// The candidates `resolve` can pick, as their ids.
 fn picks() -> Vec<&'static str> {
@@ -149,11 +151,31 @@ impl Server {
                 let by = self.client.as_deref().unwrap_or("an MCP client");
                 self.tools.findings(&id, proposed, &summary, failed, by)
             }),
+            "comment" => text(&arguments, "id").and_then(|id| {
+                let whole = flag(&arguments, "whole")?;
+                self.tools.comment(&id, whole)
+            }),
+            "opinion" => text(&arguments, "id").and_then(|id| {
+                let failed = flag(&arguments, "failed")?;
+                let verdict = optional(&arguments, "verdict")?;
+                let said = text(&arguments, "text")?;
+                let by = self.client.as_deref().unwrap_or("an MCP client");
+                self.tools
+                    .opinion(&id, verdict.as_deref(), &said, failed, by)
+            }),
+            "plan" => text(&arguments, "id").and_then(|id| {
+                let failed = flag(&arguments, "failed")?;
+                let state = optional(&arguments, "state")?;
+                let said = optional(&arguments, "text")?;
+                let by = self.client.as_deref().unwrap_or("an MCP client");
+                self.tools
+                    .plan(&id, said.as_deref(), state.as_deref(), failed, by)
+            }),
             _ => {
                 return Err((
                     INVALID_PARAMS,
                     format!(
-                        "Unknown tool {name}: the tools are overview, conflicts, conflict, lines, resolve, explain, suggest, review, review_file and findings"
+                        "Unknown tool {name}: the tools are overview, conflicts, conflict, lines, resolve, explain, suggest, review, review_file, findings, comment, opinion and plan"
                     ),
                 ));
             }
@@ -195,6 +217,16 @@ fn definitions() -> Value {
     let review_id = json!({
         "type": "string",
         "description": "The ask's id, as git scry wait printed it (R1a2b3c4d).",
+    });
+    let advice_id = json!({
+        "type": "string",
+        "description": "The ask's id, as git scry wait printed it (O1a2b3c4d for an opinion, P1a2b3c4d for a plan).",
+    });
+    let kept = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
     });
     json!([
         {
@@ -488,6 +520,80 @@ fn definitions() -> Value {
                 "openWorldHint": false,
             },
         },
+        {
+            "name": "comment",
+            "title": "A comment asked about in Scry",
+            "description": "What the user asked about a comment of a review, in Scry (git scry wait prints \"Scry asks: opinion <branches> <id>\" or \"Scry asks: plan <branches> <id>\"): the comment and its replies, the pull request or branch they are in, the lines they are on with the change around them, and what to answer with. Works with no merge in progress.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": advice_id,
+                    "whole": {
+                        "type": "boolean",
+                        "description": "true for every line of the commented file as the change leaves it, changes marked, instead of the ask.",
+                    },
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "opinion",
+            "title": "Answer an ask for an opinion",
+            "description": "Answers, once, what the user asked in Scry about a comment (an id starting with O): whether the remark holds and whether what it asks for is right. Scry shows it beside the comment, to the user alone: nothing is posted and no file is written.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": advice_id,
+                    "verdict": {
+                        "type": "string",
+                        "enum": Verdict::WORDS,
+                        "description": "agree: the remark holds and what it asks for is right; partly: part of it holds, or the problem is real and the fix asked for is not the right one; disagree: it does not hold; cannot-tell: the code does not tell. Required unless failed.",
+                    },
+                    "text": {
+                        "type": "string",
+                        "maxLength": advice::OPINION_LENGTH.end(),
+                        "description": "For the user, in Markdown, 2 to 6 plain sentences: what you checked in the code, what holds and what does not, and what you would do. Name files and lines. With failed, why you could not say.",
+                    },
+                    "failed": {
+                        "type": "boolean",
+                        "description": "true when you could not form an opinion at all (the ask could not be read), with text saying why. Not for a remark you cannot settle from the code: that is the verdict cannot-tell.",
+                    },
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false,
+            },
+            "annotations": kept,
+        },
+        {
+            "name": "plan",
+            "title": "Keep a plan and where it stands",
+            "description": "Keeps the plan the user asked for in Scry about a comment (an id starting with P), and where it stands: proposed when you show it to the user in the session, approved or dropped once they decided, done once it is carried out. Scry shows the plan and its state beside the comment. Called again, it changes the state, and the text when one is given. It writes no file of the repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": advice_id,
+                    "text": {
+                        "type": "string",
+                        "maxLength": advice::PLAN_LENGTH.end(),
+                        "description": "The plan as the user approves it, in Markdown: what to change, in which files, in what order, and how to check it. Required the first time; later it replaces the text kept. With failed, why there is no plan.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": PlanState::WORDS,
+                        "description": "Where the plan stands. Required unless failed.",
+                    },
+                    "failed": {
+                        "type": "boolean",
+                        "description": "true when you could not write a plan (the ask could not be read), with text saying why.",
+                    },
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+            "annotations": kept,
+        },
     ])
 }
 
@@ -753,6 +859,25 @@ fn text(arguments: &Value, name: &str) -> Result<String, String> {
     match arguments.get(name).and_then(Value::as_str) {
         Some(value) if !value.is_empty() => Ok(value.to_string()),
         _ => Err(format!("Missing {name}: a string is required.")),
+    }
+}
+
+/// A string that may be left out.
+fn optional(arguments: &Value, name: &str) -> Result<Option<String>, String> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
+        Some(Value::String(_)) => Ok(None),
+        Some(other) => Err(format!("{name} must be a string, not {other}.")),
+    }
+}
+
+/// A switch that is off when left out.
+fn flag(arguments: &Value, name: &str) -> Result<bool, String> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(other) => Err(format!("{name} must be true or false, not {other}.")),
     }
 }
 

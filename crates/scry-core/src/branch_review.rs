@@ -249,6 +249,8 @@ pub struct Pull {
     /// approves their own pull request.
     pub viewer: String,
     pub mine: bool,
+    /// Who opened it.
+    pub author: String,
     /// The threads written on its lines, as last read from GitHub.
     pub threads: Vec<Thread>,
 }

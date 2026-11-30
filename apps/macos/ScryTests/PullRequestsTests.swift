@@ -331,6 +331,101 @@ struct PullRequestsTests {
         #expect(viewModel.reviewItems.map(\.id) == ["T1"])
     }
 
+    private final class Ticks: @unchecked Sendable {
+        var seconds: TimeInterval = 1_000
+    }
+
+    /// Ask Claude on a thread: its opinion waits, comes with a verdict,
+    /// and stays while it is asked again; then a plan, which waits for
+    /// the user in their session and says where it stands.
+    @Test func anOpinionThenAPlanAreAskedAboutAThread() async {
+        let source = FakeChanges(files: [FakeChanges.file(0, "Sources/Sync/SyncEngine.swift", group: nil)])
+        source.grouped = false
+        source.keepsCommentsHere = true
+        source.diffs[0] = FakeChanges.added(lines: 6, addedAt: [2])
+        source.threads = [thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)]
+        source.askTime = 1_000_000
+        let clock = Ticks()
+        let viewModel = ChangesViewModel(
+            source: source, defaults: .isolated, now: { Date(timeIntervalSince1970: clock.seconds) }
+        )
+        viewModel.pollsExplanations = false
+        await viewModel.load()
+        await viewModel.refreshAdvice()
+        #expect(viewModel.canAskAdvice)
+        #expect(viewModel.adviceShown("T1", plan: false) == nil)
+
+        await viewModel.askOpinion("T1")
+        #expect(source.adviceAsks.map(\.subject) == ["T1"])
+        #expect(viewModel.adviceShown("T1", plan: false) == .waiting(seconds: 0))
+        #expect(viewModel.adviceIsAsked("T1", plan: false) && !viewModel.adviceIsAsked("T1", plan: true))
+        clock.seconds += 42
+        await viewModel.refreshAdvice()
+        #expect(viewModel.adviceShown("T1", plan: false) == .waiting(seconds: 42))
+        // Nobody watching: the ask is queued; watched too long: no answer.
+        source.advised.watching = false
+        await viewModel.refreshAdvice()
+        #expect(viewModel.adviceShown("T1", plan: false) == .noSession)
+        source.advised.watching = true
+        clock.seconds += ChangesViewModel.opinionPatience
+        await viewModel.refreshAdvice()
+        #expect(viewModel.adviceShown("T1", plan: false) == .noAnswer)
+
+        source.answerAdvice("T1", plan: false, text: "It holds in part.", verdict: .partly)
+        await viewModel.refreshAdvice()
+        guard case .answered(let opinion) = viewModel.adviceShown("T1", plan: false) else {
+            Issue.record("no opinion")
+            return
+        }
+        #expect(opinion.verdict == .partly)
+        #expect(AdviceBlock.word(opinion) == "Agrees in part")
+        #expect(AdviceBlock.note(plan: false, standing: nil) == "Only you see it")
+        // Asked again, the last opinion stays under the wait.
+        await viewModel.askOpinion("T1")
+        #expect(viewModel.adviceEarlier("T1", plan: false)?.text == "It holds in part.")
+        await viewModel.cancelAdvice("T1", plan: false)
+        #expect(viewModel.adviceShown("T1", plan: false) == .answered(opinion))
+
+        // The plan.
+        source.askTime = UInt64(clock.seconds * 1000)
+        await viewModel.askPlan("T1")
+        #expect(source.adviceAsks.last?.plan == true)
+        #expect(viewModel.adviceShown("T1", plan: true) == .waiting(seconds: 0))
+        #expect(viewModel.planNote == nil)
+        source.answerAdvice("T1", plan: true, text: "1. Move it.", standing: .proposed)
+        await viewModel.refreshAdvice()
+        guard case .answered(let plan) = viewModel.adviceShown("T1", plan: true) else {
+            Issue.record("no plan")
+            return
+        }
+        #expect(AdviceBlock.word(plan) == "Waits for you")
+        #expect(viewModel.planNote == "A plan waits for you in Claude Code")
+        source.answerAdvice("T1", plan: true, text: "1. Move it.", standing: .done)
+        await viewModel.refreshAdvice()
+        #expect(viewModel.planNote == nil)
+        #expect(AdviceBlock.note(plan: true, standing: .done) == "Carried out in Claude Code.")
+
+        // Removed, each apart.
+        await viewModel.forgetAdvice("T1", plan: true)
+        #expect(viewModel.adviceShown("T1", plan: true) == nil)
+        #expect(viewModel.adviceShown("T1", plan: false) != nil)
+
+        // A refusal shows under the comment it is about.
+        source.refusal = ScryError.Refused(message: "This comment is no longer in the review.")
+        await viewModel.askPlan("T1")
+        #expect(viewModel.adviceError?.subject == "T1")
+        #expect(viewModel.adviceError?.message == "This comment is no longer in the review.")
+
+        // With Explain off in Settings, nothing is asked or shown.
+        let defaults = UserDefaults.isolated
+        defaults.set(false, forKey: InspectorViewModel.explainKey)
+        let quiet = ChangesViewModel(source: source, defaults: defaults)
+        quiet.pollsExplanations = false
+        await quiet.load()
+        await quiet.refreshAdvice()
+        #expect(!quiet.canAskAdvice && quiet.advice.isEmpty)
+    }
+
     /// A resolved thread is one line until it is unfolded, by Show or
     /// by going to it from the inspector.
     @Test func aResolvedThreadIsFoldedUntilAsked() async {

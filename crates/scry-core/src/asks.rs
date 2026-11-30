@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::advice::{self, AdviceStore};
 use crate::agent_review::ReviewStore;
 use crate::git::{Git, GitError};
 use crate::line_asks::LineStore;
@@ -65,6 +66,8 @@ pub struct Watch {
     lines: LineStore,
     /// The reviews of a branch asked of the agent.
     reviews_asked: ReviewStore,
+    /// The opinions and plans asked about comments of a review.
+    advice: AdviceStore,
     seen: Option<Signature>,
     /// The asks already printed, by stop folder, file, kind, conflict and
     /// time: the same ask is printed once, an ask made again is printed
@@ -92,6 +95,7 @@ impl Watch {
             reviews: git_dir.join("scry").join("review"),
             lines: LineStore::new(git_dir),
             reviews_asked: ReviewStore::new(git_dir),
+            advice: AdviceStore::new(git_dir),
             seen: None,
             printed: BTreeSet::new(),
             watchers: watchers(git_dir),
@@ -125,7 +129,11 @@ impl Watch {
         // Whether asks were made in `folder`; `None` for the stops'.
         let any_ask = |folder: Option<&Path>| {
             signature.iter().any(|(file, _, _)| {
-                let apart = [self.lines.folder(), self.reviews_asked.folder()];
+                let apart = [
+                    self.lines.folder(),
+                    self.reviews_asked.folder(),
+                    self.advice.folder(),
+                ];
                 let here = match folder {
                     Some(folder) => file.parent() == Some(folder),
                     None => !file.parent().is_some_and(|parent| apart.contains(&parent)),
@@ -167,6 +175,23 @@ impl Watch {
                         (folder.clone(), OpenAsk { path: review, ask })
                     }),
             );
+        }
+        if any_ask(Some(self.advice.folder())) {
+            // An opinion or a plan on a comment: its file is the
+            // review's two branches, its id starts with O or P.
+            let folder = self.advice.folder().to_path_buf();
+            open.extend(self.advice.open_asks().into_iter().map(|(review, ask)| {
+                let ask = Ask {
+                    conflict: ask.id,
+                    kind: match ask.kind {
+                        advice::Kind::Opinion => AskKind::Opinion,
+                        advice::Kind::Plan => AskKind::Plan,
+                    },
+                    at: ask.at,
+                    edited: None,
+                };
+                (folder.clone(), OpenAsk { path: review, ask })
+            }));
         }
         if any_ask(Some(self.lines.folder())) {
             // Lines of the Changes window: an Explain like the others,
@@ -293,6 +318,7 @@ impl Watch {
             .chain([
                 self.lines.folder().to_path_buf(),
                 self.reviews_asked.folder().to_path_buf(),
+                self.advice.folder().to_path_buf(),
             ])
             .filter_map(|folder| fs::read_dir(folder).ok())
             .flatten()
@@ -691,6 +717,82 @@ mod tests {
             )
             .unwrap();
         assert!(Watch::new(&git_dir).poll(&git).unwrap().is_empty());
+    }
+
+    /// An opinion and a plan asked about a comment are printed with the
+    /// review's two branches and their id, and no longer once answered.
+    #[test]
+    fn what_is_asked_about_a_comment_is_printed() {
+        use crate::advice::{Advice, AdviceAsk, AdviceStore, Kind, Said, Verdict};
+        let repo = tempfile::tempdir().unwrap();
+        let git = crate::git::GitCli::new(repo.path().to_path_buf());
+        git.run(&["init", "--quiet"]).unwrap();
+        let git_dir = git_dir(&git).unwrap();
+        let store = AdviceStore::new(&git_dir);
+        let mut watch = Watch::new(&git_dir);
+        assert!(watch.poll(&git).unwrap().is_empty());
+
+        let ask = |kind: Kind, id: &str, at: u64| AdviceAsk {
+            id: id.to_string(),
+            kind,
+            subject: String::from("PRRT_1"),
+            path: String::from("src/a.rs"),
+            side: crate::comments::Side::New,
+            first: 1,
+            last: 1,
+            on: vec![String::from("let a = 1;")],
+            outdated: false,
+            said: vec![Said {
+                author: String::from("alex"),
+                mine: false,
+                text: String::from("Not here."),
+            }],
+            excerpt: String::new(),
+            branch: String::from("feature/topic"),
+            base: String::from("main"),
+            old: String::from("aaa"),
+            new: String::from("bbb"),
+            pull: None,
+            at,
+        };
+        let opinion = ask(Kind::Opinion, "O1a2b3c4d", 10);
+        store.ask("main...feature/topic", opinion.clone()).unwrap();
+        store
+            .ask("main...feature/topic", ask(Kind::Plan, "P1a2b3c4d", 20))
+            .unwrap();
+        let lines: Vec<String> = watch.poll(&git).unwrap().iter().map(line).collect();
+        assert_eq!(
+            lines,
+            [
+                "Scry asks: opinion main...feature/topic O1a2b3c4d",
+                "Scry asks: plan main...feature/topic P1a2b3c4d"
+            ]
+        );
+        assert!(watch.poll(&git).unwrap().is_empty());
+
+        store
+            .give(
+                "main...feature/topic",
+                Kind::Opinion,
+                "PRRT_1",
+                Advice {
+                    id: opinion.id.clone(),
+                    by: String::from("claude-code 2.1.332"),
+                    at: 30,
+                    text: String::from("It holds."),
+                    failed: false,
+                    verdict: Some(Verdict::Agree),
+                    state: None,
+                },
+            )
+            .unwrap();
+        let lines: Vec<String> = Watch::new(&git_dir)
+            .poll(&git)
+            .unwrap()
+            .iter()
+            .map(line)
+            .collect();
+        assert_eq!(lines, ["Scry asks: plan main...feature/topic P1a2b3c4d"]);
     }
 
     /// With two sessions watching, an ask is returned to one of them;

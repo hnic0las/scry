@@ -67,6 +67,10 @@ pub enum AskKind {
     /// ([`crate::agent_review`]), never with a stop, and here only so
     /// `git scry wait` prints it as the others.
     Review,
+    /// An opinion on a comment of a review, and a plan to fix what it
+    /// asks: kept apart too ([`crate::advice`]).
+    Opinion,
+    Plan,
 }
 
 impl AskKind {
@@ -76,6 +80,8 @@ impl AskKind {
             AskKind::Explain => "explain",
             AskKind::Resolve => "resolve",
             AskKind::Review => "review",
+            AskKind::Opinion => "opinion",
+            AskKind::Plan => "plan",
         }
     }
 
@@ -87,6 +93,8 @@ impl AskKind {
             AskKind::Explain => conflict.to_string(),
             AskKind::Resolve => format!("resolve:{conflict}"),
             AskKind::Review => format!("review:{conflict}"),
+            AskKind::Opinion => format!("opinion:{conflict}"),
+            AskKind::Plan => format!("plan:{conflict}"),
         }
     }
 }

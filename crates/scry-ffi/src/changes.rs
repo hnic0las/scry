@@ -1177,6 +1177,15 @@ impl ChangeSet {
         // dismiss.
         if let Some(reviewed) = self.reviewed() {
             let _ = reviewed.store().unkeep(&reviewed.key(), &id);
+            // What was asked of the agent about it goes with it: an
+            // ask still waiting would be answered for nobody.
+            let advice = scry_core::advice::AdviceStore::new(&reviewed.git_dir);
+            for kind in [
+                scry_core::advice::Kind::Opinion,
+                scry_core::advice::Kind::Plan,
+            ] {
+                let _ = advice.forget(&reviewed.key(), kind, &id);
+            }
         }
         Ok(())
     }

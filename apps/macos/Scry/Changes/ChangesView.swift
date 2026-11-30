@@ -97,7 +97,7 @@ struct ChangesFileArea: View {
             ChangesStatusBar(
                 status: viewModel.status, live: live ?? viewModel.header.live,
                 updatedAt: live == nil ? viewModel.updatedAt : updatedAt,
-                language: viewModel.language, watching: viewModel.watching, reviewing: viewModel.reviewingNote
+                language: viewModel.language, watching: viewModel.watching, reviewing: viewModel.reviewingNote ?? viewModel.planNote
             )
         }
         // Blame is the window's: a file shown again follows it.
@@ -137,6 +137,7 @@ struct ChangesFileArea: View {
             guard viewModel.pollsExplanations, viewModel.canReviewWithAgent else { return }
             while !Task.isCancelled {
                 await viewModel.refreshAgentReview()
+                await viewModel.refreshAdvice()
                 try? await Task.sleep(for: .seconds(1))
             }
         }

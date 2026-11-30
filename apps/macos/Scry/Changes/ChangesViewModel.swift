@@ -74,6 +74,14 @@ protocol ChangesSource: Sendable {
     func replyThread(id: String, text: String) throws
     /// Resolves a thread on GitHub, or opens it again.
     func resolveThread(id: String, resolved: Bool) throws
+    /// Where the opinions and plans asked about comments stand.
+    func advice() -> ReviewAdvice
+    /// Asks the agent about the comment `subject`, a thread's id or a
+    /// private comment's: its opinion, or with `plan` a plan to fix what
+    /// it asks. Gives the ask's id.
+    func askAdvice(subject: String, plan: Bool) throws -> String
+    func cancelAdvice(subject: String, plan: Bool) throws
+    func forgetAdvice(subject: String, plan: Bool) throws
 }
 
 extension ChangesSource {
@@ -136,6 +144,17 @@ extension ChangesSource {
     func resolveThread(id: String, resolved: Bool) throws {
         throw ScryError.Refused(message: "A thread is resolved on a pull request.")
     }
+
+    func advice() -> ReviewAdvice {
+        ReviewAdvice(available: false, watching: false, items: [])
+    }
+
+    func askAdvice(subject: String, plan: Bool) throws -> String {
+        throw ScryError.Refused(message: "The agent is asked about a comment of a branch's review.")
+    }
+
+    func cancelAdvice(subject: String, plan: Bool) throws {}
+    func forgetAdvice(subject: String, plan: Bool) throws {}
 
     func fileFacts(index: UInt32) -> FileFacts {
         FileFacts(oldSize: nil, newSize: nil, lastCommit: nil)
@@ -532,6 +551,16 @@ final class ChangesViewModel {
     private(set) var threadSending: String?
     /// Why the last one was not taken, by thread.
     private(set) var threadError: (thread: String, message: String)?
+
+    /// What was asked of the agent about comments, by thread or comment:
+    /// its opinion, and a plan to fix what the comment asks.
+    private(set) var advice: [String: CommentAdvice] = [:]
+    /// A Claude Code session watches the repository, as last read.
+    private(set) var adviceWatching = false
+    /// When `advice` was read: the waiting time counts from it.
+    private(set) var adviceNow = Date()
+    /// Why the last ask about a comment was not taken, by comment.
+    private(set) var adviceError: (subject: String, message: String)?
 
     init(
         source: ChangesSource,
@@ -1940,6 +1969,127 @@ final class ChangesViewModel {
     /// "12 min ago", from when a comment was written.
     func age(of comment: LineComment) -> String {
         ExplainBlock.relative(comment.edited ?? comment.created, now: now())
+    }
+
+    // MARK: The agent on a comment
+
+    /// How long an opinion waits, with a session watching, before Scry
+    /// says no answer came; a plan waits longer, since the session
+    /// writes it when what it was doing can be paused.
+    static let opinionPatience: TimeInterval = 600
+    static let planPatience: TimeInterval = 1800
+
+    /// What shows under a comment for its opinion, or its plan.
+    enum AdviceShown: Equatable {
+        /// Asked, a session watching.
+        case waiting(seconds: Int)
+        /// Asked, nobody watching: the ask waits for a session.
+        case noSession
+        /// Asked long ago, a session watching, and nothing came.
+        case noAnswer
+        case answered(AdviceAnswer)
+        /// Claude Code could not answer: the problem it met.
+        case failed(AdviceAnswer)
+    }
+
+    /// The agent can be asked about a comment: this is a range of a
+    /// branch's review, with Explain on in Settings.
+    var canAskAdvice: Bool { canReviewWithAgent }
+
+    /// Where the opinion on the comment `subject` stands, or with `plan`
+    /// its plan; `nil` when none was asked.
+    func adviceShown(_ subject: String, plan: Bool) -> AdviceShown? {
+        guard let item = advice[subject], let state = plan ? item.plan : item.opinion else { return nil }
+        if let asked = state.askedAt {
+            guard adviceWatching else { return .noSession }
+            let waited = max(adviceNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
+            let patience = plan ? Self.planPatience : Self.opinionPatience
+            return waited >= patience ? .noAnswer : .waiting(seconds: Int(waited))
+        }
+        guard let answer = state.answer else { return nil }
+        return answer.failed ? .failed(answer) : .answered(answer)
+    }
+
+    /// The last answer, kept under a newer ask while it waits.
+    func adviceEarlier(_ subject: String, plan: Bool) -> AdviceAnswer? {
+        guard let item = advice[subject], let state = plan ? item.plan : item.opinion,
+              state.askedAt != nil, let answer = state.answer, !answer.failed
+        else { return nil }
+        return answer
+    }
+
+    /// An opinion, or a plan, is asked about the comment and not
+    /// answered yet.
+    func adviceIsAsked(_ subject: String, plan: Bool) -> Bool {
+        guard let item = advice[subject] else { return false }
+        return (plan ? item.plan : item.opinion)?.askedAt != nil
+    }
+
+    /// How many plans wait for the user in their Claude Code session.
+    var proposedPlanCount: Int {
+        advice.values.count { $0.plan?.askedAt == nil && $0.plan?.answer?.standing == .proposed }
+    }
+
+    /// "A plan waits for you in Claude Code", for the status bar.
+    var planNote: String? {
+        switch proposedPlanCount {
+        case 0: nil
+        case 1: "A plan waits for you in Claude Code"
+        case let count: "\(count) plans wait for you in Claude Code"
+        }
+    }
+
+    /// Reads where the opinions and plans stand again: the window does
+    /// it every second, since the agent answers from outside.
+    func refreshAdvice() async {
+        guard canAskAdvice else {
+            if !advice.isEmpty { advice = [:] }
+            return
+        }
+        let source = source
+        let read = await Task.detached { source.advice() }.value
+        adviceNow = now()
+        if read.watching != adviceWatching { adviceWatching = read.watching }
+        let items = Dictionary(read.items.map { ($0.subject, $0) }, uniquingKeysWith: { _, last in last })
+        if items != advice { advice = items }
+    }
+
+    /// Ask Opinion, on a thread or a private comment: what the agent
+    /// thinks of the remark, for the user alone.
+    func askOpinion(_ subject: String) async {
+        await changeAdvice(subject) { try self.source.askAdvice(subject: subject, plan: false) }
+    }
+
+    /// Plan Fix: a plan to fix what the comment asks, which the user
+    /// approves in their Claude Code session.
+    func askPlan(_ subject: String) async {
+        await changeAdvice(subject) { try self.source.askAdvice(subject: subject, plan: true) }
+    }
+
+    func cancelAdvice(_ subject: String, plan: Bool) async {
+        await changeAdvice(subject) { try self.source.cancelAdvice(subject: subject, plan: plan) }
+    }
+
+    /// Remove, on an opinion or a plan.
+    func forgetAdvice(_ subject: String, plan: Bool) async {
+        await changeAdvice(subject) { try self.source.forgetAdvice(subject: subject, plan: plan) }
+    }
+
+    private func changeAdvice(_ subject: String, _ action: () throws -> Any) async {
+        guard canAskAdvice else { return }
+        do {
+            _ = try action()
+            adviceError = nil
+        } catch {
+            adviceError = (subject, error.message)
+        }
+        await refreshAdvice()
+    }
+
+    /// Shows opinions and plans given at once, for previews and tests.
+    func showNow(advice: ReviewAdvice) {
+        self.advice = Dictionary(advice.items.map { ($0.subject, $0) }, uniquingKeysWith: { _, last in last })
+        adviceWatching = advice.watching
     }
 
     // MARK: The agent's review

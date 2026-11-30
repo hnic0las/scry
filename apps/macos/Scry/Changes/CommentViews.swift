@@ -191,6 +191,10 @@ struct CommentCard: View {
                         .frame(height: 16)
                         .overlay(Capsule().stroke(Theme.States.needsReview.opacity(0.6)))
                 }
+                Spacer(minLength: 4)
+                // In the header, whose text gives way: in the footer it
+                // would make the card wider than a narrow window.
+                AdviceMenu(viewModel: viewModel, subject: comment.id)
             }
             if placed.outdated, !comment.on.isEmpty {
                 // The text it was written on.
@@ -206,6 +210,7 @@ struct CommentCard: View {
                 .font(.system(size: 13))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            AdviceBlocks(viewModel: viewModel, subject: comment.id)
             HStack(spacing: 12) {
                 Text(placed.outdated
                     ? "The lines changed since. Shown where they were."
@@ -309,6 +314,7 @@ struct ThreadCard: View {
                 if thread.resolved { tag("Resolved", Theme.Surfaces.textSecondary) }
                 if placed.outdated { tag("Outdated", Theme.States.needsReview) }
                 Spacer(minLength: 4)
+                AdviceMenu(viewModel: viewModel, subject: thread.id)
                 if thread.resolved {
                     Button("Fold") { viewModel.toggleFold(thread) }
                         .buttonStyle(.link)
@@ -350,6 +356,7 @@ struct ThreadCard: View {
                     if index > 0 { Rectangle().fill(Theme.Surfaces.hairline).frame(width: 2) }
                 }
             }
+            AdviceBlocks(viewModel: viewModel, subject: thread.id)
             if viewModel.reply?.thread == thread.id {
                 replyField
             }
