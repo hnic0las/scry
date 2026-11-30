@@ -26,6 +26,19 @@ jobs:
       # Every failing test in one run, not only the first package's.
       - run: cargo test --locked --workspace --no-fail-fast
 
+  notebook:
+    # The notebooks Scry writes, validated by Jupyter's own library.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install nbformat
+      - run: cargo build --locked -p git-scry
+      - run: scripts/check-notebook.sh
+
   app:
     # The macOS app: the Swift bindings generated from the core, then the
     # app built and its view models tested, in Debug as developers run it

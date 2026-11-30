@@ -55,7 +55,8 @@ enum Command {
     /// List the conflict regions of a file that contains conflict markers.
     ///
     /// Exits with 0 when the file has no conflict, 1 when it has some,
-    /// and 2 when it cannot be read or parsed.
+    /// and 2 when it cannot be read or parsed. A notebook is merged cell
+    /// by cell first: the conflicts listed are the ones left in its cells.
     Conflicts {
         /// File to inspect.
         file: PathBuf,
@@ -369,6 +370,14 @@ fn list_conflicts(file: &Path) -> ExitCode {
     };
 
     let count = session.conflict_count();
+    if count == 0 && session.shows_notebook() {
+        // The file still holds git's markers until Scry writes it.
+        println!(
+            "{}: no conflict left once merged cell by cell; open it in Scry to write the notebook",
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
     if count == 0 {
         println!("{}: no conflict", file.display());
         return ExitCode::SUCCESS;

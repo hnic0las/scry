@@ -263,9 +263,9 @@ enum Piece {
 
 impl View {
     /// The view of a notebook's `text`, `segments` being its conflicts as
-    /// parsed. `None` when a conflict is elsewhere than in a cell's source,
-    /// or not in the form `editable` tells: the file is then shown as it
-    /// is.
+    /// parsed, if it has any. `None` when a conflict is elsewhere than in a
+    /// cell's source, or not in the form `editable` tells: the file is
+    /// then shown as it is.
     pub fn of(text: &str, segments: &[Segment], marker_size: usize) -> Option<View> {
         if !editable(segments) {
             return None;
@@ -281,9 +281,6 @@ impl View {
                     conflicts.push(conflict);
                 }
             }
-        }
-        if conflicts.is_empty() {
-            return None;
         }
         let root = parse(&json, "the file").ok()?;
         let comment = comment_of(language_name(&root).unwrap_or("python"));

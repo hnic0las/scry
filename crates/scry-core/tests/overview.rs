@@ -2133,3 +2133,110 @@ fn a_notebook_is_merged_cell_by_cell_then_resolved_in_the_editor() {
     assert_eq!(found.state, State::Resolved);
     assert_eq!(found.review, None);
 }
+
+/// A notebook both sides only ran again: git leaves markers through the
+/// counts and outputs, the cell merge leaves none. The editor shows its
+/// code without a conflict, and saving writes the merged notebook.
+#[test]
+fn a_notebook_only_run_again_opens_without_a_conflict() {
+    let repo = stopped_merge(|repo, side| {
+        let text = match side {
+            "base" => notebook(&[
+                ("import pandas as pd\n", 1, "\n"),
+                ("df.describe()", 2, "base\n"),
+            ]),
+            "feature" => notebook(&[
+                ("import pandas as pd\n", 3, "\n"),
+                ("df.describe()", 4, "feature\n"),
+            ]),
+            _ => notebook(&[
+                ("import pandas as pd\n", 5, "\n"),
+                ("df.describe()", 6, "main\n"),
+            ]),
+        };
+        fs::write(repo.path().join("study.ipynb"), text).unwrap();
+        repo.ok(&["add", "--all"]);
+    });
+    let git = repo.cli();
+    let path = repo.path().join("study.ipynb");
+    assert!(fs::read_to_string(&path).unwrap().contains("<<<<<<< "));
+
+    let mut session = scry_core::session::open_file(&git, &path).unwrap();
+    assert!(session.shows_notebook());
+    assert_eq!(session.conflict_count(), 0);
+    session
+        .apply(scry_core::command::Command::Save { overwrite: false })
+        .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["cells"][0]["execution_count"], 5);
+    assert_eq!(saved["cells"][1]["outputs"][0]["text"][0], "main\n");
+    let mut overview = Overview::new(repo.path());
+    assert_eq!(
+        file(&mut overview, &git, "study.ipynb").state,
+        State::Resolved
+    );
+}
+
+/// `git mergetool` passes the three versions as files: the notebook is
+/// merged cell by cell from them, and shown as code under the sides' names.
+#[test]
+fn a_notebook_from_git_mergetool_is_shown_as_code() {
+    let repo = stopped_merge(|repo, side| {
+        let text = match side {
+            "base" => notebook(&[
+                ("import pandas as pd\n", 1, "\n"),
+                ("df.head()", 2, "base\n"),
+            ]),
+            "feature" => notebook(&[
+                ("import pandas as pd\n", 3, "\n"),
+                ("df.head(3)", 4, "feature\n"),
+            ]),
+            _ => notebook(&[
+                ("import pandas as pd\n", 5, "\n"),
+                ("df.head(9)", 6, "main\n"),
+            ]),
+        };
+        fs::write(repo.path().join("study.ipynb"), text).unwrap();
+        repo.ok(&["add", "--all"]);
+    });
+    let git = repo.cli();
+    let folder = repo.path().join("versions");
+    fs::create_dir(&folder).unwrap();
+    let version = |stage: u8, name: &str| {
+        let path = folder.join(name);
+        let shown =
+            scry_core::git::Git::run(&git, &["show", &format!(":{stage}:study.ipynb")]).unwrap();
+        fs::write(&path, shown).unwrap();
+        path
+    };
+    let files = scry_core::session::MergetoolFiles {
+        base: version(1, "base.ipynb"),
+        local: version(2, "local.ipynb"),
+        remote: version(3, "remote.ipynb"),
+        merged: repo.path().join("study.ipynb"),
+    };
+
+    let mut session = scry_core::session::load(&git, &files, "Main", "Feature").unwrap();
+    assert!(session.shows_notebook());
+    assert_eq!(session.conflict_count(), 1);
+    assert_eq!(session.conflict(0).ours.label, "Main");
+    assert_eq!(session.conflict(0).ours.text, "df.head(9)\n");
+    assert_eq!(session.conflict(0).theirs.text, "df.head(3)\n");
+    session
+        .apply(scry_core::command::Command::Choose {
+            conflict: 0,
+            candidate: scry_core::resolution::CandidateKind::Theirs,
+        })
+        .unwrap();
+    session
+        .apply(scry_core::command::Command::Save { overwrite: false })
+        .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&files.merged).unwrap()).unwrap();
+    assert_eq!(
+        saved["cells"][1]["source"],
+        serde_json::json!(["df.head(3)"])
+    );
+    assert_eq!(saved["cells"][0]["execution_count"], 5);
+}

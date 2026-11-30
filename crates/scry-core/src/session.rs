@@ -1548,6 +1548,9 @@ pub fn load(
     let language = Language::from_path(&files.merged);
     let merged = read_text(&files.merged)?;
     let marker_size = conflict::marker_size(git, &files.merged);
+    if let Some(session) = load_notebook(git, files, &merged, marker_size, ours, theirs) {
+        return Ok(session);
+    }
     // Markers git did not write are refused, rather than rebuilt over
     // whatever the user did to the file.
     let segments = match conflict::parse_with_marker_size(&merged, marker_size) {
@@ -1783,8 +1786,9 @@ pub fn open_file(git: &dyn Git, path: &Path) -> Result<MergeSession, LoadError> 
 /// in the notebook's language: as the file has it when its conflicts are
 /// all in its cells' sources, else merged cell by cell from the index
 /// first, since git's own conflicts cut through the JSON. Saving writes
-/// the notebook's file. `None` when it cannot be merged that way, or has
-/// no cell left in conflict: the file is then shown as it is.
+/// the notebook's file. A notebook the cell merge settles whole is shown
+/// without a conflict, and saved as merged. `None` when the file has no
+/// conflict or cannot be merged that way: it is then shown as it is.
 fn open_notebook(
     git: &dyn Git,
     path: &Path,
@@ -1796,10 +1800,10 @@ fn open_notebook(
         return None;
     }
     let segments = conflict::parse_with_marker_size(text, marker_size).ok()?;
+    conflict::conflicts(&segments).next()?;
     let view = match notebook::View::of(text, &segments, marker_size) {
         Some(view) => view,
         None => {
-            conflict::conflicts(&segments).next()?;
             let merged = merge_notebook(
                 git,
                 path,
@@ -1812,21 +1816,68 @@ fn open_notebook(
             notebook::View::of(&merged.text, &segments, marker_size)?
         }
     };
+    notebook_session(view, path, text)
+}
+
+/// `open_notebook` for the files `git mergetool` passed: the three
+/// versions are read from them, and the sides named `ours` and `theirs`.
+fn load_notebook(
+    git: &dyn Git,
+    files: &MergetoolFiles,
+    merged: &str,
+    marker_size: usize,
+    ours: &str,
+    theirs: &str,
+) -> Option<MergeSession> {
+    if !notebook::is_notebook(files.merged.to_str()?) {
+        return None;
+    }
+    let segments = conflict::parse_with_marker_size(merged, marker_size).ok()?;
+    conflict::conflicts(&segments).next()?;
+    let view = match notebook::View::of(merged, &segments, marker_size) {
+        Some(view) => view,
+        None => {
+            // No base: both sides added the file.
+            let base = fs::read_to_string(&files.base).unwrap_or_default();
+            let versions = [
+                base.as_str(),
+                &fs::read_to_string(&files.local).ok()?,
+                &fs::read_to_string(&files.remote).ok()?,
+            ];
+            let cells = merge_cells(
+                git,
+                &files.merged,
+                marker_size,
+                versions,
+                (ours, theirs),
+                notebook::Outputs::default(),
+            )
+            .ok()?;
+            let segments = conflict::parse_with_marker_size(&cells.text, marker_size).ok()?;
+            notebook::View::of(&cells.text, &segments, marker_size)?
+        }
+    };
+    notebook_session(view, &files.merged, merged)
+}
+
+/// The session on a notebook's `view`, saved to `path`, which holds
+/// `on_disk`.
+fn notebook_session(view: notebook::View, path: &Path, on_disk: &str) -> Option<MergeSession> {
     let language = view.language().and_then(|name| {
         Language::from_path(Path::new(&format!("cell.{}", notebook::extension_of(name))))
     });
     let shown = conflict::parse_with_marker_size(view.text(), view.marker_size()).ok()?;
-    let mut session = MergeSession::from_segments(shown, Origin::File, text.to_string(), language)
-        .with_file(path.to_path_buf());
+    let mut session =
+        MergeSession::from_segments(shown, Origin::File, on_disk.to_string(), language)
+            .with_file(path.to_path_buf());
     session.notebook = Some(view);
     Some(session)
 }
 
 /// A notebook's three versions, read from the index, merged cell by cell
-/// (`notebook::merge`), its cells' sources by `git merge-file`. `file` is
-/// the notebook, `in_index` its path as `git` names it where it runs
-/// ("./name" beside the file), and `written` the file's text, whose
-/// markers give the sides' labels.
+/// (`merge_cells`). `file` is the notebook, `in_index` its path as `git`
+/// names it where it runs ("./name" beside the file), and `written` the
+/// file's text, whose markers give the sides' labels.
 pub(crate) fn merge_notebook(
     git: &dyn Git,
     file: &Path,
@@ -1842,7 +1893,6 @@ pub(crate) fn merge_notebook(
             .unwrap_or(default)
             .to_string()
     };
-    let (ours_label, theirs_label) = (label("<", "ours"), label(">", "theirs"));
     let stage = |stage: u8| -> Result<String, String> {
         let output = git
             .output(&["cat-file", "blob", &format!(":{stage}:{in_index}")])
@@ -1853,6 +1903,27 @@ pub(crate) fn merge_notebook(
             _ => String::new(),
         })
     };
+    merge_cells(
+        git,
+        file,
+        size,
+        [&stage(1)?, &stage(2)?, &stage(3)?],
+        (&label("<", "ours"), &label(">", "theirs")),
+        outputs,
+    )
+}
+
+/// A notebook's `versions` (base, ours, theirs) merged cell by cell
+/// (`notebook::merge`), its cells' sources by `git merge-file` with
+/// markers of `size` and the sides' `labels`. `file` is the notebook.
+fn merge_cells(
+    git: &dyn Git,
+    file: &Path,
+    size: usize,
+    versions: [&str; 3],
+    labels: (&str, &str),
+    outputs: notebook::Outputs,
+) -> Result<notebook::NotebookMerge, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
@@ -1872,26 +1943,11 @@ pub(crate) fn merge_notebook(
         ] {
             fs::write(file, text).map_err(|error| error.to_string())?;
         }
-        merge_file(
-            git,
-            &files,
-            &ours_label,
-            &theirs_label,
-            size,
-            Some("--zdiff3"),
-        )
-        .map_err(|error| error.to_string())
+        merge_file(git, &files, labels.0, labels.1, size, Some("--zdiff3"))
+            .map_err(|error| error.to_string())
     };
-    let merged = (|| {
-        notebook::merge(
-            &stage(1)?,
-            &stage(2)?,
-            &stage(3)?,
-            outputs,
-            size,
-            &mut merge_lines,
-        )
-    })();
+    let [base, ours, theirs] = versions;
+    let merged = notebook::merge(base, ours, theirs, outputs, size, &mut merge_lines);
     let _ = fs::remove_dir_all(&folder);
     merged
 }
