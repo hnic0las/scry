@@ -72,6 +72,11 @@ struct ChangesFileArea: View {
     /// What the inspector says first in place of the file's facts: the
     /// commit, in a history.
     var inspectorLead: AnyView?
+    /// Whether what is shown follows the repository, and when it last
+    /// changed by itself, where the file's own change does not say: in a
+    /// history.
+    var live: Bool?
+    var updatedAt: Date?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -88,7 +93,8 @@ struct ChangesFileArea: View {
                 }
             }
             ChangesStatusBar(
-                status: viewModel.status, live: viewModel.header.live, updatedAt: viewModel.updatedAt,
+                status: viewModel.status, live: live ?? viewModel.header.live,
+                updatedAt: live == nil ? viewModel.updatedAt : updatedAt,
                 language: viewModel.language, watching: viewModel.watching
             )
         }

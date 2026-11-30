@@ -337,6 +337,7 @@ final class RootViewModel {
         let root = source.header().root
         let history = HistoryViewModel(
             source: source,
+            watch: { RepositoryWatcher.changes(root: $0.root, gitDir: $0.gitDir) },
             showCommit: { [weak self] point, file in
                 Task { await self?.openCommit(root: root, commit: point.id, file: file) }
             },

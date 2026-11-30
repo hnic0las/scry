@@ -312,9 +312,20 @@ enum Source {
         git: GitCli,
         root: PathBuf,
         /// `None` when the point is the pin: nothing differs.
-        sides: Option<history::Sides>,
+        sides: Mutex<Option<history::Sides>>,
+        /// What the sides are read again from at each list, where what
+        /// is not committed is one of them.
+        moving: Option<Box<Moving>>,
         header: ChangesHeader,
     },
+}
+
+/// A point and what it is compared with, for sides that can move: an
+/// untracked file gets added, a rename gets staged.
+pub(crate) struct Moving {
+    pub point: history::Point,
+    pub pin: Option<history::Pin>,
+    pub order: history::Order,
 }
 
 /// What differs between two versions of one repository, or between the
@@ -591,11 +602,27 @@ impl ChangeSet {
                 diff::folder_files(git, old, new).map_err(diff_error)?
             }
             Source::Point {
-                git, root, sides, ..
-            } => match sides {
-                Some(sides) => history::sides_file(git, root, sides)?.into_iter().collect(),
-                None => Vec::new(),
-            },
+                git,
+                root,
+                sides,
+                moving,
+                ..
+            } => {
+                let mut sides = unpoisoned(sides);
+                if let Some(moving) = moving {
+                    *sides = history::sides(
+                        git,
+                        root,
+                        &moving.point,
+                        moving.pin.as_ref(),
+                        moving.order,
+                    )?;
+                }
+                match &*sides {
+                    Some(sides) => history::sides_file(git, root, sides)?.into_iter().collect(),
+                    None => Vec::new(),
+                }
+            }
         };
         let marks = self.marks();
         let listed: Vec<Listed> = files
@@ -605,6 +632,12 @@ impl ChangeSet {
                     Source::Repository {
                         git, root, scope, ..
                     } => diff::content_id(git, root, &scope.comparison, &file),
+                    Source::Point {
+                        git, root, sides, ..
+                    } => match &*unpoisoned(sides) {
+                        Some(sides) => history::sides_content_id(git, root, sides, &file),
+                        None => diff::ContentId::default(),
+                    },
                     _ => diff::ContentId::default(),
                 };
                 Listed { file, id }
@@ -751,13 +784,15 @@ impl ChangeSet {
         git: GitCli,
         root: PathBuf,
         sides: Option<history::Sides>,
+        moving: Option<Moving>,
         header: ChangesHeader,
     ) -> Arc<ChangeSet> {
         Arc::new(ChangeSet {
             source: Source::Point {
                 git,
                 root,
-                sides,
+                sides: Mutex::new(sides),
+                moving: moving.map(Box::new),
                 header,
             },
             files: Mutex::new(Vec::new()),
@@ -775,16 +810,15 @@ impl ChangeSet {
             Source::Files { git, old, new, .. } => diff::plain_files(git, old, new, marks),
             Source::Folders { git, old, new } => diff::folder_file_diff(git, old, new, file, marks),
             Source::Point {
-                git,
-                root,
-                sides: Some(sides),
-                ..
-            } => history::sides_diff(git, root, sides, file, marks),
-            Source::Point { .. } => {
-                return Err(ScryError::Refused {
-                    message: String::from("This file is no longer in the list."),
-                });
-            }
+                git, root, sides, ..
+            } => match unpoisoned(sides).clone() {
+                Some(sides) => history::sides_diff(git, root, &sides, file, marks),
+                None => {
+                    return Err(ScryError::Refused {
+                        message: String::from("This file is no longer in the list."),
+                    });
+                }
+            },
         }
         .map_err(diff_error)
     }
@@ -808,12 +842,8 @@ impl ChangeSet {
         };
         match &self.source {
             Source::Repository { git, scope, .. } => Some((git, of(&scope.comparison), path)),
-            Source::Point {
-                git,
-                sides: Some(sides),
-                ..
-            } => match sides {
-                history::Sides::Compared { comparison, .. } => Some((git, of(comparison), path)),
+            Source::Point { git, sides, .. } => match unpoisoned(sides).clone()? {
+                history::Sides::Compared { comparison, .. } => Some((git, of(&comparison), path)),
                 history::Sides::Blobs {
                     new: None,
                     new_path,
@@ -897,6 +927,14 @@ impl ChangeSet {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// A lock on a value that is replaced whole: a panic elsewhere leaves it
+/// usable.
+fn unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn changed_file(index: usize, listed: &Listed, state: viewed::State) -> ChangesFile {

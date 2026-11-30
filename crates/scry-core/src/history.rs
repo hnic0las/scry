@@ -548,6 +548,38 @@ pub fn sides_file(
     }
 }
 
+/// What identifies the content `sides` compares for `file`, the entry
+/// `sides_file` gave: equal ids mean the same diff, so a point whose file
+/// changed on disk or in the index is told from the one on screen.
+pub fn sides_content_id(
+    git: &dyn Git,
+    root: &Path,
+    sides: &Sides,
+    file: &ChangedFile,
+) -> diff::ContentId {
+    match sides {
+        Sides::Compared { comparison, .. } => diff::content_id(git, root, comparison, file),
+        Sides::Blobs {
+            old, new, new_path, ..
+        } => {
+            // `:0:path` names what is staged now: the blob's id is what
+            // tells its content.
+            let blob = |name: &str| {
+                git.run(&["rev-parse", "--verify", "--quiet", name])
+                    .map(|id| id.trim().to_string())
+                    .unwrap_or_default()
+            };
+            diff::ContentId {
+                old: blob(old),
+                new: match new {
+                    Some(new) => blob(new),
+                    None => diff::disk_id(git, &root.join(new_path), new_path),
+                },
+            }
+        }
+    }
+}
+
 /// The diff of `file`, the entry `sides_file` gave.
 pub fn sides_diff(
     git: &dyn Git,

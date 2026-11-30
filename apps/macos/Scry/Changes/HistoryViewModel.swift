@@ -7,6 +7,9 @@ protocol HistorySource: Sendable {
     /// The history from its newest point: what is not committed, then the
     /// first page of commits.
     func start() throws -> HistoryList
+    /// The history read again after the repository changed, with the
+    /// commits that were loaded.
+    func refresh() throws -> HistoryList
     /// The list with the next page of older commits added.
     func loadOlder() throws -> HistoryList
     /// How many commits touched the file, under all its names.
@@ -69,6 +72,11 @@ final class HistoryViewModel {
     private(set) var commit: CommitDetails?
     /// What differs between each point and the pin, by the point's place.
     private(set) var pinnedCounts: [UInt32: PointCounts] = [:]
+    /// The points that arrived or changed while the window was open,
+    /// until they are shown.
+    private(set) var arrived: Set<String> = []
+    /// When the history last changed by itself.
+    private(set) var updatedAt: Date?
 
     /// Blame is shown, for the whole window.
     let blameSwitch: BlameSwitch
@@ -81,6 +89,8 @@ final class HistoryViewModel {
     @ObservationIgnored private let source: HistorySource
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let now: () -> Date
+    /// Tells when the repository changed on disk.
+    @ObservationIgnored private let watch: ((HistoryHeader) -> AsyncStream<Void>)?
     /// Opens the whole commit of a point, on the file at a path when one
     /// is given.
     @ObservationIgnored private let showCommit: (HistoryPoint, String?) -> Void
@@ -95,6 +105,7 @@ final class HistoryViewModel {
         source: HistorySource,
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
+        watch: ((HistoryHeader) -> AsyncStream<Void>)? = nil,
         showCommit: @escaping (HistoryPoint, String?) -> Void = { _, _ in },
         leave: @escaping () -> Void = {},
         blame: BlameSwitch = BlameSwitch(),
@@ -107,6 +118,7 @@ final class HistoryViewModel {
         self.source = source
         self.defaults = defaults
         self.now = now
+        self.watch = watch
         self.showCommit = showCommit
         self.leave = leave
         header = source.header()
@@ -124,11 +136,8 @@ final class HistoryViewModel {
             apply(list)
             error = nil
             loading = false
-            // Places change when a commit is made: the pin follows its commit.
-            if case .point = pin {
-                pin = pinned.flatMap { old in points.first { Self.same($0, old) } }.map { .point(index: $0.index) }
-                if pin == nil { mode = .eachChange }
-            }
+            arrived = []
+            follow(pinned)
             let kept = selected.flatMap { old in points.first { Self.same($0, old) } }
             if let startAt {
                 self.startAt = nil
@@ -144,6 +153,86 @@ final class HistoryViewModel {
             self.error = error.message
         }
     }
+
+    /// Places change when a commit is made: the pin follows its commit,
+    /// `pinned`, and without it the mode is "Each change" again.
+    private func follow(_ pinned: HistoryPoint?) {
+        guard case .point = pin else { return }
+        pin = pinned.flatMap { old in points.first { Self.same($0, old) } }.map { .point(index: $0.index) }
+        if pin == nil { mode = .eachChange }
+    }
+
+    // MARK: Live refresh
+
+    /// A history that starts at what is not committed changes with the
+    /// working copy, the index and HEAD; one that goes back from a commit
+    /// does not.
+    var live: Bool { header.fromHead }
+
+    /// Reads the history again each time the repository changes on disk,
+    /// until the window shows something else.
+    func watch() async {
+        guard live, let watch else { return }
+        for await _ in watch(header) {
+            await refresh()
+        }
+    }
+
+    /// Reads the history again after a change on disk. The selected point
+    /// stays selected; its file is read again, with the view kept on the
+    /// same line, only when what is not committed is one of its sides.
+    /// The other points that arrived or changed get a dot.
+    func refresh() async {
+        guard live, !loading else { return }
+        let source = source
+        guard let list = try? await Task.detached(operation: { try source.refresh() }).value else { return }
+        let old = points
+        let pinned = pinnedPoint
+        let modeBefore = mode
+        let changed = list.points != old || list.more != more
+        if changed {
+            apply(list)
+            follow(pinned)
+            let known = Dictionary(old.map { (Self.key($0), $0) }, uniquingKeysWith: { first, _ in first })
+            arrived = arrived.filter { key in points.contains { Self.key($0) == key } }
+            for point in points {
+                let before = known[Self.key(point)]
+                if before == nil || before?.added != point.added || before?.removed != point.removed {
+                    arrived.insert(Self.key(point))
+                }
+            }
+        }
+        guard let kept = selected.flatMap({ old in points.first { Self.same($0, old) } }), let file,
+              mode == modeBefore
+        else {
+            // The point is gone, as what was not committed once it is:
+            // the newest one takes its place.
+            guard changed else { return }
+            updatedAt = now()
+            await select(selected.flatMap { old in points.first { Self.same($0, old) } } ?? points.first)
+            await count()
+            await readPinnedCounts()
+            return
+        }
+        // The point on screen is being looked at: no dot.
+        arrived.remove(Self.key(kept))
+        selected = kept
+        var moved = false
+        if kept.kind != .commit || activePin == .workingCopy {
+            moved = await file.refresh()
+        }
+        guard changed || moved else { return }
+        updatedAt = now()
+        if changed { await count() }
+        if changed || activePin != nil { await readPinnedCounts(clearing: changed) }
+    }
+
+    /// What names a point across two reads of the list, where its place
+    /// does not.
+    private static func key(_ point: HistoryPoint) -> String { "\(point.kind)|\(point.id)" }
+
+    /// Whether `point` arrived or changed since the window showed it.
+    func hasArrived(_ point: HistoryPoint) -> Bool { arrived.contains(Self.key(point)) }
 
     /// Shows what the commit `id` did to the file: its point, in "Each
     /// change", reading older pages until it is found. A commit that is
@@ -168,13 +257,6 @@ final class HistoryViewModel {
                 Task { await self?.show(commit: commit.id) }
             }
         )
-    }
-
-    /// Loads the history once: coming back to it, by Back or Forward,
-    /// shows it as it was left.
-    func loadOnce() async {
-        guard loading else { return }
-        await load()
     }
 
     /// Adds the next page of older commits.
@@ -260,6 +342,7 @@ final class HistoryViewModel {
             file = nil
             return
         }
+        arrived.remove(Self.key(point))
         let source = source
         let pin = activePin
         let empty = emptyMessage(for: point)
@@ -398,7 +481,9 @@ final class HistoryViewModel {
     }
 
     /// Reads, point after point, what differs between each and the pin.
-    private func readPinnedCounts() async {
+    /// Without `clearing`, the counts on screen stay until each is read
+    /// again: the places did not move.
+    private func readPinnedCounts(clearing: Bool = true) async {
         countsRequest += 1
         let asked = countsRequest
         guard let pin = activePin else {
@@ -406,8 +491,8 @@ final class HistoryViewModel {
             return
         }
         let source = source
-        var counts: [UInt32: PointCounts] = [:]
-        pinnedCounts = [:]
+        var counts: [UInt32: PointCounts] = clearing ? [:] : pinnedCounts
+        pinnedCounts = counts
         for point in points {
             let index = point.index
             let read = try? await Task.detached(operation: { try source.pinnedCounts(index: index, pin: pin) }).value

@@ -374,11 +374,12 @@ final class ChangesViewModel {
     /// Reads the list again after a change on disk. The selected file
     /// stays selected and, when its content changed, is read again with
     /// the view kept on the same line. The other files that changed or
-    /// arrived get a dot in the list.
-    func refresh() async {
+    /// arrived get a dot in the list. Says whether anything changed.
+    @discardableResult
+    func refresh() async -> Bool {
         let source = source
-        guard let fresh = try? await Task.detached(operation: { try source.files() }).value else { return }
-        guard fresh != files else { return }
+        guard let fresh = try? await Task.detached(operation: { try source.files() }).value else { return false }
+        guard fresh != files else { return false }
         let before = Dictionary(files.map { ($0.path, $0.contentId) }, uniquingKeysWith: { first, _ in first })
         var arrived = arrived.filter { path, _ in fresh.contains { $0.path == path } }
         for file in fresh where before[file.path] != file.contentId {
@@ -404,6 +405,7 @@ final class ChangesViewModel {
             let next = oldIndex.map { min($0, fresh.count - 1) }.flatMap { fresh.indices.contains($0) ? fresh[$0] : nil }
             await select(next ?? fresh.first)
         }
+        return true
     }
 
     /// Reads the selected file again without the loading state and

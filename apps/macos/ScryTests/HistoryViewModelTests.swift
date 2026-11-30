@@ -20,8 +20,19 @@ final class FakeHistory: HistorySource, @unchecked Sendable {
     func header() -> HistoryHeader {
         HistoryHeader(
             repository: "offline-sync", root: "/r", path: "Sources/SyncEngine.swift", name: "SyncEngine.swift",
-            me: "Alex Martin", fromHead: true
+            me: "Alex Martin", fromHead: fromHead, gitDir: "/r/.git"
         )
+    }
+
+    /// The history starts at what is not committed.
+    var fromHead = true
+    private(set) var refreshed = 0
+    /// The changes handed out, in the order they were asked.
+    private(set) var made: [FakeChanges] = []
+
+    func refresh() throws -> HistoryList {
+        refreshed += 1
+        return HistoryList(points: points, more: !older.isEmpty)
     }
 
     func start() throws -> HistoryList {
@@ -60,6 +71,7 @@ final class FakeHistory: HistorySource, @unchecked Sendable {
         source.diffs[0] = FakeChanges.text(lines: 10, changesAt: [2])
         source.singleFile = true
         source.hasHistory = false
+        made.append(source)
         return source
     }
 
@@ -118,9 +130,126 @@ struct HistoryViewModelTests {
         #expect(history.loadedSummary == nil)
         #expect(source.asked.map(\.index) == [0])
         #expect(source.asked.first?.pin == nil)
-        // Coming back to the history does not read it again.
-        await history.loadOnce()
+    }
+
+    /// A commit made while the history is open arrives in the list with
+    /// a dot; the point on screen stays, at its new place, and its file
+    /// is not read again.
+    @Test func aCommitMadeMeanwhileArrivesInTheList() async {
+        let source = sample()
+        let history = viewModel(source)
+        await history.load()
+        await history.select(history.points[2])
+        let file = history.file
+        let asked = source.asked.count
+        #expect(history.live)
+        #expect(history.updatedAt == nil)
+
+        // Nothing changed: nothing moves.
+        await history.refresh()
+        #expect(history.updatedAt == nil)
+
+        source.points = [
+            FakeHistory.uncommitted(0),
+            FakeHistory.commit(1, "Timeout", head: true),
+            FakeHistory.commit(2, "Retry", author: "Alex Martin"),
+            FakeHistory.commit(3, "Rename", oldPath: "Sources/SyncManager.swift"),
+            FakeHistory.commit(4, "Start", path: "Sources/SyncManager.swift"),
+        ]
+        await history.refresh()
+        #expect(history.points.count == 5)
+        #expect(history.selected?.subject == "Rename")
+        #expect(history.selected?.index == 3)
+        #expect(history.file === file)
+        #expect(source.asked.count == asked)
         #expect(source.started == 1)
+        #expect(history.updatedAt != nil)
+        #expect(history.points.map(history.hasArrived) == [false, true, false, false, false])
+        #expect(history.summary == "4 commits · renames followed")
+        // Shown, the commit has no dot left.
+        await history.select(history.points[1])
+        #expect(!history.hasArrived(history.points[1]))
+    }
+
+    /// What is not committed is read again in place when the file
+    /// changes on disk; once committed, the newest point is shown.
+    @Test func whatIsNotCommittedFollowsTheWorkingCopy() async throws {
+        let source = sample()
+        let history = viewModel(source)
+        await history.load()
+        let file = try #require(history.file)
+        let changes = try #require(source.made.last)
+
+        changes.list = [FakeChanges.file(0, "Sources/SyncEngine.swift", group: nil, content: "2")]
+        await history.refresh()
+        #expect(history.file === file)
+        #expect(file.selected?.contentId == "2")
+        #expect(history.updatedAt != nil)
+        #expect(history.selected?.kind == .notCommitted)
+        #expect(!history.hasArrived(history.points[0]))
+
+        // Its counts change while a commit is shown: a dot.
+        await history.select(history.points[1])
+        source.points[0] = HistoryPoint(
+            index: 0, kind: .notCommitted, id: "", shortId: "", subject: "", author: "", time: 0,
+            path: "Sources/SyncEngine.swift", oldPath: nil, added: 4, removed: 0, head: false
+        )
+        await history.refresh()
+        #expect(history.hasArrived(history.points[0]))
+
+        await history.select(history.points[0])
+        source.points = [
+            FakeHistory.commit(0, "Timeout", head: true),
+            FakeHistory.commit(1, "Retry", author: "Alex Martin"),
+        ]
+        await history.refresh()
+        #expect(history.selected?.subject == "Timeout")
+        #expect(history.file?.selected?.path == "Sources/SyncEngine.swift")
+    }
+
+    /// The pin follows its commit when the places move, and its counts
+    /// are read again.
+    @Test func thePinFollowsItsCommitThroughARefresh() async {
+        let source = sample()
+        let history = viewModel(source)
+        await history.load()
+        await history.togglePin(history.points[2])
+        source.points = [
+            FakeHistory.commit(0, "Timeout", head: true),
+            FakeHistory.commit(1, "Retry", author: "Alex Martin"),
+            FakeHistory.commit(2, "Rename", oldPath: "Sources/SyncManager.swift"),
+        ]
+        await history.refresh()
+        #expect(history.mode == .againstPin)
+        #expect(history.isPinned(history.points[2]))
+        #expect(history.pinnedCounts.count == 3)
+
+        // The pinned commit is gone, as after a rebase: each change again.
+        source.points = [FakeHistory.commit(0, "Timeout", head: true)]
+        await history.refresh()
+        #expect(history.mode == .eachChange)
+        #expect(history.selected?.subject == "Timeout")
+    }
+
+    /// The history is read again each time the repository tells; one
+    /// that goes back from a commit never is.
+    @Test func theHistoryListensToTheRepository() async {
+        let source = sample()
+        let (stream, tell) = AsyncStream.makeStream(of: Void.self)
+        let history = HistoryViewModel(source: source, defaults: .isolated, watch: { _ in stream })
+        await history.load()
+        tell.yield()
+        tell.finish()
+        await history.watch()
+        #expect(source.refreshed == 1)
+
+        let old = sample()
+        old.fromHead = false
+        let fixed = HistoryViewModel(source: old, defaults: .isolated, watch: { _ in AsyncStream { $0.finish() } })
+        await fixed.load()
+        #expect(!fixed.live)
+        await fixed.refresh()
+        #expect(old.refreshed == 0)
     }
 
     /// A point says what it is, who wrote it ("You" for the user's own

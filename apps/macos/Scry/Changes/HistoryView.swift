@@ -77,7 +77,15 @@ struct HistoryView: View {
             ChangesActions(layout: file.layout, toggleLayout: { file.layout = file.layout == .unified ? .split : .unified })
         })
         .task {
-            if loads { await viewModel.loadOnce() }
+            guard loads else { return }
+            // Shown again by Back or Forward, the history catches up
+            // with what changed meanwhile.
+            if viewModel.loading {
+                await viewModel.load()
+            } else {
+                await viewModel.refresh()
+            }
+            await viewModel.watch()
         }
     }
 
@@ -91,7 +99,8 @@ struct HistoryView: View {
                     ? AnyView(Button("Show the Whole Commit") { viewModel.showWholeCommit() }
                         .help("Every file this commit changed"))
                     : nil,
-                inspectorLead: viewModel.commit.map { AnyView(CommitSection(viewModel: viewModel, commit: $0)) }
+                inspectorLead: viewModel.commit.map { AnyView(CommitSection(viewModel: viewModel, commit: $0)) },
+                live: viewModel.live, updatedAt: viewModel.updatedAt
             )
             // Another point is another file to read from its first block.
             .id(ObjectIdentifier(file))
@@ -215,7 +224,8 @@ struct HistorySidebar: View {
                             selected: point.index == viewModel.selected?.index,
                             pinned: viewModel.isPinned(point),
                             first: point.index == viewModel.points.first?.index,
-                            last: point.index == viewModel.points.last?.index && !viewModel.more
+                            last: point.index == viewModel.points.last?.index && !viewModel.more,
+                            arrived: viewModel.hasArrived(point)
                         ) { Task { await viewModel.select(point) } }
                             .contextMenu { menu(point) }
                             .id(point.index)
@@ -282,6 +292,8 @@ struct HistoryPointRow: View {
     /// The rail starts, or ends, at this point.
     var first = false
     var last = false
+    /// The point arrived or changed while the window was open.
+    var arrived = false
     var select: () -> Void = {}
 
     static let rail: CGFloat = 22
@@ -337,6 +349,16 @@ struct HistoryPointRow: View {
         .buttonStyle(.plain)
         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Theme.Interaction.selection : Color.clear))
         .padding(.horizontal, 4)
+        .overlay(alignment: .topLeading) {
+            if arrived {
+                Circle()
+                    .fill(Theme.States.needsReview)
+                    .frame(width: 5, height: 5)
+                    .padding(.leading, 3)
+                    .padding(.top, 11)
+                    .accessibilityLabel("New or changed")
+            }
+        }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(point.kind == .commit ? "\(point.subject)\n\(point.shortId) · \(point.author) · \(HistoryViewModel.date(point))" : detail)
     }

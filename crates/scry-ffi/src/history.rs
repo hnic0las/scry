@@ -10,7 +10,7 @@ use scry_core::history::{self, Order, Pin, Point, PointKind};
 use scry_core::overview;
 
 use crate::ScryError;
-use crate::changes::{ChangeSet, ChangesFile, ChangesHeader, listed_file};
+use crate::changes::{ChangeSet, ChangesFile, ChangesHeader, Moving, listed_file};
 
 /// What the history is of.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -24,8 +24,11 @@ pub struct HistoryHeader {
     /// The user's name in git, to say "You" for their commits; empty
     /// when it is not set.
     pub me: String,
-    /// The history has what is not committed before its commits.
+    /// The history has what is not committed before its commits: it
+    /// changes with the working copy, the index and HEAD.
     pub from_head: bool,
+    /// The repository's git folder, to watch; empty when unknown.
+    pub git_dir: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -175,28 +178,30 @@ impl FileHistory {
                 .map(|name| name.trim().to_string())
                 .unwrap_or_default(),
             from_head: self.from.is_none(),
+            git_dir: scry_core::asks::git_dir(&self.git)
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
         }
     }
 
     /// Reads the history from its newest point: what is not committed,
     /// then the first page of commits.
     pub fn start(&self) -> Result<HistoryList, ScryError> {
-        let mut points = match self.from {
-            None => history::uncommitted(&self.git, &self.root, &self.path)?,
-            Some(_) => Vec::new(),
+        self.read(history::PAGE, None)
+    }
+
+    /// Reads the history again after the repository changed, with as
+    /// many commits as were loaded: the point on screen stays in the
+    /// list.
+    pub fn refresh(&self) -> Result<HistoryList, ScryError> {
+        let (commits, oldest) = {
+            let loaded = self.lock();
+            let oldest = loaded.points.last().filter(|_| loaded.more);
+            (loaded.commits, oldest.map(|point| point.id.clone()))
         };
-        let followed = history::committed_path(&points, &self.path);
-        let page = history::commits(&self.git, self.from.as_deref(), &followed, 0, history::PAGE)?;
-        let commits = page.points.len();
-        points.extend(page.points);
-        let mut loaded = self.lock();
-        *loaded = Loaded {
-            points,
-            followed,
-            commits,
-            more: page.more,
-        };
-        Ok(list(&loaded))
+        // New commits push the loaded ones down: a page more finds the
+        // oldest one again.
+        self.read(commits + history::PAGE, oldest.as_deref())
     }
 
     /// Adds the next page of older commits to the list.
@@ -250,10 +255,21 @@ impl FileHistory {
         )?;
         let (old_label, new_label, sentence) = labels(&point, pinned.as_ref(), order);
         let header = self.header();
+        let pin = pinned.as_ref().map(|pin| pin.0.clone());
+        // A commit against a commit never changes; the rest is read
+        // again with the list.
+        let moving = (point.kind != PointKind::Commit
+            || matches!(pin, Some(Pin::WorkingCopy { .. })))
+        .then(|| Moving {
+            point: point.clone(),
+            pin,
+            order,
+        });
         Ok(ChangeSet::point(
             self.git.clone(),
             self.root.clone(),
             sides,
+            moving,
             ChangesHeader {
                 repository: header.repository,
                 root: header.root,
@@ -325,6 +341,34 @@ impl FileHistory {
 }
 
 impl FileHistory {
+    /// Reads what is not committed, then the `limit` newest commits, or
+    /// fewer: down to the commit `until` when it is among them.
+    fn read(&self, limit: usize, until: Option<&str>) -> Result<HistoryList, ScryError> {
+        let mut points = match self.from {
+            None => history::uncommitted(&self.git, &self.root, &self.path)?,
+            Some(_) => Vec::new(),
+        };
+        let followed = history::committed_path(&points, &self.path);
+        let mut page = history::commits(&self.git, self.from.as_deref(), &followed, 0, limit)?;
+        if let Some(until) = until
+            && let Some(place) = page.points.iter().position(|point| point.id == until)
+            && place + 1 < page.points.len()
+        {
+            page.points.truncate(place + 1);
+            page.more = true;
+        }
+        let commits = page.points.len();
+        points.extend(page.points);
+        let mut loaded = self.lock();
+        *loaded = Loaded {
+            points,
+            followed,
+            commits,
+            more: page.more,
+        };
+        Ok(list(&loaded))
+    }
+
     fn lock(&self) -> MutexGuard<'_, Loaded> {
         // The list is replaced or extended whole: a panic elsewhere
         // leaves it usable.
@@ -544,6 +588,57 @@ mod tests {
         assert!(first.parents.is_empty() && first.body.is_empty());
         assert_eq!(first.files.len(), 1);
         assert!(history.commit_details(9).is_err());
+    }
+
+    /// The window reads a history again when the repository changes: the
+    /// file of a point that is not committed tells that its content
+    /// changed, and the list keeps the pages it had.
+    #[test]
+    fn a_history_read_again_follows_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet", "--initial-branch=main"]);
+        for number in 0..history::PAGE + 2 {
+            fs::write(root.join("a.txt"), format!("{number}\n")).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "--quiet", "-m", "Next"]);
+        }
+        fs::write(root.join("a.txt"), "edited\n").unwrap();
+
+        let path = root.display().to_string();
+        let history = FileHistory::open(path, String::from("a.txt"), None).unwrap();
+        assert!(history.header().git_dir.ends_with(".git"));
+        let first = history.start().unwrap();
+        assert!(first.more);
+        let oldest = first.points.last().unwrap().id.clone();
+        // Read again, the list ends where it ended.
+        fs::write(root.join("b.txt"), "b\n").unwrap();
+        let again = history.refresh().unwrap();
+        assert_eq!(again, first);
+        let list = history.load_older().unwrap();
+        assert_eq!((list.points.len(), list.more), (history::PAGE + 3, false));
+        assert_ne!(list.points.last().unwrap().id, oldest);
+
+        // What is not committed is read again from the same change.
+        let changes = history.point_changes(0, None).unwrap();
+        let before = changes.files().unwrap();
+        assert_eq!(changes.files().unwrap(), before);
+        fs::write(root.join("a.txt"), "edited again\n").unwrap();
+        let after = changes.files().unwrap();
+        assert_ne!(after[0].content_id, before[0].content_id);
+        git(root, &["add", "."]);
+        // A commit against its parent has nothing to read again.
+        let commit = history.point_changes(1, None).unwrap();
+        let committed = commit.files().unwrap();
+        assert!(!committed[0].content_id.is_empty());
+
+        git(root, &["commit", "--quiet", "-m", "Edit"]);
+        let list = history.refresh().unwrap();
+        assert_eq!(list.points.last().unwrap().subject, "Next");
+        assert_eq!((list.points.len(), list.more), (history::PAGE + 3, false));
+        assert_eq!(list.points[0].subject, "Edit");
+        assert!(list.points[0].head);
+        assert_eq!(commit.files().unwrap(), committed);
     }
 
     /// The window gets the points of a file, the file at each one as a

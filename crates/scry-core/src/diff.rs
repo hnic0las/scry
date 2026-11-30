@@ -684,7 +684,7 @@ pub fn content_id(
 
 /// What identifies the content at `path` on disk: a link's target, a
 /// repository's commit, a file's bytes; "gone" when nothing is there.
-fn disk_id(git: &dyn Git, path: &Path, name: &str) -> String {
+pub(crate) fn disk_id(git: &dyn Git, path: &Path, name: &str) -> String {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return String::from("gone");
     };
