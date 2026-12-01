@@ -23,6 +23,28 @@ pub struct Options {
     pub suggested: bool,
     /// Write even when the merged file does not parse.
     pub allow_invalid: bool,
+    /// Write a notebook edited since git merged it, over those edits.
+    pub replace_edits: bool,
+}
+
+/// What to say of a notebook merged cell by cell on opening: that the file
+/// was edited since git merged it, then what the merge settled.
+pub fn notebook_notes(session: &MergeSession) -> Vec<String> {
+    let mut notes = Vec::new();
+    if session.replaces_edits() {
+        notes.push(String::from(
+            "edited since git merged it: shown merged again cell by cell from its three versions; writing it replaces those edits",
+        ));
+    }
+    if let Some(settled) = session.notebook_settled() {
+        notes.extend(
+            settled
+                .notes()
+                .into_iter()
+                .map(|note| format!("settled, {note}")),
+        );
+    }
+    notes
 }
 
 pub fn run(options: Options) -> ExitCode {
@@ -108,6 +130,9 @@ fn run_with(options: &Options, git: &dyn Git, console: &mut Console) -> u8 {
             Origin::EditedFile => console.say("(the file was edited since git wrote it: its conflicts are used as they are, without the base)"),
             Origin::File | Origin::Resolved => {}
         }
+        for note in notebook_notes(&session) {
+            console.say(&format!("({note})"));
+        }
         if !ask_each_conflict(console, &mut session, &ours, &theirs) {
             console.say(&format!("Nothing written; {name} stays conflicted."));
             return 1;
@@ -137,7 +162,33 @@ fn run_with(options: &Options, git: &dyn Git, console: &mut Console) -> u8 {
         console.say(&format!("Nothing written; {name} stays conflicted."));
         return 1;
     }
-    match session.apply(Command::Save { overwrite: false }) {
+    // Asked here, or allowed by the option: the save is not refused for it.
+    let replaces = session.replaces_edits();
+    if replaces {
+        let problem = format!("{name} was edited since git merged it");
+        let replace = if interactive {
+            let question =
+                format!("{problem}. Write it merged again cell by cell, replacing those edits?");
+            ask_yes_no(console, &question, false)
+        } else {
+            options.replace_edits
+        };
+        if !replace {
+            console.say(&format!(
+                "{problem}: writing the notebook merged again cell by cell would replace those edits; nothing written (--replace-edits writes it)."
+            ));
+            return 1;
+        }
+    }
+    let saved = match session.apply(Command::Save { overwrite: false }) {
+        // Refused for the edits alone, which were asked about above: a
+        // file changed since it was read is refused before.
+        Err(CommandError::Save(SaveError::ReplacesEdits(_))) => {
+            session.apply(Command::Save { overwrite: true })
+        }
+        saved => saved,
+    };
+    match saved {
         Ok(_) => {}
         Err(CommandError::Save(SaveError::ChangedOnDisk(_))) => {
             let problem = format!("{name} changed on disk since Scry read it");
@@ -578,6 +629,7 @@ mod tests {
                 takes: takes.iter().map(|take| take.to_string()).collect(),
                 suggested,
                 allow_invalid: false,
+                replace_edits: false,
             };
             let mut output = Capped(Vec::new());
             let mut console = Console {
@@ -588,6 +640,100 @@ mod tests {
             let code = run_with(&options, &self.git(), &mut console);
             (code, String::from_utf8(output.0).unwrap())
         }
+    }
+
+    /// A notebook of two code cells, as Jupyter writes it: the first one's
+    /// execution count, the second one's source.
+    fn notebook(count: u32, source: &str) -> String {
+        let cell = |id: &str, count: u32, source: &str| {
+            format!(
+                "  {{\n   \"cell_type\": \"code\",\n   \"execution_count\": {count},\n   \"id\": \"{id}\",\n   \"metadata\": {{}},\n   \"outputs\": [],\n   \"source\": [\n    \"{source}\"\n   ]\n  }}"
+            )
+        };
+        format!(
+            "{{\n \"cells\": [\n{},\n{}\n ],\n \"metadata\": {{}},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}}\n",
+            cell("a", count, "import os"),
+            cell("b", 1, source)
+        )
+    }
+
+    /// A notebook edited since git merged it is shown merged again cell by
+    /// cell from its three versions; writing it, which replaces the edits,
+    /// waits for `--replace-edits` or a yes.
+    #[test]
+    fn a_notebook_edited_since_git_merged_it_is_written_only_when_asked() {
+        let merge = Merge::new(
+            "n.ipynb",
+            &notebook(1, "x = 1"),
+            &notebook(5, "x = 2"),
+            &notebook(8, "x = 3"),
+            None,
+        );
+        let as_git_wrote = merge.merged();
+        assert_eq!(as_git_wrote.matches("<<<<<<<").count(), 2);
+        // The first conflict, the execution counts, resolved by hand as theirs.
+        let (mut edited, mut part, mut done) = (String::new(), 0, false);
+        for line in as_git_wrote.split_inclusive('\n') {
+            match part {
+                0 if !done && line.starts_with("<<<<<<<") => part = 1,
+                1 if line.starts_with("=======") => part = 2,
+                1 => {}
+                2 if line.starts_with(">>>>>>>") => (part, done) = (0, true),
+                _ => edited.push_str(line),
+            }
+        }
+        assert!(edited.contains("\"execution_count\": 8"));
+        fs::write(&merge.files.merged, &edited).unwrap();
+
+        let run = |replace_edits: bool, input: &str| {
+            let options = Options {
+                files: files(
+                    &merge.files.base,
+                    &merge.files.local,
+                    &merge.files.remote,
+                    &merge.files.merged,
+                ),
+                takes: if input.is_empty() {
+                    vec![String::from("1=ours")]
+                } else {
+                    Vec::new()
+                },
+                suggested: false,
+                allow_invalid: false,
+                replace_edits,
+            };
+            let mut output = Capped(Vec::new());
+            let mut input = Cursor::new(input.as_bytes().to_vec());
+            let mut console = Console {
+                interactive: true,
+                input: &mut input,
+                output: &mut output,
+            };
+            let code = run_with(&options, &merge.git(), &mut console);
+            (code, String::from_utf8(output.0).unwrap())
+        };
+        let (code, said) = run(false, "");
+        assert_eq!(code, 1);
+        assert!(said.contains("was edited since git merged it"), "{said}");
+        assert!(said.contains("--replace-edits"), "{said}");
+        assert_eq!(merge.merged(), edited);
+        // In a terminal: told before the conflict, asked before writing.
+        let (code, said) = run(false, "1\ny\nn\n");
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("(edited since git merged it"), "{said}");
+        assert!(said.contains("replacing those edits?"), "{said}");
+        assert_eq!(merge.merged(), edited);
+
+        let (code, said) = run(true, "");
+        assert_eq!(code, 0, "{said}");
+        // Ours' count, not the 8 typed by hand: merged from the versions.
+        assert_eq!(merge.merged(), notebook(5, "x = 2"));
+
+        // As git wrote it, nothing is asked.
+        fs::write(&merge.files.merged, &as_git_wrote).unwrap();
+        let (code, said) = run(false, "");
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(merge.merged(), notebook(5, "x = 2"));
     }
 
     /// The console's output in tests, refused beyond 1 MB. A mutant that keeps asking
@@ -632,6 +778,7 @@ mod tests {
             takes: Vec::new(),
             suggested: false,
             allow_invalid: false,
+            replace_edits: false,
         };
         assert_eq!(run_with(&options, &merge.git(), &mut console), 1);
         assert_eq!(merge.merged(), written);

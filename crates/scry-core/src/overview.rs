@@ -941,6 +941,13 @@ impl Overview {
             .map_err(OverviewError::Invalid)
     }
 
+    /// What a notebook's file holds: git's merge, Scry's, or edits that
+    /// merging it cell by cell would replace.
+    pub fn notebook_file(&self, git: &dyn Git, path: &str) -> session::NotebookFile {
+        let written = std::fs::read_to_string(self.root.join(path)).unwrap_or_default();
+        session::notebook_file(git, &self.root.join(path), path, &written)
+    }
+
     /// What each side changed in a lockfile, and how to write it again.
     pub fn lockfile(&self, git: &dyn Git, path: &str) -> Result<LockfileReview, OverviewError> {
         let Some(format) = lockfile::Format::of(path) else {

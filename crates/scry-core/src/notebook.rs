@@ -6,7 +6,7 @@
 //! sides changed, with git's markers between the lines of their `source`
 //! array, in a form where any resolution is still a valid notebook.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,58 @@ pub struct Settled {
     pub kept_changed: usize,
 }
 
+impl Settled {
+    /// What was settled, a sentence for each kind there is.
+    pub fn notes(&self) -> Vec<String> {
+        let cells = |count: usize| format!("{count} {}", if count == 1 { "cell" } else { "cells" });
+        [
+            (
+                self.outputs,
+                format!(
+                    "{} both sides ran, with the same source: outputs kept from ours",
+                    cells(self.outputs)
+                ),
+            ),
+            (
+                self.sources,
+                format!("{} with lines from both sides, merged", cells(self.sources)),
+            ),
+            (
+                self.cleared,
+                format!(
+                    "{} with outputs cleared: the source comes from both sides, to run again",
+                    cells(self.cleared)
+                ),
+            ),
+            (
+                self.kept_both,
+                format!(
+                    "{} place(s) where both sides added cells: all kept, ours first",
+                    self.kept_both
+                ),
+            ),
+            (
+                self.kept_changed,
+                format!(
+                    "{} one side deleted or moved and the other changed: kept",
+                    cells(self.kept_changed)
+                ),
+            ),
+            (
+                self.metadata,
+                format!(
+                    "{} metadata value(s) both sides changed: kept from ours",
+                    self.metadata
+                ),
+            ),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(_, note)| note)
+        .collect()
+    }
+}
+
 /// A notebook's three versions merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotebookMerge {
@@ -93,8 +145,9 @@ pub struct Ran {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RanSide {
     pub source: String,
-    pub outputs: Value,
-    pub execution_count: Value,
+    /// The cell's `outputs` and `execution_count`, as JSON.
+    pub outputs: String,
+    pub execution_count: String,
 }
 
 /// Merges three texts line by line as `git merge-file --zdiff3` does, and
@@ -117,15 +170,24 @@ pub fn merge(
     } else {
         base
     };
-    let base_root = parse(base, "the base")?;
-    let ours_root = parse(ours, "ours")?;
-    let theirs_root = parse(theirs, "theirs")?;
-    let unit = indent_of(ours);
+    let mut numbers = Numbers::default();
+    let base_root = parse(base, "the base", &mut numbers)?;
+    let ours_root = parse(ours, "ours", &mut numbers)?;
+    let theirs_root = parse(theirs, "theirs", &mut numbers)?;
+    let minor = [&ours_root, &theirs_root]
+        .iter()
+        .filter_map(|root| numbers.whole(root.get("nbformat_minor")))
+        .max()
+        .unwrap_or(0);
+    let minor_written = numbers.value(&minor.to_string());
+    let numbers = &numbers;
+    let style = Style::of_versions(ours, theirs, base);
     let mut merger = Merger {
+        numbers,
         outputs,
         marker_size,
         merge_lines,
-        prefix: unit.repeat(4),
+        prefix: style.indent.repeat(4),
         mark: mark(&[base, ours, theirs]),
         blocks: Vec::new(),
         settled: Settled::default(),
@@ -150,12 +212,7 @@ pub fn merge(
         );
         set(&mut root, &key, merged);
     }
-    let minor = [&ours_root, &theirs_root]
-        .iter()
-        .filter_map(|root| root.get("nbformat_minor").and_then(Value::as_u64))
-        .max()
-        .unwrap_or(0);
-    root.insert(String::from("nbformat_minor"), Value::from(minor));
+    root.insert(String::from("nbformat_minor"), minor_written);
     let mut cells = cells;
     if minor >= 5 {
         give_ids(&mut cells);
@@ -189,7 +246,10 @@ pub fn merge(
     root.insert(String::from("cells"), Value::Array(cells));
 
     let mut text = String::new();
-    for line in write(&Value::Object(root), &unit).split_inclusive('\n') {
+    for line in style
+        .json(&Value::Object(root), numbers)
+        .split_inclusive('\n')
+    {
         match merger.block_in(line) {
             Some(block) => {
                 text.push_str(&block.text);
@@ -198,11 +258,8 @@ pub fn merge(
             None => text.push_str(line),
         }
     }
-    if !ours.ends_with('\n') {
-        text.pop();
-    }
     Ok(NotebookMerge {
-        text,
+        text: style.finished(text),
         conflicts,
         settled: merger.settled,
         cells: count,
@@ -238,40 +295,40 @@ pub fn editable(segments: &[Segment]) -> bool {
 /// conflicted cell's source, and a line break before it. `None` when there
 /// is nothing to change, or when the text is not a notebook.
 pub fn finish(text: &str) -> Option<String> {
-    let mut root: Value = serde_json::from_str(text).ok()?;
+    let mut numbers = Numbers::default();
+    let mut root = numbers.read(text).ok()?;
     let mut changed = false;
     for cell in root.get_mut("cells")?.as_array_mut()? {
-        let Some(lines) = cell.get_mut("source").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        if lines.last().and_then(Value::as_str) != Some("") {
-            continue;
+        changed |= tidy(cell);
+    }
+    changed.then(|| write(&root, &Style::of(text), &numbers))
+}
+
+/// Takes off the empty string `merge` leaves at the end of a conflicted
+/// cell's source, and the line break before it; tells whether it did.
+fn tidy(cell: &mut Value) -> bool {
+    let Some(lines) = cell.get_mut("source").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if lines.last().and_then(Value::as_str) != Some("") {
+        return false;
+    }
+    lines.pop();
+    let Some(last) = lines.last().and_then(Value::as_str) else {
+        return true;
+    };
+    match last.strip_suffix('\n') {
+        Some("") => {
+            lines.pop();
         }
-        lines.pop();
-        changed = true;
-        let Some(last) = lines.last().and_then(Value::as_str) else {
-            continue;
-        };
-        match last.strip_suffix('\n') {
-            Some("") => {
-                lines.pop();
-            }
-            Some(line) => {
-                let line = Value::from(line);
-                lines.pop();
-                lines.push(line);
-            }
-            None => {}
+        Some(line) => {
+            let line = Value::from(line);
+            lines.pop();
+            lines.push(line);
         }
+        None => {}
     }
-    if !changed {
-        return None;
-    }
-    let mut written = write(&root, &indent_of(text));
-    if !text.ends_with('\n') {
-        written.pop();
-    }
-    Some(written)
+    true
 }
 
 /// A notebook whose conflicts are all in its cells' sources, shown to the
@@ -288,8 +345,10 @@ pub struct View {
     text: String,
     marker_size: usize,
     comment: &'static str,
-    indent: String,
-    final_break: bool,
+    style: Style,
+    numbers: Numbers,
+    /// Every conflicted source ends with the empty string `merge` writes.
+    in_cells: bool,
     /// Each conflict's sides as the cells have them: ours, base, theirs.
     sides: Vec<[Option<String>; 3]>,
     ran: Vec<Ran>,
@@ -324,7 +383,8 @@ impl View {
                 }
             }
         }
-        let root = parse(&json, "the file").ok()?;
+        let mut numbers = Numbers::default();
+        let root = parse(&json, "the file", &mut numbers).ok()?;
         let comment = comment_of(language_name(&root).unwrap_or("python"));
         let decoded = |side: &str| -> Option<String> {
             side.lines()
@@ -336,6 +396,7 @@ impl View {
         let mut size = marker_size;
         let mut cells = Vec::new();
         let mut found = 0;
+        let mut in_cells = true;
         let sources: Vec<(&str, Vec<&str>)> = root
             .get("cells")?
             .as_array()?
@@ -372,6 +433,7 @@ impl View {
             // source has no line break of ours at its end: the view adds
             // one, which `file` takes off like the other.
             if lines.last() != Some(&"") {
+                in_cells = false;
                 match pieces.last_mut() {
                     Some(Piece::Text(text)) => text.push('\n'),
                     _ => pieces.push(Piece::Text(String::from("\n"))),
@@ -466,8 +528,9 @@ impl View {
             text: shown,
             marker_size: size,
             comment,
-            indent: indent_of(text),
-            final_break: text.ends_with('\n'),
+            style: Style::of(text),
+            numbers,
+            in_cells,
             sides,
             ran: Vec::new(),
         })
@@ -485,6 +548,13 @@ impl View {
     pub fn side(&self, conflict: usize, ours: bool) -> Option<&str> {
         let [ours_side, _, theirs_side] = self.sides.get(conflict)?;
         if ours { ours_side } else { theirs_side }.as_deref()
+    }
+
+    /// Whether the file is as `merge` writes it: each conflicted source
+    /// ends with an empty string. Git's own line merge can leave a
+    /// conflict in a source alone too, with one side's outputs around it.
+    pub fn in_cells(&self) -> bool {
+        self.in_cells
     }
 
     /// The notebook as code, with markers of `marker_size`.
@@ -510,7 +580,18 @@ impl View {
             return None;
         }
         let mut root = self.root.clone();
+        let mut numbers = self.numbers.clone();
         let cells = root.get_mut("cells")?.as_array_mut()?;
+        // A cell resolved in the file itself, its markers taken off.
+        for (index, cell) in cells.iter_mut().enumerate() {
+            if !self
+                .cells
+                .iter()
+                .any(|(conflicted, _)| *conflicted == index)
+            {
+                tidy(cell);
+            }
+        }
         for (index, pieces) in &self.cells {
             let cell = cells.get_mut(*index)?.as_object_mut()?;
             let code = cell.get("cell_type").and_then(Value::as_str) == Some("code");
@@ -520,10 +601,18 @@ impl View {
                     Piece::Text(text) => source.push_str(text),
                     Piece::Conflict(number) if code => source.push_str(resolutions[*number]),
                     Piece::Conflict(number) => {
-                        // A line typed without the comment sign is kept whole.
+                        // The view writes the sign and a space before a
+                        // line, the sign alone for a blank one: a line
+                        // typed otherwise (`## Section`) is kept whole.
                         for line in resolutions[*number].split_inclusive('\n') {
-                            let line = line.strip_prefix(self.comment).unwrap_or(line);
-                            source.push_str(line.strip_prefix(' ').unwrap_or(line));
+                            let shown = line.strip_prefix(self.comment).and_then(|rest| {
+                                rest.strip_prefix(' ').or_else(|| {
+                                    rest.trim_end_matches(['\n', '\r'])
+                                        .is_empty()
+                                        .then_some(rest)
+                                })
+                            });
+                            source.push_str(shown.unwrap_or(line));
                         }
                     }
                 }
@@ -542,23 +631,25 @@ impl View {
                         .into_iter()
                         .find(|side| side.source == source)
                 });
-            if let (true, Some(side)) = (code, side) {
-                cell.insert(String::from("outputs"), side.outputs.clone());
-                cell.insert(
-                    String::from("execution_count"),
-                    side.execution_count.clone(),
-                );
+            // Any other source is neither side's: to run again, whatever
+            // the file held for the cell.
+            if code {
+                let (outputs, count) = match side {
+                    Some(side) => (
+                        numbers.read(&side.outputs).ok()?,
+                        numbers.read(&side.execution_count).ok()?,
+                    ),
+                    None => (Value::Array(Vec::new()), Value::Null),
+                };
+                cell.insert(String::from("outputs"), outputs);
+                cell.insert(String::from("execution_count"), count);
             }
             cell.insert(
                 String::from("source"),
                 Value::Array(source.split_inclusive('\n').map(Value::from).collect()),
             );
         }
-        let mut written = write(&Value::Object(root), &self.indent);
-        if !self.final_break {
-            written.pop();
-        }
-        Some(written)
+        Some(write(&Value::Object(root), &self.style, &numbers))
     }
 }
 
@@ -597,6 +688,7 @@ fn comment_of(language: &str) -> &'static str {
 }
 
 struct Merger<'a, 'b> {
+    numbers: &'a Numbers,
     outputs: Outputs,
     marker_size: usize,
     merge_lines: &'a mut MergeLines<'b>,
@@ -636,12 +728,24 @@ impl<'a> Cell<'a> {
         })
     }
 
-    /// Whether `other` is this cell in another version.
-    fn is(&self, other: &Cell) -> bool {
+    /// Whether `other` is this cell in another version: the cell with its
+    /// id, or, when neither's id is in the other's version (`mine` and
+    /// `others` are the ids each version has), one of its kind with a
+    /// similar source.
+    fn is(&self, other: &Cell, mine: &HashSet<&str>, others: &HashSet<&str>) -> bool {
         if self.id.is_some() && self.id == other.id {
             return true;
         }
-        self.kind == other.kind && similar(&self.source, &other.source)
+        self.free(others)
+            && other.free(mine)
+            && self.kind == other.kind
+            && similar(&self.source, &other.source)
+    }
+
+    /// Whether the cell's id, if it has one, is not in `others`: a cell
+    /// whose id another version has is that cell there, and no other.
+    fn free(&self, others: &HashSet<&str>) -> bool {
+        self.id.is_none_or(|id| !others.contains(id))
     }
 
     /// What running the cell left: its outputs and execution count.
@@ -657,6 +761,46 @@ impl<'a> Cell<'a> {
                 .unwrap_or(Value::Null),
         )
     }
+}
+
+/// The three versions' cells, and which is which from one to another.
+struct Aligned<'a, 'b> {
+    base: &'a [Cell<'b>],
+    ours: &'a [Cell<'b>],
+    theirs: &'a [Cell<'b>],
+    /// Pairs of a base cell and the side's cell it is, in order.
+    in_ours: Vec<(usize, usize)>,
+    in_theirs: Vec<(usize, usize)>,
+    /// Cells a side moved: where the side has each, to where the base has it.
+    moved_ours: HashMap<usize, usize>,
+    moved_theirs: HashMap<usize, usize>,
+    /// The same from the base: where a side moved each cell to.
+    away_ours: HashMap<usize, usize>,
+    away_theirs: HashMap<usize, usize>,
+    ours_ids: HashSet<&'b str>,
+    theirs_ids: HashSet<&'b str>,
+}
+
+impl Aligned<'_, '_> {
+    /// Where ours has the base's cell at `index`, unless it moved it.
+    fn ours_of(&self, index: usize) -> Option<usize> {
+        paired(&self.in_ours, index)
+    }
+
+    fn theirs_of(&self, index: usize) -> Option<usize> {
+        paired(&self.in_theirs, index)
+    }
+}
+
+fn paired(pairs: &[(usize, usize)], base: usize) -> Option<usize> {
+    pairs
+        .binary_search_by_key(&base, |(base, _)| *base)
+        .ok()
+        .map(|at| pairs[at].1)
+}
+
+fn ids_of<'a>(cells: &[Cell<'a>]) -> HashSet<&'a str> {
+    cells.iter().filter_map(|cell| cell.id).collect()
 }
 
 /// Where a merged cell's source comes from.
@@ -678,27 +822,41 @@ impl Merger<'_, '_> {
     ) -> Result<Vec<Value>, String> {
         let in_ours = align(base, ours);
         let in_theirs = align(base, theirs);
-        let added_ours = added(base.len(), ours.len(), &in_ours);
-        let added_theirs = added(base.len(), theirs.len(), &in_theirs);
-        let of = |pairs: &[(usize, usize)], index: usize| {
-            pairs
-                .iter()
-                .find(|(base, _)| *base == index)
-                .map(|(_, side)| *side)
+        let moved_ours = moved(base, ours, &in_ours);
+        let moved_theirs = moved(base, theirs, &in_theirs);
+        let aligned = Aligned {
+            base,
+            ours,
+            theirs,
+            away_ours: moved_ours.iter().map(|(to, from)| (*from, *to)).collect(),
+            away_theirs: moved_theirs.iter().map(|(to, from)| (*from, *to)).collect(),
+            ours_ids: ids_of(ours),
+            theirs_ids: ids_of(theirs),
+            in_ours,
+            in_theirs,
+            moved_ours,
+            moved_theirs,
         };
+        let added_ours = added(base.len(), ours.len(), &aligned.in_ours);
+        let added_theirs = added(base.len(), theirs.len(), &aligned.in_theirs);
         let mut cells = Vec::new();
         for index in 0..=base.len() {
             self.added(
                 &mut cells,
-                &pick(ours, &added_ours[index]),
-                &pick(theirs, &added_theirs[index]),
+                &aligned,
+                &added_ours[index],
+                &added_theirs[index],
             )?;
             let Some(base) = base.get(index) else {
                 break;
             };
+            // Moved by a side: merged where that side has it.
+            if aligned.away_ours.contains_key(&index) || aligned.away_theirs.contains_key(&index) {
+                continue;
+            }
             match (
-                of(&in_ours, index).map(|at| &ours[at]),
-                of(&in_theirs, index).map(|at| &theirs[at]),
+                aligned.ours_of(index).map(|at| &ours[at]),
+                aligned.theirs_of(index).map(|at| &theirs[at]),
             ) {
                 (None, None) => {}
                 (Some(kept), None) | (None, Some(kept)) => {
@@ -713,29 +871,74 @@ impl Merger<'_, '_> {
         Ok(cells)
     }
 
-    /// The cells the sides added at one place: a cell both added is merged,
-    /// the others are all kept, ours first.
+    /// The cells the sides have at one place and the base has not there
+    /// (`ours` and `theirs` are their positions in each version): a cell
+    /// both added is merged, the others are all kept, ours first. A cell a
+    /// side moved there is merged with what the other side made of it.
     fn added(
         &mut self,
         cells: &mut Vec<Value>,
-        ours: &[&Cell],
-        theirs: &[&Cell],
+        aligned: &Aligned,
+        ours: &[usize],
+        theirs: &[usize],
     ) -> Result<(), String> {
-        let pairs = align_by(ours, theirs, |a, b| a.is(b));
+        let pairs = align_by(ours, theirs, |a, b| {
+            !aligned.moved_ours.contains_key(a)
+                && !aligned.moved_theirs.contains_key(b)
+                && aligned.ours[*a].is(&aligned.theirs[*b], &aligned.ours_ids, &aligned.theirs_ids)
+        });
         let (mut at_ours, mut at_theirs) = (0, 0);
         let mut alone = (false, false);
         let ends = [(ours.len(), theirs.len())];
         for (to_ours, to_theirs) in pairs.iter().chain(&ends) {
-            for cell in &ours[at_ours..*to_ours] {
-                alone.0 = true;
-                cells.push(Value::Object(cell.map.clone()));
+            for index in &ours[at_ours..*to_ours] {
+                let cell = &aligned.ours[*index];
+                let Some(base) = aligned.moved_ours.get(index) else {
+                    alone.0 = true;
+                    cells.push(Value::Object(cell.map.clone()));
+                    continue;
+                };
+                let theirs = aligned
+                    .theirs_of(*base)
+                    .or_else(|| aligned.away_theirs.get(base).copied());
+                match theirs {
+                    Some(at) => cells.push(self.cell(
+                        Some(&aligned.base[*base]),
+                        cell,
+                        &aligned.theirs[at],
+                    )?),
+                    // Theirs deleted it: a cell moved is a cell changed.
+                    None => {
+                        self.settled.kept_changed += 1;
+                        cells.push(Value::Object(cell.map.clone()));
+                    }
+                }
             }
-            for cell in &theirs[at_theirs..*to_theirs] {
-                alone.1 = true;
-                cells.push(Value::Object(cell.map.clone()));
+            for index in &theirs[at_theirs..*to_theirs] {
+                let cell = &aligned.theirs[*index];
+                let Some(base) = aligned.moved_theirs.get(index) else {
+                    alone.1 = true;
+                    cells.push(Value::Object(cell.map.clone()));
+                    continue;
+                };
+                // Moved by ours too: it is where ours has it.
+                if aligned.away_ours.contains_key(base) {
+                    continue;
+                }
+                match aligned.ours_of(*base) {
+                    Some(at) => cells.push(self.cell(
+                        Some(&aligned.base[*base]),
+                        &aligned.ours[at],
+                        cell,
+                    )?),
+                    None => {
+                        self.settled.kept_changed += 1;
+                        cells.push(Value::Object(cell.map.clone()));
+                    }
+                }
             }
             if let (Some(ours), Some(theirs)) = (ours.get(*to_ours), theirs.get(*to_theirs)) {
-                cells.push(self.cell(None, ours, theirs)?);
+                cells.push(self.cell(None, &aligned.ours[*ours], &aligned.theirs[*theirs])?);
             }
             (at_ours, at_theirs) = (to_ours + 1, to_theirs + 1);
         }
@@ -775,12 +978,13 @@ impl Merger<'_, '_> {
                 && self.blocks.len() > blocks
                 && let Some(block) = self.blocks.last_mut()
             {
+                let numbers = self.numbers;
                 let side = |cell: &Cell| {
                     let (outputs, execution_count) = cell.ran();
                     RanSide {
                         source: cell.source.clone(),
-                        outputs,
-                        execution_count,
+                        outputs: numbers.json(&outputs),
+                        execution_count: numbers.json(&execution_count),
                     }
                 };
                 block.ran = Some([side(ours), side(theirs)]);
@@ -932,13 +1136,19 @@ impl Merger<'_, '_> {
     }
 }
 
-fn parse(text: &str, which: &str) -> Result<Map<String, Value>, String> {
-    let value: Value = serde_json::from_str(text)
+fn parse(text: &str, which: &str, numbers: &mut Numbers) -> Result<Map<String, Value>, String> {
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{which} has no notebook: that side deleted the file"
+        ));
+    }
+    let value = numbers
+        .read(text)
         .map_err(|error| format!("{which} is not valid JSON: {error}"))?;
     let Value::Object(root) = value else {
         return Err(format!("{which} is not a notebook"));
     };
-    if root.get("nbformat").and_then(Value::as_u64) != Some(4) {
+    if numbers.whole(root.get("nbformat")) != Some(4) {
         return Err(format!(
             "{which} is not in the notebook format 4, the only one merged"
         ));
@@ -997,8 +1207,61 @@ fn similar(a: &str, b: &str) -> bool {
     common * 2 >= a.len().max(b.len())
 }
 
+/// The pairs of a base cell and the side's cell it is, in order.
 fn align(base: &[Cell], side: &[Cell]) -> Vec<(usize, usize)> {
-    align_by(base, side, |a, b| a.is(b))
+    let (base_ids, side_ids) = (ids_of(base), ids_of(side));
+    let pairs = align_by(base, side, |a, b| a.is(b, &base_ids, &side_ids));
+    // Between two pairs, as many cells left on each side, of the same
+    // kinds: each rewritten where it was, when the format has no ids to
+    // tell (two cells with ids of their own are two cells).
+    let rewritten = |from: (usize, usize), to: (usize, usize)| -> Vec<(usize, usize)> {
+        let (left, right) = (from.0..to.0, from.1..to.1);
+        let same = left.len() == right.len()
+            && left.clone().zip(right.clone()).all(|(a, b)| {
+                let (a, b) = (&base[a], &side[b]);
+                a.kind == b.kind
+                    && (a.id.is_none() || b.id.is_none())
+                    && a.free(&side_ids)
+                    && b.free(&base_ids)
+            });
+        if same {
+            left.zip(right).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let mut all = Vec::new();
+    let mut from = (0, 0);
+    for pair in pairs {
+        all.extend(rewritten(from, pair));
+        all.push(pair);
+        from = (pair.0 + 1, pair.1 + 1);
+    }
+    all.extend(rewritten(from, (base.len(), side.len())));
+    all
+}
+
+/// The cells a side moved: a base cell the side has no cell for in order,
+/// whose id one of the side's other cells has. Each by where the side has
+/// it, to where the base has it.
+fn moved(base: &[Cell], side: &[Cell], pairs: &[(usize, usize)]) -> HashMap<usize, usize> {
+    let in_order: HashSet<usize> = pairs.iter().map(|(_, at)| *at).collect();
+    let mut elsewhere: HashMap<&str, usize> = HashMap::new();
+    for (index, cell) in side.iter().enumerate() {
+        if let (false, Some(id)) = (in_order.contains(&index), cell.id) {
+            elsewhere.entry(id).or_insert(index);
+        }
+    }
+    let mut moved = HashMap::new();
+    for (index, cell) in base.iter().enumerate() {
+        if paired(pairs, index).is_some() {
+            continue;
+        }
+        if let Some(at) = cell.id.and_then(|id| elsewhere.remove(id)) {
+            moved.insert(at, index);
+        }
+    }
+    moved
 }
 
 /// The longest run of pairs, in order, that `same` holds for.
@@ -1007,7 +1270,14 @@ fn align_by<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<(usize, u
     while start < a.len() && start < b.len() && same(&a[start], &b[start]) {
         start += 1;
     }
-    let (a_rest, b_rest) = (&a[start..], &b[start..]);
+    let mut end = 0;
+    while end < a.len() - start
+        && end < b.len() - start
+        && same(&a[a.len() - 1 - end], &b[b.len() - 1 - end])
+    {
+        end += 1;
+    }
+    let (a_rest, b_rest) = (&a[start..a.len() - end], &b[start..b.len() - end]);
     let (rows, columns) = (a_rest.len(), b_rest.len());
     let matches: Vec<bool> = a_rest
         .iter()
@@ -1040,6 +1310,11 @@ fn align_by<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<(usize, u
             column += 1;
         }
     }
+    pairs.extend(
+        (0..end)
+            .rev()
+            .map(|index| (a.len() - 1 - index, b.len() - 1 - index)),
+    );
     pairs
 }
 
@@ -1056,10 +1331,6 @@ fn added(base: usize, side: usize, pairs: &[(usize, usize)]) -> Vec<Vec<usize>> 
         }
     }
     added
-}
-
-fn pick<'a, 'b>(cells: &'a [Cell<'b>], indexes: &[usize]) -> Vec<&'a Cell<'b>> {
-    indexes.iter().map(|index| &cells[*index]).collect()
 }
 
 /// The keys of the maps, in the order of the first that has each.
@@ -1149,6 +1420,11 @@ fn give_ids(cells: &mut [Value]) {
         }
         seen.insert(id.clone());
         if let Some(cell) = cell.as_object_mut() {
+            // An id used twice is changed where the cell has it.
+            if let Some(used) = cell.get_mut("id") {
+                *used = Value::from(id);
+                continue;
+            }
             // After the cell's type, where Jupyter's sorted keys have it.
             let at = cell
                 .keys()
@@ -1159,17 +1435,104 @@ fn give_ids(cells: &mut [Value]) {
     }
 }
 
-/// The indentation the file is written with: Jupyter's is one space.
-fn indent_of(text: &str) -> String {
-    text.lines()
-        .find_map(|line| {
-            let indent: String = line
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .collect();
-            (!indent.is_empty()).then_some(indent)
-        })
-        .unwrap_or_else(|| String::from(" "))
+/// How a notebook's file is written, as the file it comes from is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Style {
+    /// Jupyter's is one space.
+    indent: String,
+    /// Lines end with a carriage return and a line feed.
+    crlf: bool,
+    /// Characters outside ASCII are written as `\u` escapes, as Python
+    /// does with `ensure_ascii`; Jupyter writes them as they are.
+    ascii: bool,
+    final_break: bool,
+}
+
+impl Style {
+    fn of(text: &str) -> Style {
+        Style::of_versions(text, "", "")
+    }
+
+    /// Ours' style; whether to escape is told by the first version that
+    /// has a character to escape, one way or the other.
+    fn of_versions(ours: &str, theirs: &str, base: &str) -> Style {
+        let indent = ours
+            .lines()
+            .find_map(|line| {
+                let indent: String = line
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                (!indent.is_empty()).then_some(indent)
+            })
+            .unwrap_or_else(|| String::from(" "));
+        Style {
+            indent,
+            crlf: ours.contains("\r\n"),
+            ascii: [ours, theirs, base]
+                .into_iter()
+                .find_map(escapes)
+                .unwrap_or(false),
+            final_break: ours.ends_with('\n'),
+        }
+    }
+
+    /// `value` as indented JSON with line feeds and a final one, before
+    /// `finished`: `merge` puts the conflicted sources in between.
+    fn json(&self, value: &Value, numbers: &Numbers) -> String {
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::with_formatter(
+            &mut bytes,
+            Jupyter {
+                pretty: PrettyFormatter::with_indent(self.indent.as_bytes()),
+                ascii: self.ascii,
+                numbers,
+            },
+        );
+        // Writing JSON values to memory does not fail.
+        let _ = value.serialize(&mut serializer);
+        let mut text = String::from_utf8(bytes).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+
+    /// The file's text from `json`'s: its line ends and its last one.
+    fn finished(&self, mut text: String) -> String {
+        if !self.final_break && text.ends_with('\n') {
+            text.pop();
+        }
+        // Every line feed is between two values: those of the strings
+        // are escaped.
+        if self.crlf {
+            text = text.replace('\n', "\r\n");
+        }
+        text
+    }
+}
+
+/// Whether a JSON text escapes its characters outside ASCII: `None` when
+/// it has none, written either way.
+fn escapes(text: &str) -> Option<bool> {
+    if !text.is_ascii() {
+        return Some(false);
+    }
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        rest = &rest[at + 1..];
+        match rest.strip_prefix('u') {
+            Some(digits) => {
+                let unit = digits
+                    .get(..4)
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok());
+                if unit.is_some_and(|unit| unit >= 0x80) {
+                    return Some(true);
+                }
+            }
+            // Whatever is escaped, a backslash too, is not looked at again.
+            None => rest = rest.get(1..).unwrap_or(""),
+        }
+    }
+    None
 }
 
 /// Text none of the versions holds.
@@ -1181,36 +1544,151 @@ fn mark(texts: &[&str]) -> String {
     mark
 }
 
-/// The notebook as Jupyter writes it, with a final line break.
-fn write(value: &Value, indent: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(
-        &mut bytes,
-        Jupyter(PrettyFormatter::with_indent(indent.as_bytes())),
-    );
-    // Writing JSON values to memory does not fail.
-    let _ = value.serialize(&mut serializer);
-    let mut text = String::from_utf8(bytes).unwrap_or_default();
-    text.push('\n');
-    text
+/// The notebook as Jupyter writes it, in `style`.
+fn write(value: &Value, style: &Style, numbers: &Numbers) -> String {
+    style.finished(style.json(value, numbers))
 }
 
-/// Indented JSON with numbers as Python writes them, so that a number
-/// in a cell nobody touched (`1e-05` in an output) is written back as it
-/// was, and the next save in Jupyter changes nothing.
-struct Jupyter<'a>(PrettyFormatter<'a>);
+/// The numbers of the JSON texts read, as they are written there. A
+/// number read as a float and written back can be another one: a float of
+/// 17 digits a unit off, an integer above 64 bits as a float, `1e-05` as
+/// `1e-5`. So each number is read as its place in this table instead, and
+/// written back as its own text: a number nobody touched is never changed.
+/// Values read with one table are compared and written with that table.
+#[derive(Debug, Clone, Default)]
+struct Numbers {
+    texts: Vec<String>,
+    places: HashMap<String, u64>,
+}
+
+impl Numbers {
+    /// `text` as a value whose numbers are places in the table.
+    fn read(&mut self, text: &str) -> Result<Value, serde_json::Error> {
+        // Checked as it is first: the numbers' own syntax, and an error
+        // that tells where in the text.
+        serde_json::from_str::<serde::de::IgnoredAny>(text)?;
+        let mut placed = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+            placed.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if let Some(string) = rest.strip_prefix('"') {
+                // A string is passed as it is, to the quote that closes it.
+                let mut escaped = false;
+                let close = string.find(|c: char| {
+                    let closes = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closes
+                });
+                let end = close.map_or(rest.len(), |close| close + 2);
+                placed.push_str(&rest[..end]);
+                rest = &rest[end..];
+            } else {
+                let end = rest
+                    .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+                    .unwrap_or(rest.len());
+                placed.push_str(&self.place(&rest[..end]).to_string());
+                rest = &rest[end..];
+            }
+        }
+        placed.push_str(rest);
+        serde_json::from_str(&placed)
+    }
+
+    fn place(&mut self, number: &str) -> u64 {
+        if let Some(place) = self.places.get(number) {
+            return *place;
+        }
+        let place = self.texts.len() as u64;
+        self.texts.push(number.to_string());
+        self.places.insert(number.to_string(), place);
+        place
+    }
+
+    /// The value of a number written as `number`.
+    fn value(&mut self, number: &str) -> Value {
+        Value::from(self.place(number))
+    }
+
+    /// A number as it was written.
+    fn text(&self, place: u64) -> Option<&str> {
+        self.texts
+            .get(usize::try_from(place).ok()?)
+            .map(String::as_str)
+    }
+
+    /// A whole number's value.
+    fn whole(&self, value: Option<&Value>) -> Option<u64> {
+        self.text(value?.as_u64()?)?.parse().ok()
+    }
+
+    /// `value` as JSON on one line.
+    fn json(&self, value: &Value) -> String {
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, OneLine(self));
+        // Writing JSON values to memory does not fail.
+        let _ = value.serialize(&mut serializer);
+        String::from_utf8(bytes).unwrap_or_default()
+    }
+
+    /// Writes the number at `place`; a number that was not read from a
+    /// text (in the tests) is itself.
+    fn write<W: ?Sized + io::Write>(&self, writer: &mut W, place: u64) -> io::Result<()> {
+        match self.text(place) {
+            Some(text) => writer.write_all(text.as_bytes()),
+            None => write!(writer, "{place}"),
+        }
+    }
+}
+
+/// JSON on one line, with the numbers of a table.
+struct OneLine<'a>(&'a Numbers);
+
+impl serde_json::ser::Formatter for OneLine<'_> {
+    fn write_u64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u64) -> io::Result<()> {
+        self.0.write(writer, value)
+    }
+}
+
+/// Indented JSON as Python writes it, with the numbers of a table.
+struct Jupyter<'a> {
+    pretty: PrettyFormatter<'a>,
+    ascii: bool,
+    numbers: &'a Numbers,
+}
 
 impl serde_json::ser::Formatter for Jupyter<'_> {
-    fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        writer.write_all(python_float(value).as_bytes())
+    fn write_u64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u64) -> io::Result<()> {
+        self.numbers.write(writer, value)
+    }
+
+    fn write_string_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        if !self.ascii || fragment.is_ascii() {
+            return writer.write_all(fragment.as_bytes());
+        }
+        let mut units = [0u16; 2];
+        for character in fragment.chars() {
+            if character.is_ascii() {
+                writer.write_all(&[character as u8])?;
+                continue;
+            }
+            for unit in character.encode_utf16(&mut units) {
+                write!(writer, "\\u{unit:04x}")?;
+            }
+        }
+        Ok(())
     }
 
     fn begin_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_array(writer)
+        self.pretty.begin_array(writer)
     }
 
     fn end_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_array(writer)
+        self.pretty.end_array(writer)
     }
 
     fn begin_array_value<W: ?Sized + io::Write>(
@@ -1218,19 +1696,19 @@ impl serde_json::ser::Formatter for Jupyter<'_> {
         writer: &mut W,
         first: bool,
     ) -> io::Result<()> {
-        self.0.begin_array_value(writer, first)
+        self.pretty.begin_array_value(writer, first)
     }
 
     fn end_array_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_array_value(writer)
+        self.pretty.end_array_value(writer)
     }
 
     fn begin_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_object(writer)
+        self.pretty.begin_object(writer)
     }
 
     fn end_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_object(writer)
+        self.pretty.end_object(writer)
     }
 
     fn begin_object_key<W: ?Sized + io::Write>(
@@ -1238,48 +1716,15 @@ impl serde_json::ser::Formatter for Jupyter<'_> {
         writer: &mut W,
         first: bool,
     ) -> io::Result<()> {
-        self.0.begin_object_key(writer, first)
+        self.pretty.begin_object_key(writer, first)
     }
 
     fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.begin_object_value(writer)
+        self.pretty.begin_object_value(writer)
     }
 
     fn end_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.0.end_object_value(writer)
-    }
-}
-
-/// `value` as Python's `repr` writes a float: the shortest digits that
-/// read back the same, with an exponent under `1e-04` and from `1e+16`
-/// (`1e-05`, `1.5e+20`), and `.0` after a whole number.
-fn python_float(value: f64) -> String {
-    let shortest = format!("{value:e}");
-    let Some((mantissa, exponent)) = shortest.split_once('e') else {
-        return shortest;
-    };
-    let Ok(exponent) = exponent.parse::<i32>() else {
-        return shortest;
-    };
-    if !(-4..16).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{mantissa}e{sign}{:02}", exponent.abs());
-    }
-    let (sign, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", mantissa),
-    };
-    let digits: String = mantissa.chars().filter(|digit| *digit != '.').collect();
-    if exponent < 0 {
-        let zeros = "0".repeat(exponent.unsigned_abs() as usize - 1);
-        return format!("{sign}0.{zeros}{digits}");
-    }
-    let whole = exponent as usize + 1;
-    if digits.len() <= whole {
-        let zeros = "0".repeat(whole - digits.len());
-        format!("{sign}{digits}{zeros}.0")
-    } else {
-        format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+        self.pretty.end_object_value(writer)
     }
 }
 
@@ -1315,8 +1760,19 @@ mod tests {
                 "nbformat": 4,
                 "nbformat_minor": 5,
             }),
-            " ",
+            &jupyter(),
+            &Numbers::default(),
         )
+    }
+
+    /// Jupyter's own style: one space, a final line break.
+    fn jupyter() -> Style {
+        Style {
+            indent: String::from(" "),
+            crlf: false,
+            ascii: false,
+            final_break: true,
+        }
     }
 
     /// Stands for `git merge-file`: a conflict whenever both sides differ
@@ -1445,7 +1901,7 @@ mod tests {
                 0,
                 json!({"cell_type": "markdown", "id": "t", "metadata": {}, "source": [format!("# {title}\n"), "\n", "Notes"]}),
             );
-            write(&root, " ")
+            write(&root, &jupyter(), &Numbers::default())
         };
         let merge = merged(
             &with("Study", "1"),
@@ -1497,6 +1953,7 @@ mod tests {
         let as_theirs = saved("x = 3\nprint(x)\n");
         assert_eq!(as_theirs["execution_count"], 9);
         assert_eq!(as_theirs["outputs"], cells(&theirs)[0]["outputs"]);
+        assert_eq!(merge.ran[0].theirs.execution_count, "9");
         assert_eq!(saved("x = 2\nprint(x)\n")["execution_count"], 5);
         // Another source than either side ran: to run again.
         let typed = saved("x = 4\nprint(x)\n");
@@ -1643,7 +2100,7 @@ mod tests {
             if !extra.is_null() {
                 root["metadata"]["extra"] = extra;
             }
-            write(&root, " ")
+            write(&root, &jupyter(), &Numbers::default())
         };
         let merge = merged(
             &with("3.11.4", Value::Null),
@@ -1691,8 +2148,9 @@ mod tests {
     #[test]
     fn numbers_are_written_as_python_writes_them() {
         let text = "{\n \"a\": [\n  1e-05,\n  1e+16,\n  0.0001,\n  1000000000000000.0,\n  1.5e-07,\n  -2.5,\n  3.0,\n  12,\n  -0.0,\n  1.2345e+20,\n  123.456\n ]\n}\n";
-        let value: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(write(&value, " "), text);
+        let mut numbers = Numbers::default();
+        let value = numbers.read(text).unwrap();
+        assert_eq!(write(&value, &jupyter(), &numbers), text);
     }
 
     #[test]
@@ -1706,5 +2164,570 @@ mod tests {
             refused("{\"nbformat\": 3, \"worksheets\": []}"),
             "ours is not in the notebook format 4, the only one merged"
         );
+    }
+
+    /// `git merge-file --zdiff3`, as the session gives it to `merge`.
+    fn by_lines(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
+        let folder = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let files = [
+            file("ours", ours),
+            file("base", base),
+            file("theirs", theirs),
+        ];
+        let output = std::process::Command::new("git")
+            .args(["merge-file", "--stdout", "--zdiff3"])
+            .args(["-L", "ours", "-L", "base", "-L", "theirs"])
+            .args(&files)
+            .env("GIT_CONFIG_GLOBAL", folder.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        Ok(String::from_utf8(output.stdout).unwrap())
+    }
+
+    /// `text` in the format before 4.5: no cell has an id.
+    fn without_ids(text: &str) -> String {
+        let mut root: Value = serde_json::from_str(text).unwrap();
+        root["nbformat_minor"] = json!(4);
+        for cell in root["cells"].as_array_mut().unwrap() {
+            cell.as_object_mut().unwrap().shift_remove("id");
+        }
+        write(&root, &Style::of(text), &Numbers::default())
+    }
+
+    fn sources(text: &str) -> Vec<(String, String)> {
+        cells(text)
+            .iter()
+            .map(|cell| {
+                (
+                    cell["id"].as_str().unwrap_or("").to_string(),
+                    text_of(cell.get("source")),
+                )
+            })
+            .collect()
+    }
+
+    fn pair(id: &str, source: &str) -> (String, String) {
+        (id.to_string(), source.to_string())
+    }
+
+    /// A cell nobody touched keeps its numbers digit for digit: a float
+    /// of 17 digits, an integer above 64 bits, and forms Python does not
+    /// write.
+    #[test]
+    fn numbers_nobody_touched_are_written_back_digit_for_digit() {
+        let numbers = "0.0009221885624698875,\n      393.35362306983956,\n      \
+                       9.200864349327219,\n      123456789012345678901234567890,\n      \
+                       1E5,\n      1.50,\n      -0.0,\n      1e-05";
+        let with = |source: &str| {
+            notebook(&[("a", "load()", Some(1), "NUMBERS"), ("b", source, None, "")])
+                .replace("\"NUMBERS\"", numbers)
+        };
+        let (base, ours, theirs) = (with("x = 1"), with("x = 2"), with("x = 3"));
+        assert!(ours.contains(numbers));
+        let merge = merged(&base, &ours, &theirs, Outputs::Ours);
+        assert_eq!(merge.conflicts.len(), 1);
+        assert!(merge.text.contains(numbers), "{}", merge.text);
+        // And through the view, once the cell left is resolved.
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        assert_eq!(view.file(&["x = 2\n"]).unwrap(), ours);
+    }
+
+    mod written_back {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn number() -> impl Strategy<Value = String> {
+            prop_oneof![
+                any::<f64>()
+                    .prop_filter("finite", |value| value.is_finite())
+                    .prop_map(|value| format!("{value:?}")),
+                any::<f64>()
+                    .prop_filter("finite", |value| value.is_finite())
+                    .prop_map(|value| format!("{value:e}")),
+                any::<i64>().prop_map(|value| value.to_string()),
+                "[1-9][0-9]{20,40}",
+                "-?(0|[1-9][0-9]{0,2})\\.[0-9]{1,20}",
+                "[1-9](\\.[0-9]{1,5})?[eE][+-]?[0-9]{1,3}",
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// A notebook merged with itself is itself, byte for byte.
+            #[test]
+            fn a_notebook_merged_with_itself_is_unchanged(
+                numbers in proptest::collection::vec(number(), 1..8),
+                sources in proptest::collection::vec("[ -~é\u{1F600}\n]{0,40}", 0..6),
+                final_break in any::<bool>(),
+            ) {
+                let cells: Vec<(String, &str)> = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(index, source)| (format!("c{index}"), source.as_str()))
+                    .collect();
+                let cells: Vec<(&str, &str, Option<u32>, &str)> = cells
+                    .iter()
+                    .map(|(id, source)| (id.as_str(), *source, Some(3), "NUMBERS"))
+                    .collect();
+                let mut text = notebook(&cells)
+                    .replace("\"NUMBERS\"", &numbers.join(",\n      "));
+                if !final_break {
+                    text.pop();
+                }
+                let merge = merge(&text, &text, &text, Outputs::Ours, 7, &mut whole).unwrap();
+                prop_assert!(merge.conflicts.is_empty());
+                prop_assert_eq!(merge.text, text);
+            }
+        }
+    }
+
+    /// A cell whose id the other version has is that cell there, however
+    /// alike another cell's source is.
+    #[test]
+    fn a_cell_is_paired_by_its_id_before_its_source() {
+        let base = notebook(&[("a", "import x", None, ""), ("b", "plot()", None, "")]);
+        let ours = notebook(&[
+            ("a", "import x", None, ""),
+            ("n", "plot()", None, ""),
+            ("b", "plot()\nsave()", None, ""),
+        ]);
+        let theirs = notebook(&[("a", "import x", None, ""), ("b", "plot(x)", Some(4), "4")]);
+        let merge = merged(&base, &ours, &theirs, Outputs::Ours);
+        // `whole` conflicts on b, which both changed; n is ours' new cell.
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.conflicts[0].cell, 3);
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        let file = view.file(&["plot(x)\nsave()\n"]).unwrap();
+        assert_eq!(
+            sources(&file),
+            [
+                pair("a", "import x"),
+                pair("n", "plot()"),
+                pair("b", "plot(x)\nsave()")
+            ]
+        );
+        assert_eq!(cells(&file)[1]["outputs"], json!([]));
+    }
+
+    /// Without ids, a cell each side rewrote at one place is one cell
+    /// in conflict, not two cells kept.
+    #[test]
+    fn a_cell_both_sides_rewrote_without_ids_is_one_cell_in_conflict() {
+        let with = |first: &str| {
+            without_ids(&notebook(&[
+                (".", first, None, ""),
+                (".", "plot(x)", None, ""),
+            ]))
+        };
+        let merge = merged(
+            &with("x = 1"),
+            &with("x = 2"),
+            &with("x = 3"),
+            Outputs::Ours,
+        );
+        assert_eq!(merge.cells, 2);
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.conflicts[0].cell, 1);
+        assert_eq!(merge.settled.kept_both, 0);
+        // One side alone rewrote it: its text, once.
+        let merge = merged(
+            &with("x = 1"),
+            &with("x = 2"),
+            &with("x = 1"),
+            Outputs::Ours,
+        );
+        assert_eq!(
+            sources(&merge.text),
+            [pair("", "x = 2"), pair("", "plot(x)")]
+        );
+        // With ids, a cell replaced by a new one is deleted and added.
+        let ids =
+            |id: &str, first: &str| notebook(&[(id, first, None, ""), ("p", "plot(x)", None, "")]);
+        let merge = merged(
+            &ids("a", "x = 1"),
+            &ids("n", "x = 2"),
+            &ids("a", "x = 3"),
+            Outputs::Ours,
+        );
+        assert!(merge.conflicts.is_empty());
+        assert_eq!(
+            sources(&merge.text),
+            [pair("a", "x = 3"), pair("n", "x = 2"), pair("p", "plot(x)")]
+        );
+    }
+
+    /// A cell one side moved and the other edited is there once, where
+    /// it was moved to, with the edit.
+    #[test]
+    fn a_cell_moved_by_one_side_and_edited_by_the_other_is_not_doubled() {
+        let a = "load()\nclean()\nshow()";
+        let base = notebook(&[
+            ("a", a, None, ""),
+            ("b", "b = 1", None, ""),
+            ("c", "c = 1", None, ""),
+        ]);
+        let moved = notebook(&[
+            ("b", "b = 1", None, ""),
+            ("c", "c = 1", None, ""),
+            ("a", a, None, ""),
+        ]);
+        let edited = notebook(&[
+            ("a", "load()\nclean()\nshow(5)", Some(2), "5"),
+            ("b", "b = 1", None, ""),
+            ("c", "c = 1", None, ""),
+        ]);
+        let expected = [
+            pair("b", "b = 1"),
+            pair("c", "c = 1"),
+            pair("a", "load()\nclean()\nshow(5)"),
+        ];
+        let merge = merged(&base, &moved, &edited, Outputs::Ours);
+        assert!(merge.conflicts.is_empty());
+        assert_eq!(sources(&merge.text), expected);
+        assert_eq!(cells(&merge.text)[2]["execution_count"], 2);
+        let merge = merged(&base, &edited, &moved, Outputs::Ours);
+        assert_eq!(sources(&merge.text), expected);
+
+        // Moved by both to other places: once, where ours has it.
+        let theirs = notebook(&[
+            ("b", "b = 1", None, ""),
+            ("a", a, None, ""),
+            ("c", "c = 1", None, ""),
+        ]);
+        let merge = merged(&base, &moved, &theirs, Outputs::Ours);
+        assert_eq!(
+            sources(&merge.text),
+            [pair("b", "b = 1"), pair("c", "c = 1"), pair("a", a)]
+        );
+        // Moved by one, deleted by the other: kept, and counted.
+        let deleted = notebook(&[("b", "b = 1", None, ""), ("c", "c = 1", None, "")]);
+        for (ours, theirs) in [(&moved, &deleted), (&deleted, &moved)] {
+            let merge = merged(&base, ours, theirs, Outputs::Ours);
+            assert_eq!(sources(&merge.text), sources(&moved));
+            assert_eq!(merge.settled.kept_changed, 1);
+        }
+    }
+
+    /// A conflicted cell resolved with another source than a side's has
+    /// neither side's outputs, whatever the file held for it.
+    #[test]
+    fn a_cell_resolved_as_both_sides_has_no_outputs() {
+        let ours = notebook(&[("a", "MARK\nprint(x)", Some(7), "theirs ran")]);
+        let text = ours.replace(
+            "    \"MARK\\n\",\n",
+            "<<<<<<< ours\n    \"x = 2\\n\",\n||||||| base\n    \"x = 1\\n\",\n=======\n    \"x = 3\\n\",\n>>>>>>> theirs\n",
+        );
+        assert_ne!(text, ours);
+        let view = View::of(&text, &conflict::parse(&text).unwrap(), 7).unwrap();
+        // Not as `merge` writes a conflicted source, which `viewed` has.
+        assert!(!view.in_cells());
+        assert!(viewed().1.in_cells());
+        let cell = cells(&view.file(&["x = 2\nx = 3\n"]).unwrap())[0].clone();
+        assert_eq!(cell["source"], json!(["x = 2\n", "x = 3\n", "print(x)"]));
+        assert_eq!(cell["outputs"], json!([]));
+        assert_eq!(cell["execution_count"], Value::Null);
+    }
+
+    /// Lines each side changed in one cell are merged by `git merge-file`,
+    /// and the cell is to run again.
+    #[test]
+    fn a_source_both_sides_changed_on_other_lines_is_merged() {
+        let source = |first: &str, last: &str| format!("{first}\nb = 2\nc = 3\nd = 4\n{last}");
+        let base = notebook(&[("a", &source("a = 1", "e = 5"), Some(1), "1")]);
+        let ours = notebook(&[("a", &source("a = 10", "e = 5"), Some(2), "2")]);
+        let theirs = notebook(&[("a", &source("a = 1", "e = 50"), Some(3), "3")]);
+        let merge = merge(&base, &ours, &theirs, Outputs::Ours, 7, &mut by_lines).unwrap();
+        assert!(merge.conflicts.is_empty());
+        assert_eq!(merge.settled.sources, 1);
+        assert_eq!(merge.settled.cleared, 1);
+        let cell = cells(&merge.text)[0].clone();
+        assert_eq!(text_of(cell.get("source")), source("a = 10", "e = 50"));
+        assert_eq!(cell["outputs"], json!([]));
+        assert_eq!(cell["execution_count"], Value::Null);
+        // The same line: left to the editor, with the lines around it.
+        let theirs = notebook(&[("a", &source("a = 100", "e = 5"), Some(3), "3")]);
+        let merge = super::merge(&base, &ours, &theirs, Outputs::Ours, 7, &mut by_lines).unwrap();
+        assert_eq!(merge.conflicts.len(), 1);
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        assert_eq!(view.side(0, false), Some("a = 100\n"));
+    }
+
+    /// What the format allows besides Jupyter's usual file: no ids, a
+    /// source in one string, raw cells, attachments.
+    #[test]
+    fn older_and_rarer_forms_of_a_notebook_are_merged() {
+        let with = |title: &str, code: &str, image: &str| {
+            format!(
+                "{{\n \"cells\": [\n  {{\n   \"attachments\": {{\n    \"a.png\": {{\n     \"image/png\": \"{image}\"\n    }}\n   }},\n   \"cell_type\": \"markdown\",\n   \"metadata\": {{}},\n   \"source\": \"{title}\"\n  }},\n  {{\n   \"cell_type\": \"raw\",\n   \"metadata\": {{}},\n   \"source\": [\n    \"---\\n\",\n    \"title: x\"\n   ]\n  }},\n  {{\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"metadata\": {{}},\n   \"outputs\": [],\n   \"source\": \"{code}\"\n  }}\n ],\n \"metadata\": {{}},\n \"nbformat\": 4,\n \"nbformat_minor\": 2\n}}\n"
+            )
+        };
+        let base = with("# Title\\nText", "x = 1", "AAAA");
+        let ours = with("# Title\\nText", "x = 1", "BBBB");
+        let theirs = with("# Title\\nText", "x = 2\\ny = 3", "AAAA");
+        let merge = merged(&base, &ours, &theirs, Outputs::Ours);
+        assert!(merge.conflicts.is_empty());
+        // Ours' image, theirs' code, in the forms they were written in.
+        assert_eq!(merge.text, with("# Title\\nText", "x = 2\\ny = 3", "BBBB"));
+        assert!(!merge.text.contains("\"id\""));
+        // A source in one string left in conflict is resolved like another.
+        let ours = with("# Title\\nText", "x = 5", "AAAA");
+        let merge = merged(&base, &ours, &theirs, Outputs::Ours);
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.conflicts[0].kind, "code");
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        assert!(
+            view.text()
+                .contains("# %% Cell 2 [raw]\n# ---\n# title: x\n")
+        );
+        let file = view.file(&["x = 5\n"]).unwrap();
+        assert_eq!(cells(&file)[2]["source"], json!(["x = 5"]));
+        assert_eq!(cells(&file)[0]["source"], json!("# Title\nText"));
+    }
+
+    /// The file is written as ours is: its line ends, and its characters
+    /// outside ASCII escaped when ours escapes them.
+    #[test]
+    fn line_ends_and_escapes_are_kept_as_ours_has_them() {
+        let with = |second: &str| {
+            notebook(&[("a", "print('é😀')", Some(1), "é"), ("b", second, None, "")])
+        };
+        let (base, ours, theirs) = (with("x = 1"), with("x = 2"), with("y = 'è'"));
+        assert!(ours.contains("\"print('é😀')\""));
+        let crlf = |text: &str| text.replace('\n', "\r\n");
+        let merge = merged(&crlf(&base), &crlf(&ours), &crlf(&base), Outputs::Ours);
+        assert_eq!(merge.text, crlf(&ours));
+        let merge = merged(&crlf(&base), &crlf(&ours), &crlf(&theirs), Outputs::Ours);
+        assert_eq!(merge.conflicts.len(), 1);
+        assert!(!merge.text.replace("\r\n", "").contains('\n'));
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        assert_eq!(view.file(&["x = 2\n"]).unwrap(), crlf(&ours));
+        assert_eq!(
+            finish(&crlf(&ours.replace("\"x = 2\"", "\"x = 2\\n\",\n    \"\""))),
+            Some(crlf(&ours))
+        );
+
+        let escaped = |text: &str| {
+            text.replace('é', "\\u00e9")
+                .replace('è', "\\u00e8")
+                .replace('😀', "\\ud83d\\ude00")
+        };
+        assert!(escaped(&ours).contains("\"print('\\u00e9\\ud83d\\ude00')\""));
+        let merge = merged(
+            &escaped(&base),
+            &escaped(&ours),
+            &escaped(&base),
+            Outputs::Ours,
+        );
+        assert_eq!(merge.text, escaped(&ours));
+        // Theirs' new text is escaped as ours escapes its own.
+        let merge = merged(&escaped(&base), &escaped(&base), &theirs, Outputs::Ours);
+        assert_eq!(merge.text, escaped(&theirs));
+        // A backslash before a `u` is not an escape.
+        let plain = with("'\\\\u00e9'");
+        assert_eq!(
+            merged(&plain, &plain, &theirs, Outputs::Ours).text,
+            theirs.replace("x = 1", "y = 'è'")
+        );
+    }
+
+    /// A version the index does not have is told as such, not as bad JSON.
+    #[test]
+    fn a_notebook_one_side_deleted_is_refused_with_its_reason() {
+        let good = notebook(&[]);
+        assert_eq!(
+            merge(&good, "", &good, Outputs::Ours, 7, &mut whole).unwrap_err(),
+            "ours has no notebook: that side deleted the file"
+        );
+        assert_eq!(
+            merge(&good, &good, " \n", Outputs::Ours, 7, &mut whole).unwrap_err(),
+            "theirs has no notebook: that side deleted the file"
+        );
+    }
+
+    /// A markdown line typed without the view's comment sign is kept
+    /// whole, a heading too.
+    #[test]
+    fn a_heading_typed_without_the_comment_sign_keeps_its_signs() {
+        let (_, view) = viewed();
+        let file = view
+            .file(&["## Section\n#\n# Kept\n#Tag\n", "x = 2\nprint(x)\n"])
+            .unwrap();
+        assert_eq!(
+            cells(&file)[0]["source"],
+            json!(["## Section\n", "\n", "Kept\n", "#Tag"])
+        );
+    }
+
+    /// A cell resolved by hand in the file, its markers taken off, ends
+    /// as Jupyter writes it when the others are saved.
+    #[test]
+    fn a_cell_resolved_by_hand_loses_the_empty_string_left_at_its_end() {
+        let (merge, _) = viewed();
+        // The first conflict as ours, in the file itself.
+        let (mut text, mut part, mut done) = (String::new(), 0, false);
+        for line in merge.text.split_inclusive('\n') {
+            match part {
+                0 if !done && line.starts_with("<<<<<<<") => part = 1,
+                1 if line.starts_with("|||||||") => part = 2,
+                2 if line.starts_with(">>>>>>>") => (part, done) = (0, true),
+                2 => {}
+                _ => text.push_str(line),
+            }
+        }
+        let view = View::of(&text, &conflict::parse(&text).unwrap(), 7).unwrap();
+        let file = view.file(&["x = 2\nprint(x)\n"]).unwrap();
+        assert_eq!(
+            cells(&file)[0]["source"],
+            json!(["# Our study\n", "\n", "Notes"])
+        );
+    }
+
+    /// Found by fuzzing: an id used twice, in a cell whose type is its
+    /// last key, was given again at a place past the cell's end.
+    #[test]
+    fn an_id_used_twice_is_given_again_wherever_the_cell_s_type_is() {
+        let text = "{\n \"cells\": [\n  {\n   \"id\": \"a\",\n   \"source\": [],\n   \"cell_type\": \"markdown\"\n  },\n  {\n   \"id\": \"a\",\n   \"source\": [],\n   \"cell_type\": \"markdown\"\n  }\n ],\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n";
+        let merge = merged(text, text, text, Outputs::Ours);
+        let cells = cells(&merge.text);
+        assert_eq!(cells[0]["id"], "a");
+        assert_ne!(cells[1]["id"], "a");
+        // The key stays where the cell has it.
+        assert!(merge.text.contains(&format!(
+            "  {{\n   \"id\": {},\n   \"source\": [],\n   \"cell_type\": \"markdown\"\n  }}\n ]",
+            cells[1]["id"]
+        )));
+    }
+
+    /// Cells rewritten where they were are paired by their place, further
+    /// down the notebook too, and when one version alone has ids.
+    #[test]
+    fn cells_rewritten_in_place_are_paired_wherever_they_are() {
+        let with = |second: &str, third: &str| {
+            notebook(&[
+                ("k", "keep = 1", None, ""),
+                (".", second, None, ""),
+                (".", third, None, ""),
+                ("z", "end = 1", None, ""),
+            ])
+        };
+        let base = without_ids(&with("a = 1", "b = 1"));
+        // Ours has ids, as a newer Jupyter gives them; theirs has none.
+        let ours = with("first()", "second()")
+            .replacen("\".\"", "\"x\"", 1)
+            .replacen("\".\"", "\"y\"", 1);
+        let theirs = without_ids(&with("a = 1", "b = 2"));
+        let merge = merged(&base, &ours, &theirs, Outputs::Ours);
+        // The second is ours' rewrite; the third both changed.
+        assert_eq!(merge.cells, 4);
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.conflicts[0].cell, 3);
+        assert_eq!(merge.conflicts[0].preview, "second()");
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        assert_eq!(
+            sources(&view.file(&["b = 2\n"]).unwrap()),
+            [
+                pair("k", "keep = 1"),
+                pair("x", "first()"),
+                pair("y", "b = 2"),
+                pair("z", "end = 1")
+            ]
+        );
+        // Another count of cells on each side: deleted and added.
+        let fewer = without_ids(&notebook(&[
+            ("k", "keep = 1", None, ""),
+            (".", "other()", None, ""),
+            ("z", "end = 1", None, ""),
+        ]));
+        let merge = merged(&base, &fewer, &base, Outputs::Ours);
+        assert_eq!(
+            sources(&merge.text),
+            [
+                pair("", "keep = 1"),
+                pair("", "other()"),
+                pair("", "end = 1")
+            ]
+        );
+    }
+
+    /// The longest run of pairs, the common start and end taken first
+    /// without comparing the rest with them.
+    #[test]
+    fn pairs_are_found_from_both_ends() {
+        let same = |a: &u32, b: &u32| a == b;
+        assert_eq!(align_by(&[1], &[1, 1], same), [(0, 0)]);
+        assert_eq!(align_by(&[1, 1], &[1], same), [(0, 0)]);
+        assert_eq!(align_by(&[1, 2, 3], &[1, 9, 3], same), [(0, 0), (2, 2)]);
+        assert_eq!(
+            align_by(&[1, 2, 3, 4], &[2, 9, 3, 4], same),
+            [(1, 0), (2, 2), (3, 3)]
+        );
+        assert_eq!(align_by::<u32>(&[], &[1], same), []);
+
+        let long: Vec<u32> = (0..1000).collect();
+        let mut changed = long.clone();
+        changed[500] = 5000;
+        let compared = std::cell::Cell::new(0);
+        let pairs = align_by(&long, &changed, |a, b| {
+            compared.set(compared.get() + 1);
+            a == b
+        });
+        assert_eq!(pairs.len(), 999);
+        // Each cell once from its end, and the one in the middle.
+        assert!(compared.get() <= 1003, "{}", compared.get());
+    }
+
+    /// The file's own indentation is kept, spaces or tabs.
+    #[test]
+    fn the_indentation_is_ours() {
+        let one = notebook(&[("a", "x = 1", None, "")]);
+        for indent in ["  ", "\t"] {
+            let text: String = one
+                .lines()
+                .map(|line| {
+                    let depth = line.len() - line.trim_start().len();
+                    format!("{}{}\n", indent.repeat(depth), line.trim_start())
+                })
+                .collect();
+            assert_ne!(text, one);
+            assert_eq!(merged(&text, &text, &text, Outputs::Ours).text, text);
+        }
+    }
+
+    /// Many cells are aligned without comparing each with each.
+    #[test]
+    fn a_long_notebook_with_one_cell_changed_is_merged_quickly() {
+        let sources: Vec<String> = (0..3000)
+            .map(|index| format!("x{index} = {index}"))
+            .collect();
+        let with = |changed: &str| {
+            let cells: Vec<(&str, &str, Option<u32>, &str)> = sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    (
+                        ".",
+                        if index == 1500 {
+                            changed
+                        } else {
+                            source.as_str()
+                        },
+                        None,
+                        "",
+                    )
+                })
+                .collect();
+            without_ids(&notebook(&cells))
+        };
+        let started = std::time::Instant::now();
+        let merge = merged(&with("a"), &with("b"), &with("a"), Outputs::Ours);
+        assert_eq!(merge.cells, 3000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -836,7 +836,7 @@ struct SpecialSamples: OverviewSource {
                 NotebookCellInfo(cell: 7, kind: "code", preview: "df = pd.read_csv(\"data/visits.csv\", sep=\";\")"),
                 NotebookCellInfo(cell: 19, kind: "markdown", preview: "## Results by region"),
             ],
-            outputs: 23, cleared: 3, sources: 1, metadata: 2, keptBoth: 1, keptChanged: 0
+            outputs: 23, cleared: 3, sources: 1, metadata: 2, keptBoth: 1, keptChanged: 0, edited: false
         )
     }
 

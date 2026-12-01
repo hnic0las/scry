@@ -98,7 +98,7 @@ final class FakeOverview: OverviewSource, @unchecked Sendable {
     var notebookInfo = NotebookInfo(
         oursLabel: "main", theirsLabel: "feature", cells: 12,
         conflicts: [NotebookCellInfo(cell: 4, kind: "code", preview: "df = load()")],
-        outputs: 5, cleared: 1, sources: 0, metadata: 1, keptBoth: 0, keptChanged: 0
+        outputs: 5, cleared: 1, sources: 0, metadata: 1, keptBoth: 0, keptChanged: 0, edited: false
     )
 
     func notebook(path: String, outputs: NotebookOutputs) throws -> NotebookInfo { notebookInfo }

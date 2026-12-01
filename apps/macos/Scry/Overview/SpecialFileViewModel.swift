@@ -219,7 +219,9 @@ final class SpecialFileViewModel {
             return "\(lockfile.tool) writes this file: don't merge it by hand. Take one side\(lines), then run the command below to bring in the other side's changes."
         case .notebook:
             guard let notebook else { return "" }
-            let again = notebookIsResolved ? "This notebook has no conflict left: merging it again replaces what the file holds. " : ""
+            let again = notebookIsResolved
+                ? "This notebook has no conflict left: merging it again replaces what the file holds. "
+                : notebook.edited ? "This notebook was edited since git merged it: merging it cell by cell starts again from the two sides and replaces those edits. " : ""
             let left = notebook.conflicts.count
             return left == 0
                 ? "\(again)Merged cell by cell, nothing is left to choose: the notebook opens in Jupyter again."

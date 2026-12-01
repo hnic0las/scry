@@ -2246,3 +2246,205 @@ fn a_notebook_from_git_mergetool_is_shown_as_code() {
     );
     assert_eq!(saved["cells"][0]["execution_count"], 5);
 }
+
+/// `text` with its first conflict resolved by hand as theirs, as in
+/// another editor.
+fn first_conflict_as_theirs(text: &str) -> String {
+    let (mut edited, mut part, mut done) = (String::new(), 0, false);
+    for line in text.split_inclusive('\n') {
+        match part {
+            0 if !done && line.starts_with("<<<<<<<") => part = 1,
+            1 if line.starts_with("=======") => part = 2,
+            1 => {}
+            2 if line.starts_with(">>>>>>>") => (part, done) = (0, true),
+            _ => edited.push_str(line),
+        }
+    }
+    edited
+}
+
+/// A notebook edited since git merged it is merged cell by cell from its
+/// three versions all the same, but writing it, which replaces those
+/// edits, is refused until asked for.
+#[test]
+fn a_notebook_edited_since_git_merged_it_is_not_written_over_unasked() {
+    use scry_core::command::{Command, CommandError};
+    use scry_core::session::{NotebookFile, SaveError};
+
+    let repo = stopped_merge(|repo, side| {
+        let text = match side {
+            "base" => notebook(&[
+                ("import pandas as pd\n", 1, "\n"),
+                ("df.head()", 2, "base\n"),
+            ]),
+            "feature" => notebook(&[
+                ("import pandas as pd\n", 3, "\n"),
+                ("df.head(3)", 4, "feature\n"),
+            ]),
+            _ => notebook(&[
+                ("import pandas as pd\n", 5, "\n"),
+                ("df.head(9)", 6, "main\n"),
+            ]),
+        };
+        fs::write(repo.path().join("study.ipynb"), text).unwrap();
+        repo.ok(&["add", "--all"]);
+    });
+    let git = repo.cli();
+    let path = repo.path().join("study.ipynb");
+    let overview = Overview::new(repo.path());
+    let as_git_wrote = fs::read_to_string(&path).unwrap();
+
+    // As git wrote it: nothing to ask, and what the merge settled is told.
+    let session = scry_core::session::open_file(&git, &path).unwrap();
+    assert!(!session.replaces_edits());
+    assert_eq!(session.notebook_settled().unwrap().outputs, 1);
+    assert_eq!(
+        overview.notebook_file(&git, "study.ipynb"),
+        NotebookFile::AsGitWrote
+    );
+
+    let edited = first_conflict_as_theirs(&as_git_wrote);
+    assert_ne!(edited, as_git_wrote);
+    assert!(edited.contains("<<<<<<<"));
+    fs::write(&path, &edited).unwrap();
+    assert_eq!(
+        overview.notebook_file(&git, "study.ipynb"),
+        NotebookFile::Edited
+    );
+    let mut session = scry_core::session::open_file(&git, &path).unwrap();
+    assert!(session.shows_notebook());
+    assert!(session.replaces_edits());
+    assert_eq!(session.conflict_count(), 1);
+    session
+        .apply(Command::Choose {
+            conflict: 0,
+            candidate: scry_core::resolution::CandidateKind::Ours,
+        })
+        .unwrap();
+    assert!(matches!(
+        session.apply(Command::Save { overwrite: false }),
+        Err(CommandError::Save(SaveError::ReplacesEdits(_)))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    session.apply(Command::Save { overwrite: true }).unwrap();
+    assert!(!session.replaces_edits());
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["cells"][0]["execution_count"], 5);
+    assert_eq!(
+        saved["cells"][1]["source"],
+        serde_json::json!(["df.head(9)"])
+    );
+    assert_eq!(
+        overview.notebook_file(&git, "study.ipynb"),
+        NotebookFile::InCells
+    );
+
+    // Through `git mergetool`'s files too.
+    fs::write(&path, &edited).unwrap();
+    let folder = repo.path().join("versions");
+    fs::create_dir(&folder).unwrap();
+    let version = |stage: u8, name: &str| {
+        let file = folder.join(name);
+        let shown =
+            scry_core::git::Git::run(&git, &["show", &format!(":{stage}:study.ipynb")]).unwrap();
+        fs::write(&file, shown).unwrap();
+        file
+    };
+    let files = scry_core::session::MergetoolFiles {
+        base: version(1, "base.ipynb"),
+        local: version(2, "local.ipynb"),
+        remote: version(3, "remote.ipynb"),
+        merged: path.clone(),
+    };
+    let session = scry_core::session::load(&git, &files, "Main", "Feature").unwrap();
+    assert!(session.replaces_edits());
+    fs::write(&path, &as_git_wrote).unwrap();
+    let session = scry_core::session::load(&git, &files, "Main", "Feature").unwrap();
+    assert!(!session.replaces_edits());
+
+    // Scry's own cell merge, written by the overview, is not an edit.
+    let mut overview = Overview::new(repo.path());
+    overview.refresh(&git).unwrap();
+    overview
+        .apply(
+            &git,
+            scry_core::overview::OverviewCommand::MergeNotebook {
+                path: String::from("study.ipynb"),
+                outputs: scry_core::notebook::Outputs::Ours,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        overview.notebook_file(&git, "study.ipynb"),
+        NotebookFile::InCells
+    );
+    let session = scry_core::session::open_file(&git, &path).unwrap();
+    assert!(!session.replaces_edits());
+    assert_eq!(session.notebook_settled(), None);
+    assert_eq!(session.conflict_count(), 1);
+}
+
+/// Git's own line merge can leave a conflict in a cell's source alone,
+/// with theirs' outputs merged around it. The cell resolved as both sides
+/// is neither side's run: its outputs are cleared.
+#[test]
+fn a_notebook_cell_resolved_as_both_sides_is_to_run_again() {
+    use scry_core::command::Command;
+
+    let repo = stopped_merge(|repo, side| {
+        let text = match side {
+            "base" => notebook(&[("x = 1\nprint(x)\nend()", 1, "one\n")]),
+            "feature" => notebook(&[("x = 3\nprint(x)\nend()", 7, "theirs ran\n")]),
+            _ => notebook(&[("x = 2\nprint(x)\nend()", 1, "one\n")]),
+        };
+        fs::write(repo.path().join("study.ipynb"), text).unwrap();
+        repo.ok(&["add", "--all"]);
+    });
+    let git = repo.cli();
+    let path = repo.path().join("study.ipynb");
+    // The file holds theirs' run, and one conflict in the source.
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(written.contains("\"execution_count\": 7"));
+    assert_eq!(written.matches("<<<<<<<").count(), 1);
+
+    let saved = |candidate| {
+        fs::write(&path, &written).unwrap();
+        let mut session = scry_core::session::open_file(&git, &path).unwrap();
+        assert!(!session.replaces_edits());
+        assert_eq!(session.conflict_count(), 1);
+        session
+            .apply(Command::Choose {
+                conflict: 0,
+                candidate,
+            })
+            .unwrap();
+        session.apply(Command::Save { overwrite: false }).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        saved["cells"][0].clone()
+    };
+    let both = saved(scry_core::resolution::CandidateKind::OursThenTheirs);
+    assert_eq!(
+        both["source"],
+        serde_json::json!(["x = 2\n", "x = 3\n", "print(x)\n", "end()"])
+    );
+    assert_eq!(both["execution_count"], serde_json::Value::Null);
+    assert_eq!(both["outputs"], serde_json::json!([]));
+    // As one side has it: that side's run.
+    let theirs = saved(scry_core::resolution::CandidateKind::Theirs);
+    assert_eq!(theirs["execution_count"], 7);
+    assert_eq!(theirs["outputs"][0]["text"][0], "theirs ran\n");
+    let ours = saved(scry_core::resolution::CandidateKind::Ours);
+    assert_eq!(ours["execution_count"], 1);
+
+    // Such a file is git's, not Scry's cell merge: opened from the three
+    // versions, and an edit made to it is told before it is replaced.
+    fs::write(&path, &written).unwrap();
+    let session = scry_core::session::open_file(&git, &path).unwrap();
+    assert!(session.notebook_settled().is_some());
+    fs::write(&path, written.replace("\"end()\"", "\"end(1)\"")).unwrap();
+    let session = scry_core::session::open_file(&git, &path).unwrap();
+    assert!(session.replaces_edits());
+    assert_eq!(session.conflict(0).ours.text, "x = 2\n");
+}

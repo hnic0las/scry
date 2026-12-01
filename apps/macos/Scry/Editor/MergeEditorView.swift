@@ -66,7 +66,8 @@ struct MergeEditorView: View {
                     verification: viewModel.verification,
                     written: viewModel.written,
                     language: viewModel.language,
-                    watching: viewModel.inspector.watching
+                    watching: viewModel.inspector.watching,
+                    notebookNotes: viewModel.notebookNotes
                 )
             }
             .background(Theme.Surfaces.pane)
@@ -125,7 +126,7 @@ struct MergeEditorView: View {
         } message: {
             Text("\(viewModel.resolvedSummary). Your choices are not written to \(viewModel.title) and will be lost.")
         }
-        .alert("The file changed on disk", isPresented: $viewModel.confirmingOverwrite) {
+        .alert(viewModel.overwriteTitle, isPresented: $viewModel.confirmingOverwrite) {
             Button("Overwrite", role: .destructive) { viewModel.overwrite() }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -449,11 +450,23 @@ struct StatusBar: View {
     /// Whether a Claude Code session watches the repository; `nil`
     /// outside a repository or without Scry's plugin.
     var watching: Bool?
+    /// What merging a notebook cell by cell settled without asking.
+    var notebookNotes: [String] = []
 
     var body: some View {
         HStack(spacing: 16) {
-            Text(resolved)
-            verificationLabel
+            Text(resolved).layoutPriority(1)
+            verificationLabel.layoutPriority(1)
+            if !notebookNotes.isEmpty {
+                // The symbol alone when the bar is short: the sentences
+                // are in its help either way.
+                ViewThatFits(in: .horizontal) {
+                    Label("Merged cell by cell", systemImage: "rectangle.stack")
+                    Image(systemName: "rectangle.stack")
+                }
+                .help("Settled without asking:\n" + notebookNotes.joined(separator: "\n"))
+                .accessibilityLabel("Merged cell by cell. " + notebookNotes.joined(separator: ". "))
+            }
             Spacer()
             if let watching {
                 Presence(watching: watching)

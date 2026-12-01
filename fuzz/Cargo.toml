@@ -84,3 +84,10 @@ path = "fuzz_targets/blame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "notebook"
+path = "fuzz_targets/notebook.rs"
+test = false
+doc = false
+bench = false

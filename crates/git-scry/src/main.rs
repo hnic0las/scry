@@ -227,6 +227,11 @@ enum Command {
         /// Without asking, write the file even when it does not parse.
         #[arg(long)]
         allow_invalid: bool,
+        /// Without asking, write a notebook edited since git merged it:
+        /// it is merged again cell by cell from its three versions, and
+        /// the edits made to the file are lost.
+        #[arg(long)]
+        replace_edits: bool,
         /// Resolve in the Scry app instead of the terminal, and wait for
         /// its window to close. The app is $SCRY_APP, the bundle this
         /// git-scry belongs to, /Applications/Scry.app or
@@ -237,7 +242,7 @@ enum Command {
             value_name = "PATH",
             num_args = 0..=1,
             require_equals = true,
-            conflicts_with_all = ["takes", "suggested", "allow_invalid"]
+            conflicts_with_all = ["takes", "suggested", "allow_invalid", "replace_edits"]
         )]
         app: Option<Option<PathBuf>>,
     },
@@ -297,12 +302,14 @@ fn main() -> ExitCode {
             takes,
             suggested,
             allow_invalid,
+            replace_edits,
             app: None,
         } => resolve::run(resolve::Options {
             files: resolve::files(&base, &local, &remote, &merged),
             takes,
             suggested,
             allow_invalid,
+            replace_edits,
         }),
     }
 }
@@ -370,6 +377,9 @@ fn list_conflicts(file: &Path) -> ExitCode {
     };
 
     let count = session.conflict_count();
+    for note in resolve::notebook_notes(&session) {
+        println!("{}: {note}", file.display());
+    }
     if count == 0 && session.shows_notebook() {
         // The file still holds git's markers until Scry writes it.
         println!(

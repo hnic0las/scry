@@ -181,6 +181,20 @@ final class MergeModel {
         document.changedOnDisk()
     }
 
+    /// The file is a notebook edited since git merged it: it is shown
+    /// merged again cell by cell from its three versions, and a save
+    /// without `overwrite`, which would replace those edits, is refused
+    /// like a file changed on disk.
+    func replacesEdits() -> Bool {
+        document.replacesEdits()
+    }
+
+    /// What merging a notebook cell by cell settled without asking when
+    /// it opened, a sentence each.
+    func notebookNotes() -> [String] {
+        document.notebookNotes()
+    }
+
     /// Writes the result. Refuses a file changed on disk since it was
     /// opened, unless `overwrite`.
     @discardableResult

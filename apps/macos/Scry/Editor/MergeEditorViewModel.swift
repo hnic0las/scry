@@ -500,14 +500,34 @@ final class MergeEditorViewModel {
 
     // MARK: Alerts
 
-    var overwriteMessage: String {
-        "\(model.header.fileName) changed on disk since Scry opened it, in another editor or through git. Writing this result replaces those changes."
+    /// Writing replaces edits made to a notebook since git merged it,
+    /// the file being otherwise what Scry opened.
+    private var replacesEdits: Bool {
+        !model.changedOnDisk() && model.replacesEdits()
     }
+
+    var overwriteTitle: String {
+        replacesEdits ? "The notebook was edited since git merged it" : "The file changed on disk"
+    }
+
+    var overwriteMessage: String {
+        if replacesEdits {
+            return "\(model.header.fileName) was edited since git merged it, in another editor. Scry merged it again cell by cell from the two sides: writing this result replaces those edits."
+        }
+        return "\(model.header.fileName) changed on disk since Scry opened it, in another editor or through git. Writing this result replaces those changes."
+    }
+
+    /// What merging the notebook cell by cell settled without asking
+    /// when it opened; empty for another file.
+    var notebookNotes: [String] { model.notebookNotes() }
 
     var invalidWriteMessage: String {
         guard case .doesNotParse(let line) = model.status.merged else { return "" }
         let parse = "\(model.header.fileName) does not parse as \(languageName) near line \(line)."
         guard invalidWriteOverwrites else { return parse }
+        if replacesEdits {
+            return parse + " It was also edited since git merged it, and Scry merged it again cell by cell from the two sides: writing replaces those edits."
+        }
         return parse + " It also changed on disk since Scry opened it, in another editor or through git: writing replaces those changes."
     }
 
@@ -598,7 +618,7 @@ final class MergeEditorViewModel {
     func markResolved() {
         guard canMarkResolved else { return }
         if case .doesNotParse = model.status.merged {
-            invalidWriteOverwrites = model.changedOnDisk()
+            invalidWriteOverwrites = model.changedOnDisk() || model.replacesEdits()
             confirmingInvalidWrite = true
         } else {
             write()

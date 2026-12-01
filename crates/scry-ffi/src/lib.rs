@@ -79,7 +79,9 @@ pub enum ScryError {
     Failed {
         message: String,
     },
-    /// The file changed on disk since it was opened; saving again with
+    /// The file changed on disk since it was opened, or it is a notebook
+    /// edited since git merged it, which Scry merged again from its three
+    /// versions (`MergeDocument::replaces_edits`): saving again with
     /// `overwrite` writes over it.
     ChangedOnDisk {
         message: String,
@@ -786,11 +788,13 @@ impl MergeDocument {
         };
         match self.lock().apply(command) {
             Ok(events) => Ok(events.into_iter().map(event).collect()),
-            Err(error @ CommandError::Save(session::SaveError::ChangedOnDisk(_))) => {
-                Err(ScryError::ChangedOnDisk {
-                    message: error.to_string(),
-                })
-            }
+            Err(
+                error @ CommandError::Save(
+                    session::SaveError::ChangedOnDisk(_) | session::SaveError::ReplacesEdits(_),
+                ),
+            ) => Err(ScryError::ChangedOnDisk {
+                message: error.to_string(),
+            }),
             Err(error) => Err(failed(error)),
         }
     }
@@ -831,6 +835,23 @@ impl MergeDocument {
     /// file changed on disk: the app asks once, before writing.
     pub fn changed_on_disk(&self) -> bool {
         self.lock().changed_on_disk()
+    }
+
+    /// Whether the file is a notebook edited since git merged it: the
+    /// document shows it merged again cell by cell from its three
+    /// versions, and saving, refused without `overwrite`, replaces those
+    /// edits.
+    pub fn replaces_edits(&self) -> bool {
+        self.lock().replaces_edits()
+    }
+
+    /// What merging a notebook cell by cell settled without asking when
+    /// the document opened, a sentence each; empty for another file.
+    pub fn notebook_notes(&self) -> Vec<String> {
+        self.lock()
+            .notebook_settled()
+            .map(|settled| settled.notes())
+            .unwrap_or_default()
     }
 
     pub fn status(&self) -> Status {
@@ -1324,6 +1345,9 @@ pub struct NotebookInfo {
     pub kept_both: u32,
     /// Cells one side deleted and the other changed, kept.
     pub kept_changed: u32,
+    /// The file still has conflicts and is no longer what git's merge
+    /// wrote: merging it cell by cell replaces the edits made to it.
+    pub edited: bool,
 }
 
 /// A string catalog value both sides changed differently.
@@ -2076,7 +2100,9 @@ impl RepositoryOverview {
             .lock()
             .notebook(&self.git, &path, core_outputs(outputs))?;
         let (ours_label, theirs_label) = overview::side_labels(&self.git)?;
+        let edited = self.lock().notebook_file(&self.git, &path) == session::NotebookFile::Edited;
         Ok(NotebookInfo {
+            edited,
             ours_label,
             theirs_label,
             cells: merge.cells as u32,
@@ -2988,6 +3014,88 @@ mod tests {
         save(&document, true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "let a = 2\n");
         assert!(!document.changed_on_disk());
+    }
+
+    /// A notebook edited since git merged it opens merged again cell by
+    /// cell from its three versions. Saving would replace those edits: it
+    /// is refused like a file changed on disk, so the app asks first, and
+    /// what the merge settled is told.
+    #[test]
+    fn save_refuses_to_replace_edits_made_to_a_notebook() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=Scry", "-c", "user.email=scry@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "merge.conflictStyle=merge",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+                .status;
+            status.success()
+        };
+        let notebook = |count: u32, source: &str| {
+            format!(
+                "{{\n \"cells\": [\n  {{\n   \"cell_type\": \"code\",\n   \"execution_count\": {count},\n   \"id\": \"a\",\n   \"metadata\": {{}},\n   \"outputs\": [],\n   \"source\": [\n    \"import os\"\n   ]\n  }},\n  {{\n   \"cell_type\": \"code\",\n   \"execution_count\": 1,\n   \"id\": \"b\",\n   \"metadata\": {{}},\n   \"outputs\": [],\n   \"source\": [\n    \"{source}\"\n   ]\n  }}\n ],\n \"metadata\": {{}},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}}\n"
+            )
+        };
+        let path = dir.path().join("n.ipynb");
+        let commit = |text: String, message: &str| {
+            std::fs::write(&path, text).unwrap();
+            assert!(git(&["add", "n.ipynb"]));
+            assert!(git(&["commit", "--quiet", "-m", message]));
+        };
+        assert!(git(&["init", "--quiet", "--initial-branch=main"]));
+        commit(notebook(1, "x = 1"), "base");
+        assert!(git(&["switch", "--quiet", "-c", "feature"]));
+        commit(notebook(8, "x = 3"), "feature");
+        assert!(git(&["switch", "--quiet", "main"]));
+        commit(notebook(5, "x = 2"), "main");
+        assert!(!git(&["merge", "--quiet", "feature"]));
+
+        let as_git_wrote = std::fs::read_to_string(&path).unwrap();
+        let document = MergeDocument::open(path.display().to_string()).unwrap();
+        assert!(!document.replaces_edits());
+        assert_eq!(
+            document.notebook_notes(),
+            ["1 cell both sides ran, with the same source: outputs kept from ours"]
+        );
+
+        // The execution counts' conflict resolved by hand, as theirs.
+        let edited = as_git_wrote.replacen(
+            "<<<<<<< HEAD\n   \"execution_count\": 5,\n=======\n   \"execution_count\": 8,\n>>>>>>> feature\n",
+            "   \"execution_count\": 8,\n",
+            1,
+        );
+        assert_ne!(edited, as_git_wrote);
+        std::fs::write(&path, &edited).unwrap();
+        let document = MergeDocument::open(path.display().to_string()).unwrap();
+        assert!(document.replaces_edits());
+        assert!(!document.changed_on_disk());
+        choose(&document, "ours").unwrap();
+        match save(&document, false) {
+            Err(ScryError::ChangedOnDisk { message }) => {
+                assert!(
+                    message.contains("was edited since git merged it"),
+                    "{message}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        save(&document, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            notebook(5, "x = 2")
+        );
+        assert!(!document.replaces_edits());
     }
 
     /// The app sends conflict indices it got from the core, but a stale

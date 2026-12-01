@@ -132,7 +132,7 @@ Each of these gets its own view:
 - an **Xcode project** (`.pbxproj`): keep both sides' additions;
 - a **String Catalog**: merge key by key;
 - **`Package.resolved`**: merge package by package, each pin whole;
-- a **Jupyter notebook** (`.ipynb`): merged cell by cell. Execution counts, outputs and metadata are settled without asking, and outputs follow the source they were run from. Only the cells whose source both sides changed are left for the merge editor, which shows the notebook as code, cell by cell, highlighted in its language. A cell resolved as one side has it gets that side's outputs back, and each side's header names the commit that last changed the cell's lines. The same holds through `git mergetool`, in the app or in the terminal, and a notebook both sides only ran again is settled whole. The file stays a notebook Jupyter opens, written as Jupyter writes it;
+- a **Jupyter notebook** (`.ipynb`): merged cell by cell. Execution counts, outputs and metadata are settled without asking, and outputs follow the source they were run from. Only the cells whose source both sides changed are left for the merge editor, which shows the notebook as code, cell by cell, highlighted in its language. A cell resolved as one side has it gets that side's outputs back, and each side's header names the commit that last changed the cell's lines. The same holds through `git mergetool`, in the app or in the terminal, and a notebook both sides only ran again is settled whole. The file stays a notebook Jupyter opens, written as the notebook itself is written: its numbers digit for digit, its line ends, its escapes. A cell is followed by its id, so a cell one side moved and the other edited is kept once, with the edit. A notebook edited by hand since git merged it is still merged from its three versions, but Scry asks before writing over those edits (`--replace-edits` in the terminal);
 - **lockfiles from 18 package managers** (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `deno.lock`, `Cargo.lock`, `Podfile.lock`, `Cartfile.resolved`, `Gemfile.lock`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `composer.lock`, `pubspec.lock`, `gradle.lockfile`, `flake.lock`, `mix.lock`, `go.sum`): take one side, see the packages each side changed and the command that writes the file again. `go.sum` can also keep both sides' lines.
 
 ### Reading a change
@@ -248,10 +248,10 @@ cargo llvm-cov --workspace --summary-only
 
 For the app, the Scry scheme collects coverage of the app target: in Xcode, Report navigator › the test run › Coverage; from the command line, `xcrun xccov view --report` on the `.xcresult` that `xcodebuild test` writes.
 
-Fuzzing feeds the hand-written parsers generated input, to find panics and endless loops on files nobody writes by hand. It needs the nightly toolchain and cargo-fuzz (`rustup toolchain install nightly`, `cargo install cargo-fuzz`); the targets are in `fuzz/` (conflict markers, a merge session, Xcode projects, String Catalogs, `Package.resolved`, lockfiles, `git diff` output), outside the workspace:
+Fuzzing feeds the hand-written parsers generated input, to find panics and endless loops on files nobody writes by hand. It needs the nightly toolchain and cargo-fuzz (`rustup toolchain install nightly`, `cargo install cargo-fuzz`); the targets are in `fuzz/` (conflict markers, a merge session, Xcode projects, String Catalogs, `Package.resolved`, lockfiles, `git diff` output, a file's log, `git blame`, notebooks), outside the workspace:
 
 ```sh
-scripts/fuzz.sh            # every target, 30 minutes each (3 hours 30)
+scripts/fuzz.sh            # every target, 30 minutes each (5 hours)
 scripts/fuzz.sh 60 pbxproj # one target, one minute
 ```
 

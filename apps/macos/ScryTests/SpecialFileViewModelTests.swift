@@ -161,6 +161,12 @@ struct SpecialFileViewModelTests {
         #expect(edited == ["study.ipynb"])
         #expect(closed == 0)
 
+        // Edited since git merged it: told before the merge replaces the edits.
+        source.notebookInfo.edited = true
+        let editedByHand = await open(.unresolved)
+        #expect(editedByHand.explanation.hasPrefix("This notebook was edited since git merged it: merging it cell by cell starts again from the two sides and replaces those edits. Merged cell by cell, 1 cell is left"))
+        source.notebookInfo.edited = false
+
         // Nothing left: the sheet closes. A resolved notebook warns first.
         source.notebookInfo.conflicts = []
         let resolved = await open(.resolved)
