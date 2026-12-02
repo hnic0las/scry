@@ -1028,6 +1028,14 @@ impl ChangeSet {
     }
 
     /// The file at `index` of the last list.
+    /// The files as last listed.
+    pub(crate) fn listed_files(&self) -> Vec<diff::ChangedFile> {
+        self.lock()
+            .iter()
+            .map(|listed| listed.file.clone())
+            .collect()
+    }
+
     pub(crate) fn listed_file(&self, index: u32) -> Option<diff::ChangedFile> {
         self.lock()
             .get(index as usize)

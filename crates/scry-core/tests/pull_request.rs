@@ -478,14 +478,14 @@ fn a_pull_request_s_commits_are_fetched_out_of_the_user_s_branches() {
     // What GitHub shows of the file: the change and three lines around
     // it, which is all of this small file.
     assert_eq!(
-        pull_request::hunks(&git, &review.merge_base, &fetched.head, "greet.txt").unwrap(),
+        pull_request::hunks(&git, &review.merge_base, &fetched.head, None, "greet.txt").unwrap(),
         [Hunk {
             old: (1, 2),
             new: (1, 3)
         }]
     );
     assert!(
-        pull_request::hunks(&git, &review.merge_base, &fetched.head, "other.txt")
+        pull_request::hunks(&git, &review.merge_base, &fetched.head, None, "other.txt")
             .unwrap()
             .is_empty()
     );
@@ -699,4 +699,597 @@ fn a_token_asks_github_s_api_without_gh() {
             .contains("Scry has no token for ghe.acme.test"),
         "{none}"
     );
+}
+
+/// A pull request's answer with only what a test is about.
+fn small_page(pull: Value) -> String {
+    let mut whole = json!({ "id": "PR_7", "number": 7, "state": "OPEN" });
+    for (key, value) in pull.as_object().unwrap() {
+        whole[key] = value.clone();
+    }
+    json!({ "data": { "viewer": { "login": "me" }, "repository": { "pullRequest": whole } } })
+        .to_string()
+}
+
+fn review(id: &str, author: &str, state: &str, body: &str, at: &str, commit: &str) -> Value {
+    json!({
+        "id": id, "author": { "login": author }, "state": state, "body": body,
+        "submittedAt": at, "url": format!("https://r/{id}"), "commit": { "oid": commit },
+    })
+}
+
+/// A thread whose first comment came in the review `opened`, with one
+/// reply that came in the review `replied`.
+fn thread_in(opened: &str, replied: &str) -> Value {
+    let comment = |review: &str| {
+        json!({
+            "author": { "login": "x" }, "body": "…", "createdAt": "2026-11-29T12:00:00Z",
+            "url": "", "diffHunk": "@@ -0,0 +1 @@\n+x",
+            "pullRequestReview": { "id": review, "state": "COMMENTED" },
+        })
+    };
+    json!({
+        "id": format!("T-{opened}"), "path": "greet.txt", "line": 1, "originalLine": 1,
+        "diffSide": "RIGHT", "comments": { "nodes": [comment(opened), comment(replied)] },
+    })
+}
+
+fn reviewed(reviews: Value, threads: Value) -> Option<(String, i64)> {
+    let answer = small_page(json!({
+        "reviews": { "nodes": reviews }, "reviewThreads": { "nodes": threads },
+    }));
+    pull_request::page(&Played::new(&answer), &acme(), 7)
+        .unwrap()
+        .reviewed
+}
+
+/// The user's last review is a verdict, a text or a thread they
+/// opened; a reply in someone's thread is none, though GitHub makes a
+/// review of it.
+#[test]
+fn a_reply_is_not_the_user_s_last_review() {
+    let noon = "2026-11-29T12:00:00Z";
+    let later = "2026-11-30T12:00:00Z";
+    let last = "2026-12-01T12:00:00Z";
+    let at = pull_request::seconds;
+
+    // A reply after an approval: the approval stays the last review.
+    assert_eq!(
+        reviewed(
+            json!([
+                review("R1", "me", "APPROVED", "", noon, "aaa"),
+                review("R2", "me", "COMMENTED", " \n", later, "bbb"),
+            ]),
+            json!([thread_in("R0", "R2")]),
+        ),
+        Some((String::from("aaa"), at(noon)))
+    );
+    // A comment with a text, a comment that opens a thread, a request
+    // for changes and a dismissed verdict are each one.
+    for (state, body, threads) in [
+        ("COMMENTED", "Read it all.", json!([])),
+        ("COMMENTED", "", json!([thread_in("R2", "R9")])),
+        ("CHANGES_REQUESTED", "", json!([])),
+        ("DISMISSED", "", json!([])),
+    ] {
+        assert_eq!(
+            reviewed(
+                json!([
+                    review("R1", "me", "APPROVED", "", noon, "aaa"),
+                    review("R2", "me", state, body, later, "bbb"),
+                ]),
+                threads,
+            ),
+            Some((String::from("bbb"), at(later))),
+            "{state} {body}"
+        );
+    }
+    // The latest counts, wherever GitHub lists it; nobody else's does,
+    // nor one not submitted.
+    assert_eq!(
+        reviewed(
+            json!([
+                review("R3", "me", "APPROVED", "", last, "ccc"),
+                review("R1", "me", "APPROVED", "", noon, "aaa"),
+                review("R4", "alex", "APPROVED", "", last, "ddd"),
+                { "id": "R5", "author": { "login": "me" }, "state": "PENDING", "body": "soon", "submittedAt": null, "commit": { "oid": "eee" } },
+            ]),
+            json!([]),
+        ),
+        Some((String::from("ccc"), at(last)))
+    );
+    assert_eq!(
+        reviewed(
+            json!([review("R2", "me", "COMMENTED", "", later, "bbb")]),
+            json!([thread_in("R0", "R2")]),
+        ),
+        None
+    );
+    // A review GitHub gives no id for opens nothing.
+    assert_eq!(
+        reviewed(
+            json!([review("", "me", "COMMENTED", "", later, "bbb")]),
+            json!([thread_in("", "R9")]),
+        ),
+        None
+    );
+}
+
+/// A review the user started on GitHub and did not submit is told
+/// apart: it is no remark, and Scry says it waits.
+#[test]
+fn a_review_not_submitted_is_read_as_waiting() {
+    let answer = small_page(json!({
+        "waiting": { "nodes": [
+            { "author": { "login": "alex" }, "url": "https://r/other", "comments": { "totalCount": 9 } },
+            { "author": { "login": "me" }, "url": "https://r/mine", "comments": { "totalCount": 2 } },
+        ]},
+        "reviews": { "nodes": [
+            { "id": "R5", "author": { "login": "me" }, "state": "PENDING", "body": "Not yet.", "submittedAt": null, "url": "https://r/mine" },
+            review("R1", "alex", "COMMENTED", "Fine.", "2026-11-29T12:00:00Z", "aaa"),
+        ]},
+    }));
+    let host = Played::new(&answer);
+    let page = pull_request::page(&host, &acme(), 7).unwrap();
+
+    assert_eq!(
+        page.pending,
+        Some(pull_request::Pending {
+            url: String::from("https://r/mine"),
+            comments: 2
+        })
+    );
+    let said: Vec<&str> = page
+        .remarks
+        .iter()
+        .map(|remark| remark.text.as_str())
+        .collect();
+    assert_eq!(said, ["Fine."]);
+    let query = &host.asked.borrow()[0].1;
+    assert!(query.contains("waiting:reviews(states:PENDING,"), "{query}");
+    assert!(query.contains("pullRequestReview{id state}"), "{query}");
+
+    // Nobody's but the user's, and none: nothing waits.
+    let answer = small_page(json!({
+        "waiting": { "nodes": [{ "author": { "login": "alex" }, "url": "https://r/other" }] },
+    }));
+    let page = pull_request::page(&Played::new(&answer), &acme(), 7).unwrap();
+    assert_eq!(page.pending, None);
+}
+
+/// Fails every query the same way.
+struct Failing(fn() -> HostError);
+
+impl Host for Failing {
+    fn graphql(&self, _: &str, _: &str, _: &Value) -> Result<String, HostError> {
+        Err((self.0)())
+    }
+}
+
+#[test]
+fn a_post_that_may_have_been_taken_says_so() {
+    let silent = Failing(|| HostError::NoAnswer(String::from("github.com")));
+    let review = pull_request::submit(
+        &silent,
+        "github.com",
+        "PR_7",
+        "aaa",
+        Event::Approve,
+        "",
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        review,
+        "github.com did not answer in time. It may have taken the review all the same: look at the pull request on GitHub before you post again."
+    );
+    let reply = pull_request::reply(&silent, "github.com", "T1", "x")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        reply.contains("may have taken the reply all the same"),
+        "{reply}"
+    );
+    let resolution = pull_request::resolve(&silent, "github.com", "T1", true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        resolution.contains("did not answer in time"),
+        "{resolution}"
+    );
+    // A read only says it was not answered.
+    assert_eq!(
+        pull_request::queue(&silent, &acme())
+            .unwrap_err()
+            .to_string(),
+        "github.com did not answer in time."
+    );
+
+    // What gh says when it fails is a refusal like GitHub's own; not
+    // signed in is said as for a read.
+    let refusing =
+        Failing(|| HostError::Failed(String::from("HTTP 422: Line could not be resolved\n")));
+    assert_eq!(
+        pull_request::submit(
+            &refusing,
+            "github.com",
+            "PR_7",
+            "aaa",
+            Event::Approve,
+            "",
+            &[]
+        )
+        .unwrap_err()
+        .to_string(),
+        "GitHub did not take the review: HTTP 422: Line could not be resolved"
+    );
+    let signed_out =
+        Failing(|| HostError::Failed(String::from("To get started, run: gh auth login")));
+    assert_eq!(
+        pull_request::reply(&signed_out, "github.com", "T1", "x")
+            .unwrap_err()
+            .to_string(),
+        "gh is not signed in to GitHub. Run gh auth login in a terminal, then try again."
+    );
+    let missing = Failing(|| HostError::Missing);
+    assert!(matches!(
+        pull_request::reply(&missing, "github.com", "T1", "x"),
+        Err(HostError::Missing)
+    ));
+}
+
+#[test]
+fn a_review_waiting_on_github_stops_a_post() {
+    // GitHub refuses a second review while one waits.
+    let host = Played::new(
+        r#"{"data":{"addPullRequestReview":null},"errors":[{"message":"User can only have one pending review per pull request"}]}"#,
+    );
+    let error = pull_request::submit(&host, "github.com", "PR_7", "aaa", Event::Comment, "x", &[])
+        .unwrap_err();
+    assert_eq!(error.to_string(), pull_request::PENDING_REVIEW);
+    assert!(matches!(error, HostError::Unsent(_)));
+
+    // A reply GitHub put into the waiting review is not seen: said.
+    let host = Played::new(
+        r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"https://t/9","pullRequestReview":{"state":"PENDING"}}}}}"#,
+    );
+    let error = pull_request::reply(&host, "github.com", "T1", "Done.").unwrap_err();
+    assert!(
+        error.to_string().contains("nobody sees it yet")
+            && error.to_string().contains("do not post the reply again"),
+        "{error}"
+    );
+    assert!(
+        host.asked.borrow()[0]
+            .1
+            .contains("comment{url pullRequestReview{state}}"),
+        "{}",
+        host.asked.borrow()[0].1
+    );
+    // Posted for all to see.
+    let host = Played::new(
+        r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"https://t/9","pullRequestReview":{"state":"COMMENTED"}}}}}"#,
+    );
+    pull_request::reply(&host, "github.com", "T1", "Done.").unwrap();
+
+    // Known when the pull request was read: nothing is asked.
+    let mut pull = scry_core::branch_review::Pull {
+        number: 7,
+        title: String::new(),
+        head: String::new(),
+        base: String::new(),
+        url: String::new(),
+        id: String::new(),
+        host: String::new(),
+        head_id: String::new(),
+        viewer: String::new(),
+        mine: false,
+        author: String::new(),
+        reviewed: None,
+        pending: None,
+        threads: Vec::new(),
+    };
+    assert!(pull.takes_posts().is_ok());
+    pull.pending = Some(pull_request::Pending {
+        url: String::new(),
+        comments: 0,
+    });
+    assert_eq!(
+        pull.takes_posts().unwrap_err().to_string(),
+        pull_request::PENDING_REVIEW
+    );
+}
+
+/// The lines a comment can be posted on are those GitHub shows, whatever
+/// the user set for their own diffs, and a path is read as written.
+#[test]
+fn hunks_are_github_s_not_the_user_s() {
+    let repos = Repos::new();
+    let numbered = |changed: &[usize]| -> String {
+        (1..=40)
+            .map(|line| {
+                if changed.contains(&line) {
+                    format!("line {line} changed\n")
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect()
+    };
+    fs::create_dir(repos.path("mine").join("pages")).unwrap();
+    repos.commit("mine", "pages/[id].tsx", &numbered(&[]), "start");
+    repos.commit("mine", "pages/i.tsx", &numbered(&[]), "another");
+    let base = repos.git("mine", &["rev-parse", "HEAD"]);
+    // Two changes fifteen lines apart in one file, one in the other.
+    repos.commit("mine", "pages/[id].tsx", &numbered(&[5, 20]), "two changes");
+    repos.commit("mine", "pages/i.tsx", &numbered(&[30]), "elsewhere");
+    fs::write(
+        repos.root.path().join("gitconfig"),
+        "[diff]\n\tinterHunkContext = 20\n\tcontext = 9\n\talgorithm = patience\n\trenames = false\n",
+    )
+    .unwrap();
+    let git = repos.cli("mine");
+
+    assert_eq!(
+        pull_request::hunks(&git, &base, "HEAD", None, "pages/[id].tsx").unwrap(),
+        [
+            Hunk {
+                old: (2, 7),
+                new: (2, 7)
+            },
+            Hunk {
+                old: (17, 7),
+                new: (17, 7)
+            },
+        ]
+    );
+    assert_eq!(
+        pull_request::hunks(&git, &base, "HEAD", None, "pages/i.tsx").unwrap(),
+        [Hunk {
+            old: (27, 7),
+            new: (27, 7)
+        }]
+    );
+}
+
+fn draft(
+    id: &str,
+    path: &str,
+    side: scry_core::comments::Side,
+    line: usize,
+    on: &str,
+) -> scry_core::comments::Comment {
+    scry_core::comments::Comment {
+        id: id.to_string(),
+        path: path.to_string(),
+        side,
+        first: line,
+        last: line,
+        on: vec![on.to_string()],
+        text: format!("About {on}."),
+        created: 0,
+        edited: None,
+        done: false,
+        from: None,
+    }
+}
+
+/// A private comment lands on its lines when the change GitHub shows
+/// holds them; a renamed file is read as renamed, so a line far from
+/// what changed in it goes into the review's text.
+#[test]
+fn a_draft_lands_where_github_shows_the_change() {
+    use scry_core::comments::Side as On;
+    use scry_core::diff::{self, Comparison, FileDiff, Marks};
+
+    let repos = Repos::new();
+    let numbered = |changed: Option<usize>| -> String {
+        (1..=200)
+            .map(|line| match changed {
+                Some(at) if at == line => format!("line {line} changed\n"),
+                _ => format!("line {line}\n"),
+            })
+            .collect()
+    };
+    repos.commit("mine", "a.txt", &numbered(None), "start");
+    repos.commit("mine", "kept.txt", "one\ntwo\n", "kept");
+    let base = repos.git("mine", &["rev-parse", "HEAD"]);
+    repos.git("mine", &["mv", "a.txt", "b.txt"]);
+    repos.commit("mine", "b.txt", &numbered(Some(2)), "rename and edit");
+    repos.commit("mine", "kept.txt", "one\ntwo changed\n", "edit");
+    let head = repos.git("mine", &["rev-parse", "HEAD"]);
+    let git = repos.cli("mine");
+    let comparison = Comparison::Commits {
+        old: base.clone(),
+        new: head.clone(),
+    };
+    let root = repos.path("mine");
+    let files = diff::changed_files(&git, &root, &comparison, &[]).unwrap();
+    assert_eq!(files[0].old_path.as_deref(), Some("a.txt"));
+    let read = |file: &diff::ChangedFile| match diff::file_diff(
+        &git,
+        &root,
+        &comparison,
+        file,
+        Marks::Auto,
+    ) {
+        Ok(FileDiff::Text(text)) => Some(text),
+        _ => None,
+    };
+
+    let mut done = draft("done", "b.txt", On::New, 2, "line 2 changed");
+    done.done = true;
+    let drafts = [
+        draft("near", "b.txt", On::New, 5, "line 5"),
+        draft("edge", "b.txt", On::New, 6, "line 6"),
+        draft("far", "b.txt", On::New, 150, "line 150"),
+        draft("old", "a.txt", On::Old, 2, "line 2"),
+        draft("gone", "b.txt", On::New, 3, "not there"),
+        draft("nowhere", "missing.txt", On::New, 1, "x"),
+        draft("removed", "kept.txt", On::Old, 2, "two"),
+        done,
+    ];
+    let landings = pull_request::landings(&git, &base, &head, &files, &drafts, &read);
+    let where_: Vec<(&str, Option<(usize, usize)>)> = landings
+        .iter()
+        .map(|landing| (landing.comment.id.as_str(), landing.lines))
+        .collect();
+    assert_eq!(
+        where_,
+        [
+            // Three lines of context after the change on line 2.
+            ("near", Some((5, 5))),
+            ("edge", None),
+            ("far", None),
+            // The old side of a renamed file: in the text.
+            ("old", None),
+            ("gone", None),
+            ("nowhere", None),
+            // The old side of a file that kept its name.
+            ("removed", Some((2, 2))),
+        ]
+    );
+    // A file with no text to read holds no line.
+    let unread = pull_request::landings(&git, &base, &head, &files, &drafts[..1], &|_| None);
+    assert_eq!(unread[0].lines, None);
+
+    // The review carries those asked for, and names only them.
+    let ids: Vec<String> = ["near", "far", "removed", "done", "unknown"]
+        .map(String::from)
+        .to_vec();
+    let review = pull_request::compose(" Two things. ", &landings, &ids, false);
+    assert_eq!(review.carried, ["near", "far", "removed"]);
+    assert_eq!(
+        review.on_lines,
+        [
+            Posted {
+                path: String::from("b.txt"),
+                side: Side::New,
+                first: 5,
+                last: 5,
+                text: String::from("About line 5.")
+            },
+            Posted {
+                path: String::from("kept.txt"),
+                side: Side::Old,
+                first: 2,
+                last: 2,
+                text: String::from("About two.")
+            },
+        ]
+    );
+    assert_eq!(
+        review.text,
+        "Two things.\n\n**`b.txt`, line 150**\n\nAbout line 150."
+    );
+    assert!(!review.is_empty());
+
+    // All in the text, when GitHub refused their lines.
+    let mut ranged = landings.clone();
+    ranged[6].comment.first = 1;
+    let review = pull_request::compose("", &ranged, &ids, true);
+    assert!(review.on_lines.is_empty());
+    assert_eq!(review.carried, ["near", "far", "removed"]);
+    assert_eq!(
+        review.text,
+        "**`b.txt`, line 5**\n\nAbout line 5.\n\n**`b.txt`, line 150**\n\nAbout line 150.\n\n**`kept.txt`, lines 1–2, before the change**\n\nAbout two."
+    );
+
+    // Nothing asked for, nothing said.
+    let nothing = pull_request::compose("  ", &landings, &[], false);
+    assert!(nothing.is_empty() && nothing.carried.is_empty());
+    let lines_only = pull_request::compose("", &landings, &ids[..1], false);
+    assert!(lines_only.text.is_empty() && !lines_only.is_empty());
+}
+
+/// `gh` is given the request on its standard input and the host as an
+/// argument; when it fails, what it said is the error.
+#[test]
+fn gh_is_asked_on_its_standard_input() {
+    use scry_core::pull_request::GhCli;
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = folder.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        GhCli::with_program(path)
+    };
+    let seen = folder.path().join("seen");
+    let taking = script(
+        "gh",
+        &format!(
+            "echo \"$@\" > '{0}.args'\necho \"$GH_PROMPT_DISABLED\" >> '{0}.args'\ncat > '{0}'\nprintf '{{\"data\":{{\"x\":1}}}}'",
+            seen.display()
+        ),
+    );
+    let answer = taking
+        .graphql("ghe.acme.test", "query($n:Int!){x}", &json!({ "n": 7 }))
+        .unwrap();
+    assert_eq!(answer, r#"{"data":{"x":1}}"#);
+    assert_eq!(
+        fs::read_to_string(folder.path().join("seen.args")).unwrap(),
+        "api graphql --hostname ghe.acme.test --input -\n1\n"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&seen).unwrap()).unwrap(),
+        json!({ "query": "query($n:Int!){x}", "variables": { "n": 7 } })
+    );
+
+    // What it says on its standard error; or, for a GraphQL error, on
+    // its standard output.
+    let failing = script(
+        "gh-fails",
+        "cat > /dev/null\necho 'HTTP 502' >&2\necho ignored\nexit 1",
+    );
+    match failing.graphql("github.com", "query{x}", &json!({})) {
+        Err(HostError::Failed(said)) => assert_eq!(said, "HTTP 502\n"),
+        other => panic!("{other:?}"),
+    }
+    let refusing = script(
+        "gh-refuses",
+        "cat > /dev/null\necho '{\"errors\":[{\"message\":\"No\"}]}'\nexit 1",
+    );
+    match refusing.graphql("github.com", "query{x}", &json!({})) {
+        Err(HostError::Failed(said)) => assert!(said.contains("\"message\":\"No\""), "{said}"),
+        other => panic!("{other:?}"),
+    }
+    // Not where it was said to be.
+    let gone = GhCli::with_program(folder.path().join("nothing"));
+    assert!(matches!(
+        gone.graphql("github.com", "query{x}", &json!({})),
+        Err(HostError::Missing)
+    ));
+}
+
+/// curl giving up after its time is not a refusal: GitHub may have done
+/// what was asked.
+#[test]
+fn a_token_s_request_that_times_out_is_told_apart() {
+    use scry_core::pull_request::TokenHost;
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempfile::tempdir().unwrap();
+    let curl = |name: &str, code: u8| {
+        let path = folder.path().join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\ncat > /dev/null\necho 'curl: (x) said' >&2\nexit {code}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        TokenHost::new([(String::from("github.com"), String::from("ghp_x"))]).with_curl(path)
+    };
+    match curl("slow", 28).graphql("GitHub.com", "query{x}", &json!({})) {
+        Err(HostError::NoAnswer(host)) => assert_eq!(host, "github.com"),
+        other => panic!("{other:?}"),
+    }
+    match curl("down", 6).graphql("github.com", "query{x}", &json!({})) {
+        Err(HostError::Failed(said)) => {
+            assert_eq!(said, "github.com could not be reached: (x) said")
+        }
+        other => panic!("{other:?}"),
+    }
 }

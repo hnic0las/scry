@@ -168,6 +168,14 @@ final class BranchReviewModel {
         }
     }
 
+    /// Reads the review again now; when it cannot be for now, it is
+    /// read again as soon as what held it is over. Gives whether it
+    /// was read.
+    func reloadOrHold() async -> Bool {
+        reloadHeld = await !reload()
+        return !reloadHeld
+    }
+
     /// Reads the review again when the branch moved while it could not
     /// be: the comment that held it is saved or dropped.
     func reloadIfHeld() async {

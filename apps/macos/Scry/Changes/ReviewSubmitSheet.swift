@@ -57,6 +57,19 @@ struct ReviewSubmitSheet: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let after = viewModel.afterPosting {
+                Text(verbatim: after)
+                    .font(Metrics.callout)
+                    .foregroundStyle(Theme.States.needsReview)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if viewModel.offersInText, !viewModel.taken {
+                Toggle("Put every comment in the review’s text, none on lines", isOn: $viewModel.allInText)
+                    .toggleStyle(.checkbox)
+                    .font(Metrics.callout)
+                    .help("GitHub refuses a whole review when it does not find the lines of one comment; in the text, each comment goes under its file’s name and line")
+            }
             HStack(spacing: 10) {
                 if viewModel.sending {
                     ProgressView().controlSize(.small)
@@ -70,8 +83,10 @@ struct ReviewSubmitSheet: View {
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
-                Button("Cancel", action: cancel)
+                // A review being posted cannot be taken back.
+                Button(viewModel.taken ? "Close" : "Cancel", action: cancel)
                     .keyboardShortcut(.cancelAction)
+                    .disabled(viewModel.sending)
                 // Not the default button: posting is never one Return away.
                 Button("Post to GitHub") { Task { await viewModel.post() } }
                     .keyboardShortcut(.return, modifiers: .command)
@@ -82,6 +97,7 @@ struct ReviewSubmitSheet: View {
         }
         .padding(20)
         .frame(width: Self.width)
+        .interactiveDismissDisabled(viewModel.sending)
         .task { await viewModel.load() }
     }
 

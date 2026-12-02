@@ -163,7 +163,13 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
     /// go into the review's text, the others on their lines.
     var inText: Set<String> = []
     /// What was posted on GitHub.
-    private(set) var reviewsPosted: [(verdict: ReviewVerdict, body: String, comments: [String])] = []
+    private(set) var reviewsPosted: [(verdict: ReviewVerdict, body: String, comments: [String], inText: Bool)] = []
+    /// The threads GitHub has once a review is posted.
+    var threadsAfterReview: [ReviewThread] = []
+    /// How many posted comments stay among the drafts.
+    var leftAfterReview: UInt32 = 0
+    /// Set by a test, a review being posted waits for its signal.
+    var posting: DispatchSemaphore?
     private(set) var repliesPosted: [(thread: String, text: String)] = []
     /// Why GitHub refuses what is posted.
     var refusal: ScryError?
@@ -174,19 +180,15 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         }
     }
 
-    func submitReview(verdict: ReviewVerdict, body: String, comments posted: [String]) throws -> String {
+    func submitReview(
+        verdict: ReviewVerdict, body: String, comments posted: [String], inText: Bool
+    ) throws -> PostedReview {
+        posting?.wait()
         if let refusal { throw refusal }
-        reviewsPosted.append((verdict, body, posted))
-        // Posted, a draft is a thread.
-        for comment in comments where posted.contains(comment.id) {
-            threads.append(ReviewThread(
-                id: "T-\(comment.id)", path: comment.path, oldSide: comment.oldSide, first: comment.first,
-                last: comment.last, on: comment.on, resolved: false, canReply: true, canResolve: true,
-                comments: [ThreadComment(author: "me", text: comment.text, age: "now", url: "https://t/\(comment.id)")]
-            ))
-        }
-        comments.removeAll { posted.contains($0.id) }
-        return "https://github.com/acme/app/pull/7#pullrequestreview-1"
+        reviewsPosted.append((verdict, body, posted, inText))
+        threads += threadsAfterReview
+        if leftAfterReview == 0 { comments.removeAll { posted.contains($0.id) } }
+        return PostedReview(url: "https://github.com/acme/app/pull/7#pullrequestreview-1", left: leftAfterReview)
     }
 
     func replyThread(id: String, text: String) throws {

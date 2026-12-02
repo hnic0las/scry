@@ -81,6 +81,15 @@ pub struct BranchReviewInfo {
     pub pull: Option<ReviewedPull>,
 }
 
+/// A review the user started on GitHub and has not submitted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct PendingReview {
+    /// Its page on GitHub, where it is submitted or discarded.
+    pub url: String,
+    /// How many comments wait in it.
+    pub comments: u32,
+}
+
 /// The pull request a review reads.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ReviewedPull {
@@ -98,6 +107,10 @@ pub struct ReviewedPull {
     /// nor request changes.
     #[uniffi(default = false)]
     pub mine: bool,
+    /// The review the user started on GitHub and has not submitted:
+    /// while it waits, nothing is posted from Scry.
+    #[uniffi(default = None)]
+    pub pending: Option<PendingReview>,
 }
 
 /// Which commits are read, by place among the review's, from 0.
@@ -347,6 +360,10 @@ impl BranchReview {
                     .count() as u32,
                 viewer: pull.viewer.clone(),
                 mine: pull.mine,
+                pending: pull.pending.as_ref().map(|pending| PendingReview {
+                    url: pending.url.clone(),
+                    comments: pending.comments as u32,
+                }),
             }),
             commits: self
                 .review

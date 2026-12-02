@@ -397,8 +397,10 @@ struct ThreadCard: View {
                     Button("Reply") { viewModel.startReply(thread) }
                         .controlSize(.small)
                         .fixedSize()
-                        .disabled(viewModel.threadSending != nil)
-                        .help("Write a reply; it is posted on GitHub when you send it")
+                        .disabled(viewModel.threadSending != nil || !viewModel.canReply(thread))
+                        .help(viewModel.canReply(thread)
+                            ? "Write a reply; it is posted on GitHub when you send it"
+                            : "A review of yours waits on GitHub: a reply would join it and nobody would see it")
                 }
             }
             .font(Metrics.caption)
@@ -480,6 +482,37 @@ struct ThreadCard: View {
     }
 }
 
+/// Something the user must know about the pull request on GitHub
+/// before they post: what it is, a way to GitHub, and Read Again.
+struct PullNote: View {
+    let text: String
+    let link: URL?
+    let readAgain: () -> Void
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: text)
+                .font(Metrics.caption)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                if let link {
+                    Button("Open on GitHub") { openURL(link) }
+                }
+                Button("Read Again", action: readAgain)
+                    .help("Ask GitHub for the pull request again")
+            }
+            .controlSize(.small)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.States.needsReview.opacity(0.12)))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.States.needsReview.opacity(0.5)))
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// The inspector's one list of a review: the user's comments and the
 /// agent's findings together, in reading order. A click goes to one.
 struct CommentsSection: View {
@@ -492,10 +525,24 @@ struct CommentsSection: View {
         let hasThreads = !viewModel.reviewThreads.isEmpty
         let waiting = viewModel.mineCount + findings + viewModel.openThreadCount
         VStack(alignment: .leading, spacing: 8) {
-            if viewModel.pull != nil {
+            if let pull = viewModel.pull {
                 Button("Submit Review…") { viewModel.startSubmit() }
-                    .disabled(viewModel.composer != nil)
-                    .help("Choose a verdict and which of your comments to post on GitHub; nothing is sent before you confirm")
+                    .disabled(viewModel.composer != nil || pull.pending != nil)
+                    .help(pull.pending == nil
+                        ? "Choose a verdict and which of your comments to post on GitHub; nothing is sent before you confirm"
+                        : "A review of yours waits on GitHub: submit or discard it there first")
+                if let pending = pull.pending {
+                    PullNote(
+                        text: ChangesViewModel.pendingNote(pending), link: URL(string: pending.url),
+                        readAgain: { Task { await viewModel.readPullAgain() } }
+                    )
+                }
+                if let note = viewModel.postedNote {
+                    PullNote(
+                        text: note, link: URL(string: pull.url),
+                        readAgain: { Task { await viewModel.readPullAgain() } }
+                    )
+                }
             }
             Text(hasFindings
                 ? "Comments and findings · \(waiting)"

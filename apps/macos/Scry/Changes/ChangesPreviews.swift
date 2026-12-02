@@ -272,3 +272,16 @@ extension PreviewChanges {
     PreviewChanges.history(.split, select: 0, blame: true)
         .preferredColorScheme(.dark)
 }
+
+#Preview("A review waiting on GitHub", traits: .fixedLayout(width: 280, height: 220)) {
+    VStack(alignment: .leading, spacing: 8) {
+        Button("Submit Review…") {}
+            .disabled(true)
+        PullNote(
+            text: ChangesViewModel.pendingNote(PendingReview(url: "https://github.com", comments: 2)),
+            link: URL(string: "https://github.com"), readAgain: {}
+        )
+    }
+    .padding(12)
+    .background(Theme.Surfaces.sidebar)
+}

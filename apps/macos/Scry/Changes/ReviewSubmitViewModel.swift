@@ -19,12 +19,15 @@ final class ReviewSubmitViewModel: Identifiable {
     private(set) var loading = true
     private(set) var sending = false
     private(set) var error: String?
+    /// Every comment goes into the review's text, none on lines:
+    /// offered once GitHub refused a review that had some on lines.
+    var allInText = false
 
     @ObservationIgnored private let source: ChangesSource
-    /// Called with the review's page once GitHub took it.
-    @ObservationIgnored private let posted: (String) async -> Void
+    /// Called with the review once GitHub took it.
+    @ObservationIgnored private let posted: (PostedReview) async -> Void
 
-    init(pull: ReviewedPull, source: ChangesSource, posted: @escaping (String) async -> Void) {
+    init(pull: ReviewedPull, source: ChangesSource, posted: @escaping (PostedReview) async -> Void) {
         self.pull = pull
         self.source = source
         self.posted = posted
@@ -72,7 +75,7 @@ final class ReviewSubmitViewModel: Identifiable {
     /// What Post will send, in words: "Approve, with 2 comments on
     /// lines and 1 in the text."
     var summary: String {
-        let lines = going.count { $0.onLines }
+        let lines = allInText ? 0 : going.count { $0.onLines }
         let inText = going.count - lines
         var parts: [String] = []
         if lines > 0 { parts.append(lines == 1 ? "1 comment on lines" : "\(lines) comments on lines") }
@@ -82,10 +85,33 @@ final class ReviewSubmitViewModel: Identifiable {
         return "\(Self.title(verdict))\(text)\(comments)."
     }
 
+    /// GitHub refused a review with comments on lines: the sheet offers
+    /// to put them all in its text.
+    private(set) var offersInText = false
+    /// GitHub took the review, and something must be said before the
+    /// sheet closes: comments it carried are still among the drafts.
+    private(set) var afterPosting: String?
+    @ObservationIgnored private var review: PostedReview?
+    /// GitHub took the review: nothing more is posted from this sheet.
+    var taken: Bool { review != nil }
+
+    /// "2 comments it carried are still among your drafts…": they are
+    /// on GitHub, and would be posted a second time.
+    static func leftNote(_ left: UInt32) -> String {
+        let which = left == 1 ? "1 comment it carried is" : "\(left) comments it carried are"
+        return "The review is on GitHub. \(which) still among your drafts: Scry could not remove them. Delete them, or mark them done, so they are not posted twice."
+    }
+
+    /// Close, once GitHub took the review.
+    func close() async {
+        guard let review else { return }
+        await posted(review)
+    }
+
     /// An approval can be empty; a comment or a request for changes
     /// says something.
     var canPost: Bool {
-        guard !sending, !loading else { return false }
+        guard !sending, !loading, !taken else { return false }
         return verdict == .approve || !going.isEmpty
             || !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -96,14 +122,23 @@ final class ReviewSubmitViewModel: Identifiable {
         guard canPost else { return }
         sending = true
         error = nil
-        let (source, verdict, body) = (source, verdict, body)
+        let (source, verdict, body, inText) = (source, verdict, body, allInText)
         let ids = going.map(\.comment.id)
+        let onLines = !inText && going.contains { $0.onLines }
         let result = await Task.detached {
-            Result { try source.submitReview(verdict: verdict, body: body, comments: ids) }
+            Result { try source.submitReview(verdict: verdict, body: body, comments: ids, inText: inText) }
         }.value
         switch result {
-        case .success(let url): await posted(url)
-        case .failure(let failure): error = failure.message
+        case .success(let review):
+            if review.left > 0 {
+                self.review = review
+                afterPosting = Self.leftNote(review.left)
+            } else {
+                await posted(review)
+            }
+        case .failure(let failure):
+            error = failure.message
+            if onLines { offersInText = true }
         }
         sending = false
     }

@@ -68,8 +68,9 @@ protocol ChangesSource: Sendable {
     /// The user's comments not done, each with where a review would
     /// post it; empty outside a pull request.
     func reviewDrafts() -> [DraftLanding]
-    /// Posts a review on GitHub; gives its page.
-    func submitReview(verdict: ReviewVerdict, body: String, comments: [String]) throws -> String
+    /// Posts a review on GitHub; with `inText` its comments all go
+    /// into its text, none on lines.
+    func submitReview(verdict: ReviewVerdict, body: String, comments: [String], inText: Bool) throws -> PostedReview
     /// Posts a reply in a thread on GitHub.
     func replyThread(id: String, text: String) throws
     /// Resolves a thread on GitHub, or opens it again.
@@ -133,7 +134,9 @@ extension ChangesSource {
     func fileThreads(index: UInt32) -> [PlacedThread] { [] }
     func reviewDrafts() -> [DraftLanding] { [] }
 
-    func submitReview(verdict: ReviewVerdict, body: String, comments: [String]) throws -> String {
+    func submitReview(
+        verdict: ReviewVerdict, body: String, comments: [String], inText: Bool
+    ) throws -> PostedReview {
         throw ScryError.Refused(message: "A review is posted on a pull request.")
     }
 
@@ -551,6 +554,10 @@ final class ChangesViewModel {
     private(set) var threadSending: String?
     /// Why the last one was not taken, by thread.
     private(set) var threadError: (thread: String, message: String)?
+    /// What the user must know after a post GitHub took: the pull
+    /// request could not be read again, or a posted comment is still
+    /// among the drafts. Shown until the pull request is read again.
+    private(set) var postedNote: String?
 
     /// What was asked of the agent about comments, by thread or comment:
     /// its opinion, and a plan to fix what the comment asks.
@@ -1539,21 +1546,44 @@ final class ChangesViewModel {
     /// Submit Review…: shows what would be posted. Nothing is sent
     /// before the sheet's own Post.
     func startSubmit() {
-        guard let pull, composer == nil else { return }
+        // One sheet at a time: a second one would post the same drafts.
+        guard let pull, pull.pending == nil, composer == nil, submit == nil else { return }
         submit = ReviewSubmitViewModel(pull: pull, source: source) { [weak self] _ in
             guard let self else { return }
             self.submit = nil
-            await self.readAgainAfterPosting()
+            await self.readAgainAfterPosting(took: "The review is on GitHub.")
         }
     }
 
+    /// "A review of yours waits on GitHub, not submitted, with 2
+    /// comments…"
+    nonisolated static func pendingNote(_ pending: PendingReview) -> String {
+        let with = pending.comments == 0 ? "" : pending.comments == 1 ? ", with 1 comment" : ", with \(pending.comments) comments"
+        return "A review of yours waits on GitHub, not submitted\(with). Submit or discard it there, then Read Again: until then Scry posts nothing on this pull request."
+    }
+
+    /// Cancel, or Close, in the sheet. A review being posted cannot be
+    /// taken back: the sheet stays until GitHub answers. One GitHub
+    /// took is read again as the sheet closes.
     func cancelSubmit() {
-        submit = nil
+        guard let submit, !submit.sending else { return }
+        if submit.taken {
+            Task { await submit.close() }
+        } else {
+            self.submit = nil
+        }
+    }
+
+    /// Whether a reply can be written in `thread`: not while a review
+    /// of the user's waits on GitHub, which the reply would join,
+    /// unseen.
+    func canReply(_ thread: ReviewThread) -> Bool {
+        thread.canReply && pull?.pending == nil
     }
 
     /// Reply, on a thread: its card shows a field.
     func startReply(_ thread: ReviewThread) {
-        guard thread.canReply, threadSending == nil else { return }
+        guard canReply(thread), threadSending == nil else { return }
         threadError = nil
         reply = ReplyDraft(thread: thread.id)
     }
@@ -1571,7 +1601,9 @@ final class ChangesViewModel {
     func sendReply() async {
         guard canSendReply, let reply else { return }
         let source = source
-        await send(for: reply.thread) { try source.replyThread(id: reply.thread, text: reply.text) }
+        await send(for: reply.thread, took: "The reply is on GitHub.") {
+            try source.replyThread(id: reply.thread, text: reply.text)
+        }
         if threadError == nil { self.reply = nil }
     }
 
@@ -1579,28 +1611,44 @@ final class ChangesViewModel {
     func setResolved(_ thread: ReviewThread, _ resolved: Bool) async {
         guard thread.canResolve, threadSending == nil else { return }
         let source = source
-        await send(for: thread.id) { try source.resolveThread(id: thread.id, resolved: resolved) }
+        await send(for: thread.id, took: resolved ? "The thread is resolved on GitHub." : "The thread is open again on GitHub.") {
+            try source.resolveThread(id: thread.id, resolved: resolved)
+        }
     }
 
-    private func send(for thread: String, _ work: @escaping @Sendable () throws -> Void) async {
+    private func send(for thread: String, took: String, _ work: @escaping @Sendable () throws -> Void) async {
         threadSending = thread
         threadError = nil
         let result = await Task.detached { Result { try work() } }.value
         threadSending = nil
         switch result {
-        case .success: await readAgainAfterPosting()
+        case .success: await readAgainAfterPosting(took: took)
         case .failure(let failure): threadError = (thread, failure.message)
         }
     }
 
     /// GitHub has something new: the pull request is read again, on
-    /// the same range and file.
-    private func readAgainAfterPosting() async {
-        if let review {
-            _ = await review.reload()
-        } else {
+    /// the same range and file. When it cannot be for now, `took` says
+    /// what GitHub has and the screen has not, so nothing is posted a
+    /// second time.
+    private func readAgainAfterPosting(took: String) async {
+        guard let review else {
             await load()
+            return
         }
+        let writing = composer != nil
+        if await review.reloadOrHold() {
+            postedNote = nil
+        } else {
+            postedNote = "\(took) Scry could not read the pull request again, so it does not show here yet"
+                + (writing ? ": it will once the comment you are writing is saved or dropped." : ". Read Again asks GitHub once more.")
+        }
+    }
+
+    /// Read Again: asks GitHub for the pull request once more.
+    func readPullAgain() async {
+        guard let review, threadSending == nil, submit == nil else { return }
+        if await review.reloadOrHold() { postedNote = nil }
     }
 
     private func readThreads(of file: ChangesFile, asked: Int) async {

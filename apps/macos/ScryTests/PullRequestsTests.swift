@@ -469,10 +469,10 @@ struct PullRequestsTests {
 
     // MARK: Writing to GitHub
 
-    private func reviewed(mine: Bool = false) -> ReviewedPull {
+    private func reviewed(mine: Bool = false, pending: PendingReview? = nil) -> ReviewedPull {
         ReviewedPull(
             number: 7, title: "Greet by name", url: "https://github.com/acme/app/pull/7", threads: 0,
-            openThreads: 0, viewer: "me", mine: mine
+            openThreads: 0, viewer: "me", mine: mine, pending: pending
         )
     }
 
@@ -487,6 +487,10 @@ struct PullRequestsTests {
         }
         try? source.setCommentDone(id: "c4", done: true)
         source.inText = ["c2"]
+        source.threadsAfterReview = [
+            thread("T-c1", "Sources/Sync/SyncEngine.swift", lines: 2...2),
+            thread("T-c2", "Sources/Sync/SyncEngine.swift", lines: 4...4),
+        ]
         await viewModel.load()
 
         viewModel.startSubmit()
@@ -511,6 +515,7 @@ struct PullRequestsTests {
         #expect(source.reviewsPosted[0].verdict == .requestChanges)
         #expect(source.reviewsPosted[0].body == "Two things.")
         #expect(source.reviewsPosted[0].comments == ["c1", "c2"])
+        #expect(!source.reviewsPosted[0].inText)
         // The sheet is gone, and what GitHub now has was read again.
         #expect(viewModel.submit == nil)
         #expect(viewModel.reviewComments.map(\.id) == ["c3", "c4"])
@@ -539,6 +544,175 @@ struct PullRequestsTests {
 
         viewModel.cancelSubmit()
         #expect(viewModel.submit == nil)
+    }
+
+    /// While a review is being posted, Cancel does nothing and no second
+    /// sheet opens: the same drafts are not posted twice.
+    @Test func aReviewBeingPostedIsNotPostedTwice() async {
+        let (viewModel, source) = await changes([])
+        viewModel.pullForTests = reviewed()
+        _ = try? source.addComment(index: 0, oldSide: false, first: 2, last: 2, text: "Once")
+        await viewModel.load()
+        viewModel.startSubmit()
+        let submit = try! #require(viewModel.submit)
+        await submit.load()
+
+        let held = DispatchSemaphore(value: 0)
+        source.posting = held
+        let post = Task { await submit.post() }
+        while !submit.sending { await Task.yield() }
+        viewModel.cancelSubmit()
+        #expect(viewModel.submit === submit)
+        viewModel.startSubmit()
+        #expect(viewModel.submit === submit)
+        // A second Post while the first is on its way is not sent.
+        await submit.post()
+        source.posting = nil
+        held.signal()
+        await post.value
+
+        #expect(source.reviewsPosted.count == 1)
+        #expect(viewModel.submit == nil)
+
+        // With the sheet open and nothing sent, Submit Review… opens no
+        // other.
+        viewModel.startSubmit()
+        let open = viewModel.submit
+        viewModel.startSubmit()
+        #expect(viewModel.submit === open)
+    }
+
+    /// GitHub refuses a whole review for one comment whose lines it
+    /// does not find: the sheet then offers to put them all in the text.
+    @Test func aRefusedReviewCanGoWithItsCommentsInItsText() async {
+        let (viewModel, source) = await changes([])
+        viewModel.pullForTests = reviewed()
+        for line in [2, 4] {
+            _ = try? source.addComment(index: 0, oldSide: false, first: UInt32(line), last: UInt32(line), text: "x")
+        }
+        await viewModel.load()
+        viewModel.startSubmit()
+        let submit = try! #require(viewModel.submit)
+        await submit.load()
+        #expect(!submit.offersInText)
+
+        source.refusal = ScryError.Refused(message: "GitHub did not take the review: Line could not be resolved")
+        await submit.post()
+        #expect(submit.offersInText && !submit.allInText)
+        #expect(submit.summary == "Comment with 2 comments on lines.")
+
+        submit.allInText = true
+        #expect(submit.summary == "Comment with 2 in the text.")
+        source.refusal = nil
+        await submit.post()
+        #expect(source.reviewsPosted.map(\.inText) == [true])
+        #expect(viewModel.submit == nil)
+    }
+
+    /// A refusal of a review with no comment on lines offers nothing.
+    @Test func aRefusedReviewWithNothingOnLinesOffersNothing() async {
+        let (viewModel, source) = await changes([])
+        viewModel.pullForTests = reviewed()
+        _ = try? source.addComment(index: 0, oldSide: false, first: 2, last: 2, text: "x")
+        source.inText = ["c1"]
+        await viewModel.load()
+        viewModel.startSubmit()
+        let submit = try! #require(viewModel.submit)
+        await submit.load()
+        source.refusal = ScryError.Refused(message: "no network")
+        await submit.post()
+        #expect(submit.error == "no network" && !submit.offersInText)
+    }
+
+    /// A posted comment Scry could not remove from the drafts is said
+    /// before the sheet closes: posted again, it would be there twice.
+    @Test func aPostedCommentLeftAmongTheDraftsIsSaid() async {
+        let (viewModel, source) = await changes([])
+        viewModel.pullForTests = reviewed()
+        _ = try? source.addComment(index: 0, oldSide: false, first: 2, last: 2, text: "x")
+        await viewModel.load()
+        viewModel.startSubmit()
+        let submit = try! #require(viewModel.submit)
+        await submit.load()
+        source.leftAfterReview = 1
+
+        await submit.post()
+        #expect(viewModel.submit === submit && submit.taken && !submit.canPost)
+        #expect(submit.afterPosting == "The review is on GitHub. 1 comment it carried is still among your drafts: Scry could not remove them. Delete them, or mark them done, so they are not posted twice.")
+        #expect(ReviewSubmitViewModel.leftNote(3).contains("3 comments it carried are still"))
+        await submit.post()
+        #expect(source.reviewsPosted.count == 1)
+
+        await submit.close()
+        #expect(viewModel.submit == nil)
+    }
+
+    /// A review of the user's that waits on GitHub, not submitted: Scry
+    /// says so, and neither a review nor a reply is written.
+    @Test func aReviewWaitingOnGitHubStopsPosting() async {
+        let (viewModel, _) = await changes([thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)])
+        let waiting = PendingReview(url: "https://github.com/acme/app/pull/7#pullrequestreview-9", comments: 2)
+        viewModel.pullForTests = reviewed(pending: waiting)
+        let open = viewModel.reviewThreads[0]
+
+        viewModel.startSubmit()
+        #expect(viewModel.submit == nil)
+        #expect(open.canReply && !viewModel.canReply(open))
+        viewModel.startReply(open)
+        #expect(viewModel.reply == nil)
+        #expect(ChangesViewModel.pendingNote(waiting).hasPrefix("A review of yours waits on GitHub, not submitted, with 2 comments. "))
+        #expect(ChangesViewModel.pendingNote(PendingReview(url: "", comments: 1)).contains("submitted, with 1 comment. "))
+        #expect(ChangesViewModel.pendingNote(PendingReview(url: "", comments: 0)).contains("not submitted. Submit"))
+
+        viewModel.pullForTests = reviewed()
+        #expect(viewModel.canReply(open))
+        viewModel.startReply(open)
+        #expect(viewModel.reply?.thread == "T1")
+    }
+
+    /// A reply GitHub took while the pull request could not be read
+    /// again: the card shows nothing new, so Scry says the reply is
+    /// there, and reads again when asked or when what held it is over.
+    @Test func aPostTheScreenDoesNotShowYetIsSaid() async {
+        let source = FakeChanges(files: [FakeChanges.file(0, "Sources/Sync/SyncEngine.swift", group: nil)])
+        source.grouped = false
+        source.keepsCommentsHere = true
+        source.diffs[0] = FakeChanges.added(lines: 6, addedAt: [2])
+        source.threads = [thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)]
+        let branch = FakeReview()
+        branch.pull = reviewed()
+        let review = BranchReviewModel(source: branch, defaults: .isolated)
+        var (reads, readable) = (0, false)
+        review.reload = {
+            reads += 1
+            return readable
+        }
+        let viewModel = ChangesViewModel(source: source, defaults: .isolated, review: review)
+        viewModel.pollsExplanations = false
+        await viewModel.load()
+
+        viewModel.startReply(viewModel.reviewThreads[0])
+        viewModel.reply?.text = "Done."
+        await viewModel.sendReply()
+
+        #expect(source.repliesPosted.count == 1 && viewModel.reply == nil)
+        #expect(viewModel.postedNote == "The reply is on GitHub. Scry could not read the pull request again, so it does not show here yet. Read Again asks GitHub once more.")
+        // Still not readable: the note stays. Then it is.
+        await viewModel.readPullAgain()
+        #expect(reads == 2 && viewModel.postedNote != nil)
+        // Held: read again without being asked when it can be.
+        readable = true
+        await review.reloadIfHeld()
+        #expect(reads == 3)
+        await review.reloadIfHeld()
+        #expect(reads == 3)
+
+        readable = false
+        await viewModel.setResolved(viewModel.reviewThreads[0], true)
+        #expect(viewModel.postedNote?.hasPrefix("The thread is resolved on GitHub. ") == true)
+        readable = true
+        await viewModel.readPullAgain()
+        #expect(viewModel.postedNote == nil)
     }
 
     /// On their own pull request the user only comments; a local

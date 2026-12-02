@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::diff::{self, ChangedFile, Comparison, ContentId, Scope, TextDiff};
 use crate::file_blame;
 use crate::git::{Git, GitError};
-use crate::pull_request::Thread;
+use crate::pull_request::{self, HostError, Pending, Thread};
 use crate::viewed::{self, Viewed};
 
 /// A branch a review can read.
@@ -269,8 +269,24 @@ pub struct Pull {
     /// The commit the user's last review on GitHub was made at, and
     /// when, in seconds since 1970.
     pub reviewed: Option<(String, i64)>,
+    /// The review the user started on GitHub and has not submitted, as
+    /// last read: while it waits, nothing is posted from Scry.
+    pub pending: Option<Pending>,
     /// The threads written on its lines, as last read from GitHub.
     pub threads: Vec<Thread>,
+}
+
+impl Pull {
+    /// Whether a review or a reply can be posted on it; otherwise why
+    /// not, for the user.
+    pub fn takes_posts(&self) -> Result<(), HostError> {
+        match self.pending {
+            Some(_) => Err(HostError::Unsent(String::from(
+                pull_request::PENDING_REVIEW,
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A branch read against a base.

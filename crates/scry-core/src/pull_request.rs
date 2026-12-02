@@ -5,7 +5,9 @@
 //! GitHub is asked through `gh`, the user's own command, already signed
 //! in: Scry keeps no token. Everything goes through the [`Host`] trait,
 //! as git goes through `Git`, so tests answer in its place and another
-//! way of asking can replace it. Nothing here writes to GitHub.
+//! way of asking can replace it. Reading writes nothing to GitHub; a
+//! review, a reply and a resolution do, each on an explicit action of
+//! the user's.
 //!
 //! A pull request's commits are fetched under `refs/scry/pull/<n>/`, out
 //! of the user's branches, and are then read as the review of a branch
@@ -20,6 +22,8 @@ use serde::Deserialize;
 pub use serde_json::Value;
 use serde_json::json;
 
+use crate::comments::{self, Comment, Place};
+use crate::diff::{ChangedFile, TextDiff};
 use crate::git::{Git, GitError};
 
 /// Why GitHub could not be read.
@@ -34,6 +38,12 @@ pub enum HostError {
     Unreadable(String),
     /// No remote of the repository is on GitHub.
     NoRemote,
+    /// The host did not answer in time: what was asked may have been
+    /// done all the same.
+    NoAnswer(String),
+    /// GitHub did not take what was posted, or it cannot be told. The
+    /// whole sentence, said as it is.
+    Unsent(String),
     Git(GitError),
 }
 
@@ -53,6 +63,8 @@ impl fmt::Display for HostError {
                 write!(f, "GitHub’s answer was not understood: {why}")
             }
             HostError::NoRemote => write!(f, "This repository has no remote on GitHub."),
+            HostError::NoAnswer(host) => write!(f, "{host} did not answer in time."),
+            HostError::Unsent(why) => write!(f, "{why}"),
             HostError::Git(error) => write!(f, "{error}"),
         }
     }
@@ -254,6 +266,9 @@ pub fn http_answer(host: &str, output: &str) -> Result<String, HostError> {
     }
 }
 
+/// What curl leaves with when `--max-time` ran out.
+const CURL_TIMED_OUT: i32 = 28;
+
 impl Host for TokenHost {
     fn graphql(&self, host: &str, query: &str, variables: &Value) -> Result<String, HostError> {
         let host = host.to_ascii_lowercase();
@@ -283,6 +298,9 @@ impl Host for TokenHost {
         let output = child
             .wait_with_output()
             .map_err(|error| HostError::Failed(error.to_string()))?;
+        if output.status.code() == Some(CURL_TIMED_OUT) {
+            return Err(HostError::NoAnswer(host));
+        }
         if !output.status.success() {
             // No network, no such host: what curl says, which never
             // holds the token.
@@ -707,6 +725,17 @@ pub struct Thread {
     pub comments: Vec<ThreadComment>,
 }
 
+/// A review the user started on GitHub and has not submitted: nobody
+/// else sees it, GitHub takes no other review of theirs meanwhile, and
+/// a reply they post joins it, unseen too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// Its page on GitHub, where it is submitted or discarded.
+    pub url: String,
+    /// How many comments wait in it.
+    pub comments: usize,
+}
+
 /// One pull request read whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
@@ -724,8 +753,12 @@ pub struct Page {
     pub base_id: String,
     pub head_id: String,
     /// The commit the user's last submitted review was made at, and
-    /// when, in seconds since 1970; `None` when they gave none.
+    /// when, in seconds since 1970; `None` when they gave none. A
+    /// review is a verdict, a text or a thread opened: replies in
+    /// threads others opened are not one.
     pub reviewed: Option<(String, i64)>,
+    /// The review the user started on GitHub and has not submitted.
+    pub pending: Option<Pending>,
     pub reviewers: Vec<Reviewer>,
     pub checks: Vec<Check>,
     /// Comments and reviews with a text, oldest first.
@@ -745,7 +778,7 @@ fn queue_query() -> String {
 
 fn page_query() -> String {
     format!(
-        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid viewerLatestReview{{state submittedAt commit{{oid}}}} labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(first:100){{nodes{{author{{login}} state body submittedAt url}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{state}}}}}}}}}}}}}}}}"
+        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid waiting:reviews(states:PENDING,first:5){{nodes{{author{{login}} url comments{{totalCount}}}}}} labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(last:100){{nodes{{id author{{login}} state body submittedAt url commit{{oid}}}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{id state}}}}}}}}}}}}}}}}"
     )
 }
 
@@ -872,17 +905,29 @@ struct Pull {
     reviews: Nodes<Said>,
     #[serde(default)]
     review_threads: Nodes<ThreadNode>,
-    viewer_latest_review: Option<OwnReview>,
+    /// The reviews not submitted: GitHub shows each only to who wrote
+    /// it.
+    #[serde(default)]
+    waiting: Nodes<Waiting>,
 }
 
-/// The last review the user gave.
+/// A review started on GitHub and not submitted.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OwnReview {
+struct Waiting {
+    author: Option<Actor>,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    comments: Nodes<Value>,
+}
+
+/// The review a thread's comment came in.
+#[derive(Deserialize)]
+struct InReview {
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     state: String,
-    submitted_at: Option<String>,
-    commit: Option<Oid>,
 }
 
 #[derive(Deserialize)]
@@ -961,10 +1006,14 @@ struct Said {
     state: Option<String>,
     #[serde(default)]
     diff_hunk: String,
+    // A review only.
+    #[serde(default)]
+    id: String,
+    commit: Option<Oid>,
     // A thread's comment only.
     #[serde(default)]
     viewer_did_author: bool,
-    pull_request_review: Option<Opinion>,
+    pull_request_review: Option<InReview>,
 }
 
 #[derive(Deserialize)]
@@ -1232,6 +1281,50 @@ fn thread(node: ThreadNode) -> Option<Thread> {
     })
 }
 
+/// The commit `viewer`'s last submitted review was made at, and when.
+/// A review is a verdict, a text, or a thread it opened: GitHub also
+/// makes one of each reply in a thread, which is no reading of the
+/// change.
+fn last_review(
+    viewer: &str,
+    reviews: &Nodes<Said>,
+    threads: &Nodes<ThreadNode>,
+) -> Option<(String, i64)> {
+    let opened: Vec<&str> = threads
+        .nodes
+        .iter()
+        .flatten()
+        .filter_map(|thread| thread.comments.nodes.iter().flatten().next())
+        .filter_map(|first| first.pull_request_review.as_ref())
+        .map(|review| review.id.as_str())
+        .collect();
+    reviews
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|review| {
+            review
+                .author
+                .as_ref()
+                .is_some_and(|author| author.login == viewer)
+        })
+        .filter(|review| match review.state.as_deref() {
+            Some("PENDING") | None => false,
+            Some("COMMENTED") => {
+                !review.body.trim().is_empty()
+                    || (!review.id.is_empty() && opened.contains(&review.id.as_str()))
+            }
+            Some(_) => true,
+        })
+        .filter_map(|review| {
+            Some((
+                review.commit.as_ref()?.oid.clone(),
+                seconds(review.submitted_at.as_deref()?),
+            ))
+        })
+        .max_by_key(|(_, time)| *time)
+}
+
 /// The pull request `number` of `remote`'s repository, read whole.
 pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostError> {
     let answer = host.graphql(
@@ -1295,12 +1388,27 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
                 .collect()
         })
         .unwrap_or_default();
+    let reviewed = last_review(&data.viewer.login, &pull.reviews, &pull.review_threads);
+    let pending = std::mem::take(&mut pull.waiting)
+        .all()
+        .find(|waiting| {
+            waiting
+                .author
+                .as_ref()
+                .is_some_and(|author| author.login == data.viewer.login)
+        })
+        .map(|waiting| Pending {
+            url: waiting.url,
+            comments: waiting.comments.total,
+        });
     let mut remarks: Vec<Remark> = std::mem::take(&mut pull.comments)
         .all()
         .map(|said| (said, false))
         .chain(
             std::mem::take(&mut pull.reviews)
                 .all()
+                // One not submitted is nothing said yet.
+                .filter(|said| said.state.as_deref() != Some("PENDING"))
                 .map(|said| (said, true)),
         )
         .filter(|(said, review)| {
@@ -1341,12 +1449,8 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         labels: pull.labels.all().map(|label| label.name).collect(),
         base_id: pull.base_ref_oid,
         head_id: pull.head_ref_oid,
-        reviewed: pull
-            .viewer_latest_review
-            .filter(|review| review.state != "PENDING")
-            .and_then(|review| {
-                Some((review.commit?.oid, seconds(review.submitted_at.as_deref()?)))
-            }),
+        reviewed,
+        pending,
         reviewers,
         checks,
         remarks,
@@ -1441,10 +1545,30 @@ pub struct Posted {
     pub text: String,
 }
 
-/// What a mutation answers when GitHub took it.
-fn sent(answer: &str) -> Result<Value, HostError> {
+/// What tells the user that a review of theirs waits on GitHub, and
+/// what to do about it.
+pub const PENDING_REVIEW: &str = "A review of yours waits on GitHub, started there and not submitted. Submit or discard it on GitHub, then read the pull request again: until then Scry posts nothing on it.";
+
+/// What GitHub says when a review is posted while another of the same
+/// user waits.
+const ONE_PENDING: &str = "one pending review";
+
+/// What a mutation answered, or why `what` ("the review") was not
+/// taken. An answer that did not come in time may have been taken all
+/// the same, which is said: posted again, it would be there twice.
+fn sent(answer: Result<String, HostError>, what: &str) -> Result<Value, HostError> {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(HostError::NoAnswer(host)) => {
+            return Err(HostError::Unsent(format!(
+                "{host} did not answer in time. It may have taken {what} all the same: look at the pull request on GitHub before you post again."
+            )));
+        }
+        Err(HostError::Failed(said)) => return Err(refused(&said, what)),
+        Err(other) => return Err(other),
+    };
     let answer: Value =
-        serde_json::from_str(answer).map_err(|error| HostError::Unreadable(error.to_string()))?;
+        serde_json::from_str(&answer).map_err(|error| HostError::Unreadable(error.to_string()))?;
     let problems: Vec<&str> = answer["errors"]
         .as_array()
         .map(|errors| {
@@ -1455,9 +1579,21 @@ fn sent(answer: &str) -> Result<Value, HostError> {
         })
         .unwrap_or_default();
     if !problems.is_empty() || answer["data"].is_null() {
-        return Err(HostError::Failed(problems.join(" ")));
+        return Err(refused(&problems.join(" "), what));
     }
     Ok(answer)
+}
+
+/// Why GitHub did not take `what`, from what it said.
+fn refused(said: &str, what: &str) -> HostError {
+    if said.contains(ONE_PENDING) {
+        return HostError::Unsent(String::from(PENDING_REVIEW));
+    }
+    // Not signed in: said as for a read.
+    if said.contains("gh auth login") {
+        return HostError::Failed(said.to_string());
+    }
+    HostError::Unsent(format!("GitHub did not take {what}: {}", said.trim()))
 }
 
 /// Posts one review on the pull request GitHub names `pull`, as it is
@@ -1506,12 +1642,14 @@ pub fn submit(
     if !body.trim().is_empty() {
         input["body"] = json!(body.trim());
     }
-    let answer = host.graphql(
-        hostname,
-        "mutation($input:AddPullRequestReviewInput!){addPullRequestReview(input:$input){pullRequestReview{url}}}",
-        &json!({ "input": input }),
+    let answer = sent(
+        host.graphql(
+            hostname,
+            "mutation($input:AddPullRequestReviewInput!){addPullRequestReview(input:$input){pullRequestReview{url}}}",
+            &json!({ "input": input }),
+        ),
+        "the review",
     )?;
-    let answer = sent(&answer)?;
     Ok(
         answer["data"]["addPullRequestReview"]["pullRequestReview"]["url"]
             .as_str()
@@ -1520,14 +1658,26 @@ pub fn submit(
     )
 }
 
-/// Posts a reply in the thread GitHub names `thread`.
+/// Posts a reply in the thread GitHub names `thread`. A reply that
+/// joined a review the user has not submitted is on GitHub and nobody
+/// sees it: that is an error, said with what to do.
 pub fn reply(host: &dyn Host, hostname: &str, thread: &str, text: &str) -> Result<(), HostError> {
-    let answer = host.graphql(
-        hostname,
-        "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{url}}}",
-        &json!({ "input": { "pullRequestReviewThreadId": thread, "body": text.trim() } }),
+    let answer = sent(
+        host.graphql(
+            hostname,
+            "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{url pullRequestReview{state}}}}",
+            &json!({ "input": { "pullRequestReviewThreadId": thread, "body": text.trim() } }),
+        ),
+        "the reply",
     )?;
-    sent(&answer).map(|_| ())
+    let state =
+        &answer["data"]["addPullRequestReviewThreadReply"]["comment"]["pullRequestReview"]["state"];
+    if state == "PENDING" {
+        return Err(HostError::Unsent(String::from(
+            "The reply is on GitHub, in a review of yours that waits there, not submitted: nobody sees it yet. Submit that review on GitHub; do not post the reply again.",
+        )));
+    }
+    Ok(())
 }
 
 /// Resolves the thread GitHub names `thread`, or opens it again.
@@ -1542,8 +1692,11 @@ pub fn resolve(
     } else {
         "mutation($input:UnresolveReviewThreadInput!){unresolveReviewThread(input:$input){thread{id}}}"
     };
-    let answer = host.graphql(hostname, query, &json!({ "input": { "threadId": thread } }))?;
-    sent(&answer).map(|_| ())
+    sent(
+        host.graphql(hostname, query, &json!({ "input": { "threadId": thread } })),
+        "this",
+    )
+    .map(|_| ())
 }
 
 /// The lines of one file the change shows on GitHub, hunk by hunk: a
@@ -1566,21 +1719,43 @@ impl Hunk {
     }
 }
 
-/// The hunks of `path` between `base` and `head`, with the three lines
-/// of context GitHub shows around a change.
-pub fn hunks(git: &dyn Git, base: &str, head: &str, path: &str) -> Result<Vec<Hunk>, GitError> {
-    let diff = git.run(&[
+/// The hunks of the file `path` between `base` and `head`, with the
+/// three lines of context GitHub shows around a change; `old_path` is
+/// its path in `base` when it was renamed, and the hunks are then those
+/// of the renamed file, not of a file wholly added. What the user set
+/// for their own diffs (context between hunks, algorithm, a text
+/// conversion) is left out: GitHub does not know it.
+pub fn hunks(
+    git: &dyn Git,
+    base: &str,
+    head: &str,
+    old_path: Option<&str>,
+    path: &str,
+) -> Result<Vec<Hunk>, GitError> {
+    // `GitCli` has git read paths as they are written: `pages/[id].tsx`
+    // is no pattern.
+    let mut arguments = vec![
         "diff",
         "--unified=3",
+        "--inter-hunk-context=0",
+        "--diff-algorithm=myers",
+        "--indent-heuristic",
         "--no-color",
         "--no-ext-diff",
-        "--no-renames",
+        "--no-textconv",
+        if old_path.is_some() {
+            "--find-renames"
+        } else {
+            "--no-renames"
+        },
         "--end-of-options",
         base,
         head,
         "--",
         path,
-    ])?;
+    ];
+    arguments.extend(old_path);
+    let diff = git.run(&arguments)?;
     // `@@ -28,12 +28,24 @@`; a count left out is 1.
     let range = |text: &str| -> Option<(usize, usize)> {
         let (start, count) = text.split_once(',').unwrap_or((text, "1"));
@@ -1595,6 +1770,146 @@ pub fn hunks(git: &dyn Git, base: &str, head: &str, path: &str) -> Result<Vec<Hu
             Some(Hunk { old, new })
         })
         .collect())
+}
+
+/// A private comment of the user's, and where a review would post it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landing {
+    pub comment: Comment,
+    /// The lines it lands on in the change GitHub shows, on its side;
+    /// `None` when it goes into the review's text: its lines are gone,
+    /// or are not in what the change shows.
+    pub lines: Option<(usize, usize)>,
+}
+
+/// The comments of `comments` not done, each with where a review of the
+/// change from `base` to `head` would post it. `files` are the files of
+/// that whole change and `read` gives the text of one, `None` when it
+/// has none to read.
+pub fn landings(
+    git: &dyn Git,
+    base: &str,
+    head: &str,
+    files: &[ChangedFile],
+    comments: &[Comment],
+    read: &dyn Fn(&ChangedFile) -> Option<TextDiff>,
+) -> Vec<Landing> {
+    comments
+        .iter()
+        .filter(|comment| !comment.done)
+        .map(|comment| Landing {
+            lines: lands(git, base, head, files, comment, read),
+            comment: comment.clone(),
+        })
+        .collect()
+}
+
+fn lands(
+    git: &dyn Git,
+    base: &str,
+    head: &str,
+    files: &[ChangedFile],
+    comment: &Comment,
+    read: &dyn Fn(&ChangedFile) -> Option<TextDiff>,
+) -> Option<(usize, usize)> {
+    let old = comment.side == comments::Side::Old;
+    let file = files.iter().find(|file| {
+        if old {
+            file.old_path.as_deref().unwrap_or(&file.path) == comment.path
+        } else {
+            file.path == comment.path
+        }
+    })?;
+    // The old side of a renamed file: which of its two paths GitHub
+    // wants there was never tried, and one comment it refuses takes
+    // the whole review with it.
+    if old && file.old_path.is_some() {
+        return None;
+    }
+    let text = read(file)?;
+    let (lines, side) = if old {
+        (&text.old_lines, Side::Old)
+    } else {
+        (&text.new_lines, Side::New)
+    };
+    let Place::At { first, last } = comment.place(lines) else {
+        return None;
+    };
+    hunks(git, base, head, file.old_path.as_deref(), &file.path)
+        .is_ok_and(|hunks| hunks.iter().any(|hunk| hunk.holds(side, first, last)))
+        .then_some((first, last))
+}
+
+/// A review ready to post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composed {
+    /// The review's text, with the comments that go into it.
+    pub text: String,
+    pub on_lines: Vec<Posted>,
+    /// The comments it carries, by id: those leave the drafts once
+    /// GitHub took it, and no other.
+    pub carried: Vec<String>,
+}
+
+impl Composed {
+    /// Nothing to say: GitHub takes it only as an approval.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.on_lines.is_empty()
+    }
+}
+
+/// "**`greet.txt`, line 3**", before a comment that goes into the
+/// review's text.
+fn heading(comment: &Comment) -> String {
+    let lines = if comment.first == comment.last {
+        format!("line {}", comment.first)
+    } else {
+        format!("lines {}–{}", comment.first, comment.last)
+    };
+    let before = match comment.side {
+        comments::Side::Old => ", before the change",
+        comments::Side::New => "",
+    };
+    format!("**`{}`, {lines}{before}**", comment.path)
+}
+
+/// The review that says `body` and carries those of `landings` named
+/// by `ids`: each on its lines, or in the text under its file's name
+/// when it lands on none. With `in_text` they all go into the text:
+/// what is left to do when GitHub refuses a comment's lines.
+pub fn compose(body: &str, landings: &[Landing], ids: &[String], in_text: bool) -> Composed {
+    let mut composed = Composed {
+        text: body.trim().to_string(),
+        on_lines: Vec::new(),
+        carried: Vec::new(),
+    };
+    for Landing { comment, lines } in landings {
+        if !ids.contains(&comment.id) {
+            continue;
+        }
+        composed.carried.push(comment.id.clone());
+        match lines.filter(|_| !in_text) {
+            Some((first, last)) => composed.on_lines.push(Posted {
+                path: comment.path.clone(),
+                side: match comment.side {
+                    comments::Side::Old => Side::Old,
+                    comments::Side::New => Side::New,
+                },
+                first,
+                last,
+                text: comment.text.clone(),
+            }),
+            None => {
+                if !composed.text.is_empty() {
+                    composed.text.push_str("\n\n");
+                }
+                composed
+                    .text
+                    .push_str(&format!("{}\n\n{}", heading(comment), comment.text));
+            }
+        }
+    }
+    composed
 }
 
 #[cfg(test)]
