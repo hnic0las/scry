@@ -136,6 +136,8 @@ pub struct FileNoise {
     pub category: NoiseCategory,
     /// "lock file: known name", "your rule: *.md".
     pub reason: String,
+    /// The reason without why: "lock file", "your rule".
+    pub kind: String,
 }
 
 /// One of the user's rules for this repository.
@@ -1532,6 +1534,7 @@ fn changed_file(index: usize, listed: &Listed, state: viewed::State) -> ChangesF
                 noise::Category::Rule => NoiseCategory::Rule,
             },
             reason: noise.reason.clone(),
+            kind: noise.kind().to_string(),
         }),
         ..listed_file(index, &listed.file)
     }
@@ -1707,6 +1710,7 @@ mod tests {
             Some(FileNoise {
                 category: NoiseCategory::Lock,
                 reason: String::from("lock file: known name"),
+                kind: String::from("lock file"),
             })
         );
         assert_eq!(noise(&files, "a.rs"), None);

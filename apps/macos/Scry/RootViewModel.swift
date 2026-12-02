@@ -18,7 +18,7 @@ final class RootViewModel {
         case history(HistoryViewModel)
 
         /// The place in a tooltip: "Back to the history of a.swift".
-        var name: String {
+        @MainActor var name: String {
             switch self {
             case .changes(let changes) where changes.review != nil:
                 "\(changes.header.title), \(changes.range.label(of: changes.review?.info.commits.count ?? 0).lowercased())"
@@ -96,6 +96,12 @@ final class RootViewModel {
     /// What waits in a repository: decides between the overview and the
     /// changes.
     @ObservationIgnored private let waiting: @Sendable (String) -> RepositoryWaiting
+    /// Reads a review again, as it was opened: a pull request from
+    /// GitHub, a branch from git. Tests give their own.
+    @ObservationIgnored var readReview: @Sendable (BranchReviewInfo) throws -> BranchReviewSource = { info in
+        if let pull = info.pull { return try openPullRequest(path: info.root, number: pull.number) }
+        return try BranchReview.open(path: info.root, branch: info.branch, base: info.base)
+    }
 
     /// `defaults` keeps the recent repositories; tests pass their own.
     init(
@@ -344,6 +350,9 @@ final class RootViewModel {
     /// Shows the sheet that starts a review in the repository at `root`,
     /// on the branch and base of the review on screen when there is one.
     func startReview(root: String, branch: String? = nil, base: String? = nil) {
+        // Another review would take the place of a comment being typed:
+        // the window asks first, as Esc does.
+        if changes?.asksBeforeDroppingComment() == true { return }
         reviewStart = ReviewStartViewModel(root: root, branch: branch, base: base) { [weak self] branch, base in
             self?.reviewStart = nil
             Task { await self?.openReview(root: root, branch: branch, base: base) }
@@ -379,6 +388,7 @@ final class RootViewModel {
     /// Shows the open pull requests of the repository at `root`, on the
     /// one numbered `number` when the review on screen is its own.
     func showPullRequests(root: String, number: UInt32? = nil) {
+        if changes?.asksBeforeDroppingComment() == true { return }
         pullRequests = PullRequestsViewModel(root: root, selection: number) { [weak self] number in
             guard let self else { return nil }
             let failure = await self.openPull(root: root, number: number)
@@ -455,38 +465,9 @@ final class RootViewModel {
                 self?.startReview(root: info.root, branch: info.branch, base: info.base)
             }
         }
-        // A pull request is read again from GitHub, a branch from git.
-        let reopen: (String?) async -> Bool = { [weak self] file in
-            guard let self else { return false }
-            if let pull = info.pull {
-                return await self.openPull(root: info.root, number: pull.number, file: file) == nil
-            }
-            return await self.openReview(root: info.root, branch: info.branch, base: info.base, file: file)
-        }
         review.reload = { [weak self, weak review] in
             guard let self, let review else { return true }
-            // A comment being written is not lost to a commit landing on
-            // the branch: the review is read again once it is saved.
-            let shown = self.changes?.review === review ? self.changes : nil
-            if shown?.composer != nil { return false }
-            let file = shown?.selected?.path
-            // The range on screen, by its commits: it is shown again when
-            // the branch still has them.
-            let range = shown?.range ?? .all
-            let known = review.info.commits
-            let commits = range.ends.map { ends in ends.filter(known.indices.contains).map { known[$0].id } } ?? []
-            guard await reopen(file) else { return false }
-            if let again = self.changes?.review, again !== review, !commits.isEmpty,
-               let first = again.info.commits.firstIndex(where: { $0.id == commits[0] }),
-               again.info.commits.dropFirst(first).prefix(commits.count).map(\.id) == commits {
-                again.select(
-                    commits.count == 1
-                        ? .commit(at: UInt32(first))
-                        : .commits(first: UInt32(first), end: UInt32(first + commits.count - 1)),
-                    file: file
-                )
-            }
-            return true
+            return await self.reread(review)
         }
         editor = nil
         overview = nil
@@ -495,13 +476,46 @@ final class RootViewModel {
         OpenRepository.path = info.root.isEmpty ? nil : info.root
     }
 
+    /// Reads `review` again in place: every place of it in the trail
+    /// reads the new reading, on the same commits when the branch still
+    /// has them; the one on screen at once, where the reader is. `false`
+    /// when it could not be for now: a comment is being written (the
+    /// lines under it could move), or the review cannot be read.
+    func reread(_ review: BranchReviewModel) async -> Bool {
+        let places = trail.compactMap { place -> ChangesViewModel? in
+            if case .changes(let changes) = place, changes.review === review { return changes }
+            return nil
+        }
+        if places.contains(where: { $0.composer != nil }) { return false }
+        let (info, read) = (review.info, readReview)
+        let result = await Task.detached { Result { try read(info) } }.value
+        switch result {
+        case .failure(let failure):
+            review.failedToRead(failure.message)
+            return false
+        case .success(let source):
+            // Written while it was read: it waits for the next reading.
+            if places.contains(where: { $0.composer != nil }) { return false }
+            let old = review.info.commits
+            review.replace(source: source)
+            for changes in places {
+                let range = source.normalized(
+                    range: BranchReviewModel.range(changes.range, from: old, to: review.info.commits)
+                )
+                changes.retarget(source: source.changesSource(range: range), range: range)
+            }
+            if let shown = changes, shown.review === review { await shown.reread() }
+            return true
+        }
+    }
+
     /// Shows another range of `review`: in place of the range on screen,
     /// or after it, for Back, when `step`.
     private func show(_ range: BranchRange, of review: BranchReviewModel, file: String?, step: Bool) {
         if let changes, changes.review === review, changes.range == range { return }
         // Another range takes the place of a comment being written:
         // it asks first, as Esc does.
-        if let changes, changes.review === review, changes.holdsTypedComment() { return }
+        if let changes, changes.review === review, changes.asksBeforeDroppingComment() { return }
         let place = Place.changes(changesViewModel(
             review.source.changesSource(range: range), startAt: file, review: review, range: range
         ))

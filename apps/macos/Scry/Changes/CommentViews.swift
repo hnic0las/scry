@@ -20,20 +20,57 @@ struct CommentCardsRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(cards.findings, id: \.finding.id) { placed in
-                FindingCard(viewModel: viewModel, placed: placed)
+                let finding = placed.finding
+                FindingCard(
+                    placed: placed,
+                    by: viewModel.agentReview?.answer?.by ?? "agent",
+                    inHand: viewModel.findingInHand?.finding.id == finding.id,
+                    canKeep: viewModel.composer == nil,
+                    keep: { Task { await viewModel.keep(finding) } },
+                    dismiss: { Task { await viewModel.dismiss(finding) } },
+                    restore: { Task { await viewModel.restore(finding) } }
+                )
             }
             if cards.composer {
-                CommentComposer(viewModel: viewModel)
+                composer
             }
             ForEach(cards.comments, id: \.comment.id) { placed in
                 if viewModel.composer?.id == placed.comment.id {
-                    CommentComposer(viewModel: viewModel)
+                    composer
                 } else {
-                    CommentCard(viewModel: viewModel, placed: placed)
+                    let comment = placed.comment
+                    CommentCard(
+                        placed: placed,
+                        age: viewModel.age(of: comment),
+                        inHand: viewModel.commentInHand?.comment.id == comment.id,
+                        canEdit: viewModel.composer == nil && viewModel.reply == nil,
+                        session: viewModel.session,
+                        edit: { viewModel.edit(placed) },
+                        delete: { viewModel.commentToDelete = comment },
+                        setDone: { done in Task { await viewModel.setDone(comment, done) } }
+                    )
                 }
             }
             ForEach(cards.threads, id: \.thread.id) { placed in
-                ThreadCard(viewModel: viewModel, placed: placed)
+                let thread = placed.thread
+                ThreadCard(
+                    placed: placed,
+                    folded: viewModel.isFolded(thread),
+                    replying: viewModel.reply?.thread == thread.id,
+                    reply: Binding(get: { viewModel.reply?.text ?? "" }, set: { viewModel.reply?.text = $0 }),
+                    canSendReply: viewModel.canSendReply,
+                    canReply: viewModel.canReply(thread),
+                    canStartReply: viewModel.threadSending == nil && viewModel.composer == nil,
+                    sending: viewModel.threadSending == thread.id,
+                    canResolve: viewModel.threadSending == nil,
+                    error: viewModel.threadError.flatMap { $0.thread == thread.id ? $0.message : nil },
+                    session: viewModel.session,
+                    toggleFold: { viewModel.toggleFold(thread) },
+                    startReply: { viewModel.startReply(thread) },
+                    cancelReply: { viewModel.cancelReply() },
+                    sendReply: { Task { await viewModel.sendReply() } },
+                    setResolved: { resolved in Task { await viewModel.setResolved(thread, resolved) } }
+                )
             }
         }
         .frame(maxWidth: Self.maximumWidth, alignment: .leading)
@@ -45,36 +82,57 @@ struct CommentCardsRow: View {
         .overlay(alignment: .top) { Rectangle().fill(Theme.Surfaces.hairline).frame(height: 1) }
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.Surfaces.hairline).frame(height: 1) }
     }
+
+    private var composer: some View {
+        CommentComposer(
+            text: Binding(get: { viewModel.composer?.text ?? "" }, set: { viewModel.composer?.text = $0 }),
+            editing: viewModel.composer?.id != nil,
+            lines: viewModel.composerLines,
+            later: viewModel.composerLater,
+            error: viewModel.commentError,
+            canSave: viewModel.canSaveComment && !viewModel.savingComment,
+            showLater: { viewModel.showLater($0) },
+            cancel: { viewModel.cancelComment() },
+            save: { Task { await viewModel.saveComment() } }
+        )
+    }
 }
 
 /// The composer, in place under the last selected line: Markdown source,
 /// saved as a private draft.
 struct CommentComposer: View {
-    @Bindable var viewModel: ChangesViewModel
+    @Binding var text: String
+    /// A saved comment being edited, not a new one.
+    let editing: Bool
+    /// "lines 10–13 · new side".
+    let lines: String
+    /// The later commit that changes these lines again, in one commit
+    /// of a review.
+    let later: LaterLines?
+    let error: String?
+    let canSave: Bool
+    let showLater: (LaterLines) -> Void
+    let cancel: () -> Void
+    let save: () -> Void
     @FocusState private var focused: Bool
 
-    private var text: Binding<String> {
-        Binding(get: { viewModel.composer?.text ?? "" }, set: { viewModel.composer?.text = $0 })
-    }
-
     var body: some View {
-        let later = viewModel.composerLater
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "lock")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.Surfaces.textSecondary)
-                Text(viewModel.composer?.id == nil ? "New comment" : "Edit comment")
+                Text(editing ? "Edit comment" : "New comment")
                     .font(Metrics.captionBold)
                     .lineLimit(1)
                     .fixedSize()
-                Text(viewModel.composerLines)
+                Text(lines)
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .monospacedDigit()
                     .lineLimit(1)
             }
-            TextEditor(text: text)
+            TextEditor(text: $text)
                 .font(.system(size: 13))
                 .scrollContentBackground(.hidden)
                 .frame(minHeight: 54, maxHeight: 160)
@@ -88,12 +146,12 @@ struct CommentComposer: View {
                     Text("This line is changed again in \(Text(later.shortId).font(.system(size: 11, design: .monospaced))), a later commit of this branch. A comment here may be about code that is already gone.")
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    Button("Go to \(later.shortId)") { viewModel.showLater(later) }
+                    Button("Go to \(later.shortId)") { showLater(later) }
                         .buttonStyle(.link)
                 }
                 .font(Metrics.caption)
             }
-            if let error = viewModel.commentError {
+            if let error {
                 Text(error)
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Severity.error)
@@ -105,20 +163,20 @@ struct CommentComposer: View {
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button("Cancel") { viewModel.cancelComment() }
+                Button("Cancel", action: cancel)
                     .fixedSize()
                     .keyboardShortcut(.cancelAction)
                     .help("Close without saving (esc)")
                 if later == nil {
-                    Button("Save") { Task { await viewModel.saveComment() } }
+                    Button("Save", action: save)
                         .keyboardShortcut(.return, modifiers: .command)
                         .buttonStyle(.borderedProminent)
-                        .disabled(!viewModel.canSaveComment)
+                        .disabled(!canSave)
                         .help("Keep this comment on this Mac (⌘↩)")
                 } else {
-                    Button("Save Anyway") { Task { await viewModel.saveComment() } }
+                    Button("Save Anyway", action: save)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(!viewModel.canSaveComment)
+                        .disabled(!canSave)
                         .help("Keep this comment on this Mac (⌘↩)")
                 }
             }
@@ -130,27 +188,33 @@ struct CommentComposer: View {
             RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).stroke(Theme.Interaction.focus, lineWidth: 2)
         )
         .onAppear { focused = true }
-        .confirmationDialog(
-            "Discard this comment?", isPresented: $viewModel.asksToDiscardComment
-        ) {
-            Button("Discard", role: .destructive) { viewModel.discardComment() }
-            Button("Keep Writing", role: .cancel) {}
-        } message: {
-            Text("What you typed is not saved.")
-        }
     }
 }
 
 /// A saved comment under its lines: a private draft, with Edit, Delete
 /// and Mark Done; folded to one line once done.
 struct CommentCard: View {
-    @Bindable var viewModel: ChangesViewModel
     let placed: PlacedComment
+    /// "12 min ago".
+    let age: String
+    /// It is the one ⌥⌘R marks done: the keys show.
+    let inHand: Bool
+    let canEdit: Bool
+    /// What the agent was asked about it.
+    let session: ReviewSessionModel
+    let edit: () -> Void
+    let delete: () -> Void
+    let setDone: (Bool) -> Void
 
     private var comment: LineComment { placed.comment }
 
-    /// "lines 14–16".
+    /// "lines 14–16": where it shows now, which moved with the code.
     private var lines: String {
+        placed.first == placed.last ? "line \(placed.first)" : "lines \(placed.first)–\(placed.last)"
+    }
+
+    /// Where it was written, for an outdated one.
+    private var writtenOn: String {
         comment.first == comment.last ? "line \(comment.first)" : "lines \(comment.first)–\(comment.last)"
     }
 
@@ -178,7 +242,7 @@ struct CommentCard: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                 Text("Private draft").font(Metrics.captionBold).lineLimit(1).fixedSize()
-                Text("You · \(viewModel.age(of: comment)) · \(placed.outdated ? "was on \(lines)" : lines)\(origin)")
+                Text("You · \(age) · \(placed.outdated ? "was on \(writtenOn)" : lines)\(origin)")
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .monospacedDigit()
@@ -194,7 +258,7 @@ struct CommentCard: View {
                 Spacer(minLength: 4)
                 // In the header, whose text gives way: in the footer it
                 // would make the card wider than a narrow window.
-                AdviceMenu(viewModel: viewModel, subject: comment.id)
+                AdviceMenu(session: session, subject: comment.id)
             }
             if placed.outdated, !comment.on.isEmpty {
                 // The text it was written on.
@@ -210,7 +274,7 @@ struct CommentCard: View {
                 .font(.system(size: 13))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-            AdviceBlocks(viewModel: viewModel, subject: comment.id)
+            AdviceBlocks(session: session, subject: comment.id)
             HStack(spacing: 12) {
                 Text(placed.outdated
                     ? "The lines changed since. Shown where they were."
@@ -219,17 +283,17 @@ struct CommentCard: View {
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button("Edit") { viewModel.edit(placed) }
+                Button("Edit", action: edit)
                     .buttonStyle(.plain)
                     .fixedSize()
-                    .disabled(viewModel.composer != nil)
-                Button("Delete") { viewModel.commentToDelete = comment }
+                    .disabled(!canEdit)
+                Button("Delete", action: delete)
                     .buttonStyle(.plain)
                     .fixedSize()
-                Button { Task { await viewModel.setDone(comment, true) } } label: {
+                Button { setDone(true) } label: {
                     HStack(spacing: 5) {
                         Text("Mark Done")
-                        if viewModel.commentInHand?.comment.id == comment.id {
+                        if inHand {
                             Text(Shortcut.markCommentDone.keys).foregroundStyle(Theme.Surfaces.textSecondary)
                         }
                     }
@@ -256,7 +320,7 @@ struct CommentCard: View {
                 .foregroundStyle(Theme.Surfaces.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Button("Reopen") { Task { await viewModel.setDone(comment, false) } }
+            Button("Reopen") { setDone(false) }
                 .buttonStyle(.link)
                 .font(Metrics.caption)
         }
@@ -267,17 +331,46 @@ struct CommentCard: View {
     /// The comment's Markdown as it reads: emphasis, code and links;
     /// line breaks kept. A text that is not Markdown shows as typed.
     static func rendered(_ text: String) -> AttributedString {
+        if let done = renderedCache[text] { return done }
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        let done = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        // Read once per text, not at each drawing of the card.
+        if renderedCache.count > 500 { renderedCache.removeAll() }
+        renderedCache[text] = done
+        return done
     }
+
+    @MainActor private static var renderedCache: [String: AttributedString] = [:]
 }
 
 /// A thread of the pull request under its lines, as GitHub has it: the
 /// first comment and the replies. Read only; a resolved one is folded
 /// to one line.
 struct ThreadCard: View {
-    @Bindable var viewModel: ChangesViewModel
     let placed: PlacedThread
+    /// Resolved, it shows as one line until unfolded.
+    let folded: Bool
+    /// The reply being written is this thread's.
+    let replying: Bool
+    @Binding var reply: String
+    let canSendReply: Bool
+    /// A reply can go to it: not while a review of the user's waits on
+    /// GitHub.
+    let canReply: Bool
+    /// Nothing else is being sent or written.
+    let canStartReply: Bool
+    /// A reply or a resolution is being sent for it.
+    let sending: Bool
+    let canResolve: Bool
+    /// Why GitHub did not take the last one.
+    let error: String?
+    /// What the agent was asked about it.
+    let session: ReviewSessionModel
+    let toggleFold: () -> Void
+    let startReply: () -> Void
+    let cancelReply: () -> Void
+    let sendReply: () -> Void
+    let setResolved: (Bool) -> Void
     @Environment(\.openURL) private var openURL
     @FocusState private var replyFocused: Bool
 
@@ -291,7 +384,7 @@ struct ThreadCard: View {
 
     var body: some View {
         Group {
-            if viewModel.isFolded(thread) { folded } else { open }
+            if folded { foldedRow } else { open }
         }
         .background(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).fill(Theme.Surfaces.pane))
         .overlay(RoundedRectangle(cornerRadius: Metrics.cardCornerRadius).stroke(Theme.Surfaces.controlBorder))
@@ -314,9 +407,9 @@ struct ThreadCard: View {
                 if thread.resolved { tag("Resolved", Theme.Surfaces.textSecondary) }
                 if placed.outdated { tag("Outdated", Theme.States.needsReview) }
                 Spacer(minLength: 4)
-                AdviceMenu(viewModel: viewModel, subject: thread.id)
+                AdviceMenu(session: session, subject: thread.id)
                 if thread.resolved {
-                    Button("Fold") { viewModel.toggleFold(thread) }
+                    Button("Fold", action: toggleFold)
                         .buttonStyle(.link)
                         .font(Metrics.caption)
                 }
@@ -356,12 +449,12 @@ struct ThreadCard: View {
                     if index > 0 { Rectangle().fill(Theme.Surfaces.hairline).frame(width: 2) }
                 }
             }
-            AdviceBlocks(viewModel: viewModel, subject: thread.id)
-            if viewModel.reply?.thread == thread.id {
+            AdviceBlocks(session: session, subject: thread.id)
+            if replying {
                 replyField
             }
-            if let failure = viewModel.threadError, failure.thread == thread.id {
-                Text(failure.message)
+            if let error {
+                Text(error)
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Severity.error)
                     .textSelection(.enabled)
@@ -376,7 +469,7 @@ struct ThreadCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                if viewModel.threadSending == thread.id {
+                if sending {
                     ProgressView().controlSize(.small)
                 }
                 if let url = thread.comments.first.flatMap({ URL(string: $0.url) }) {
@@ -385,20 +478,18 @@ struct ThreadCard: View {
                         .fixedSize()
                 }
                 if thread.canResolve {
-                    Button(thread.resolved ? "Unresolve" : "Resolve") {
-                        Task { await viewModel.setResolved(thread, !thread.resolved) }
-                    }
+                    Button(thread.resolved ? "Unresolve" : "Resolve") { setResolved(!thread.resolved) }
                     .buttonStyle(.plain)
                     .fixedSize()
-                    .disabled(viewModel.threadSending != nil)
+                    .disabled(!canResolve)
                     .help(thread.resolved ? "Open this thread again on GitHub" : "Mark this thread resolved on GitHub")
                 }
-                if thread.canReply, viewModel.reply?.thread != thread.id {
-                    Button("Reply") { viewModel.startReply(thread) }
+                if thread.canReply, !replying {
+                    Button("Reply", action: startReply)
                         .controlSize(.small)
                         .fixedSize()
-                        .disabled(viewModel.threadSending != nil || !viewModel.canReply(thread))
-                        .help(viewModel.canReply(thread)
+                        .disabled(!canStartReply || !canReply)
+                        .help(canReply
                             ? "Write a reply; it is posted on GitHub when you send it"
                             : "A review of yours waits on GitHub: a reply would join it and nobody would see it")
                 }
@@ -411,9 +502,7 @@ struct ThreadCard: View {
     /// The reply, written in place; Post Reply sends it to GitHub.
     private var replyField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextEditor(text: Binding(
-                get: { viewModel.reply?.text ?? "" }, set: { viewModel.reply?.text = $0 }
-            ))
+            TextEditor(text: $reply)
             .font(.system(size: 13))
             .scrollContentBackground(.hidden)
             .padding(4)
@@ -429,13 +518,14 @@ struct ThreadCard: View {
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button("Cancel") { viewModel.cancelReply() }
+                Button("Cancel", action: cancelReply)
                     .fixedSize()
-                Button("Post Reply") { Task { await viewModel.sendReply() } }
+                Button("Post Reply", action: sendReply)
+                    // A comment's Save has ⌘↩ too: the two are never open at once.
                     .keyboardShortcut(.return, modifiers: .command)
                     .buttonStyle(.borderedProminent)
                     .fixedSize()
-                    .disabled(!viewModel.canSendReply)
+                    .disabled(!canSendReply)
                     .help("Post this reply on GitHub (⌘↩)")
             }
             .controlSize(.small)
@@ -443,7 +533,7 @@ struct ThreadCard: View {
         .onAppear { replyFocused = true }
     }
 
-    private var folded: some View {
+    private var foldedRow: some View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark")
                 .font(.system(size: 10, weight: .semibold))
@@ -456,7 +546,7 @@ struct ThreadCard: View {
                 .foregroundStyle(Theme.Surfaces.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Button("Show") { viewModel.toggleFold(thread) }
+            Button("Show", action: toggleFold)
                 .buttonStyle(.link)
                 .font(Metrics.caption)
         }

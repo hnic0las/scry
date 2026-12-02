@@ -3,16 +3,18 @@ import SwiftUI
 /// "Hide noise", under the filter field: off, it still says how much
 /// noise there is.
 struct NoiseSwitch: View {
-    @Bindable var viewModel: ChangesViewModel
+    @Binding var hides: Bool
+    /// "9 files", how much noise there is.
+    let summary: String
 
     var body: some View {
         HStack(spacing: 6) {
-            Toggle("Hide noise", isOn: $viewModel.hidesNoise)
+            Toggle("Hide noise", isOn: $hides)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(Metrics.callout)
             Spacer(minLength: 4)
-            Text(viewModel.noiseSummary)
+            Text(summary)
                 .font(Metrics.caption)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
                 .monospacedDigit()
@@ -83,22 +85,15 @@ struct NoiseSection: View {
     }
 
     private func draftShown(for file: ChangesFile?) -> Binding<Bool> {
-        viewModel.ruleDraftShown(for: file)
+        NoiseSection.draftShown(viewModel, for: file)
     }
-}
 
-extension ChangesViewModel {
-    /// Whether the rule being written is the one asked on `file`; `nil`
-    /// for "Add a Rule…". Set to no, the draft is dropped.
-    func ruleDraftShown(for file: ChangesFile?) -> Binding<Bool> {
+    /// The rule popover of `file`, or of "Add a Rule…" for none: shown
+    /// while the draft is the one asked there; closed, it is dropped.
+    static func draftShown(_ viewModel: ChangesViewModel, for file: ChangesFile?) -> Binding<Bool> {
         Binding(
-            get: { [weak self] in
-                guard let draft = self?.ruleDraft else { return false }
-                return draft.file?.path == file?.path && draft.file?.group == file?.group
-            },
-            set: { [weak self] shown in
-                if !shown { self?.ruleDraft = nil }
-            }
+            get: { viewModel.isRuleDraft(for: file) },
+            set: { shown in if !shown { viewModel.ruleDraft = nil } }
         )
     }
 }

@@ -4,16 +4,16 @@ import SwiftUI
 /// remark, or a plan to fix what it asks. Both go to the Claude Code
 /// session watching the repository; nothing is posted.
 struct AdviceMenu: View {
-    @Bindable var viewModel: ChangesViewModel
+    let session: ReviewSessionModel
     let subject: String
 
     var body: some View {
-        if viewModel.canAskAdvice {
+        if session.canAskAgent {
             Menu {
-                Button("Its Opinion on This Comment") { Task { await viewModel.askOpinion(subject) } }
-                    .disabled(viewModel.adviceIsAsked(subject, plan: false))
-                Button("A Plan to Fix It") { Task { await viewModel.askPlan(subject) } }
-                    .disabled(viewModel.adviceIsAsked(subject, plan: true))
+                Button("Its Opinion on This Comment") { Task { await session.askOpinion(subject) } }
+                    .disabled(session.adviceIsAsked(subject, plan: false))
+                Button("A Plan to Fix It") { Task { await session.askPlan(subject) } }
+                    .disabled(session.adviceIsAsked(subject, plan: true))
             } label: {
                 Label("Ask Claude", systemImage: "sparkle")
             }
@@ -28,17 +28,17 @@ struct AdviceMenu: View {
 /// Under a comment: the agent's opinion on it, then its plan, each where
 /// it stands.
 struct AdviceBlocks: View {
-    @Bindable var viewModel: ChangesViewModel
+    let session: ReviewSessionModel
     let subject: String
 
     var body: some View {
-        if let shown = viewModel.adviceShown(subject, plan: false) {
-            AdviceBlock(viewModel: viewModel, subject: subject, plan: false, shown: shown)
+        if let shown = session.adviceShown(subject, plan: false) {
+            AdviceBlock(session: session, subject: subject, plan: false, shown: shown)
         }
-        if let shown = viewModel.adviceShown(subject, plan: true) {
-            AdviceBlock(viewModel: viewModel, subject: subject, plan: true, shown: shown)
+        if let shown = session.adviceShown(subject, plan: true) {
+            AdviceBlock(session: session, subject: subject, plan: true, shown: shown)
         }
-        if let failure = viewModel.adviceError, failure.subject == subject {
+        if let failure = session.adviceError, failure.subject == subject {
             Text(failure.message)
                 .font(Metrics.caption)
                 .foregroundStyle(Theme.Severity.error)
@@ -50,10 +50,10 @@ struct AdviceBlocks: View {
 
 /// One opinion, or one plan: waiting, answered, or failed.
 struct AdviceBlock: View {
-    @Bindable var viewModel: ChangesViewModel
+    let session: ReviewSessionModel
     let subject: String
     let plan: Bool
-    let shown: ChangesViewModel.AdviceShown
+    let shown: ReviewSessionModel.AdviceShown
     /// A long plan shows whole.
     @State private var expanded = false
 
@@ -143,8 +143,8 @@ struct AdviceBlock: View {
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    if !plan, viewModel.adviceShown(subject, plan: true) == nil {
-                        Button("Plan Fix") { Task { await viewModel.askPlan(subject) } }
+                    if !plan, session.adviceShown(subject, plan: true) == nil {
+                        Button("Plan Fix") { Task { await session.askPlan(subject) } }
                             .controlSize(.small)
                             .fixedSize()
                             .help("Ask Claude Code for a plan to fix what this comment asks; you approve it in your Claude Code session")
@@ -178,7 +178,7 @@ struct AdviceBlock: View {
     /// While asked again: the last answer, quiet.
     @ViewBuilder
     private var earlier: some View {
-        if let answer = viewModel.adviceEarlier(subject, plan: plan) {
+        if let answer = session.adviceEarlier(subject, plan: plan) {
             Text(CommentCard.rendered(answer.text))
                 .font(Metrics.callout)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
@@ -188,7 +188,7 @@ struct AdviceBlock: View {
     }
 
     private var cancel: some View {
-        Button("Cancel") { Task { await viewModel.cancelAdvice(subject, plan: plan) } }
+        Button("Cancel") { Task { await session.cancelAdvice(subject, plan: plan) } }
             .controlSize(.small)
             .fixedSize()
             .help("Take the ask back")
@@ -196,7 +196,7 @@ struct AdviceBlock: View {
 
     private var again: some View {
         Button("Ask Again") {
-            Task { plan ? await viewModel.askPlan(subject) : await viewModel.askOpinion(subject) }
+            Task { plan ? await session.askPlan(subject) : await session.askOpinion(subject) }
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -204,7 +204,7 @@ struct AdviceBlock: View {
     }
 
     private var remove: some View {
-        Button("Remove") { Task { await viewModel.forgetAdvice(subject, plan: plan) } }
+        Button("Remove") { Task { await session.forgetAdvice(subject, plan: plan) } }
             .buttonStyle(.plain)
             .fixedSize()
             .help(plan ? "Remove this plan from Scry; what the session did stays" : "Remove this opinion")
@@ -212,12 +212,12 @@ struct AdviceBlock: View {
 
     /// "Claude Code · 2 min ago".
     private func by(_ answer: AdviceAnswer) -> some View {
-        Text("\(answer.byName) · \(ExplainBlock.relative(answer.at, now: viewModel.adviceNow))")
+        Text("\(answer.byName) · \(Moment.relative(answer.at, now: session.adviceNow))")
             .font(Metrics.caption)
             .foregroundStyle(Theme.Surfaces.textSecondary)
             .monospacedDigit()
             .lineLimit(1)
-            .help(ExplainBlock.exact(answer.at))
+            .help(Moment.exact(answer.at))
     }
 
     private func detail(_ text: String) -> some View {

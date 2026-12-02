@@ -63,7 +63,8 @@ extension BranchRange {
 @MainActor
 @Observable
 final class BranchReviewModel {
-    let info: BranchReviewInfo
+    /// The review as last read: another reading takes its place.
+    private(set) var info: BranchReviewInfo
     /// How much of each commit was read, in the commits' order.
     private(set) var rings: [BranchRing]
     /// How much of all changes was read.
@@ -85,7 +86,10 @@ final class BranchReviewModel {
 
     static let foldedKey = "reviewRangeFolded"
 
-    @ObservationIgnored let source: BranchReviewSource
+    @ObservationIgnored private(set) var source: BranchReviewSource
+    /// What every range of the review shares: comments, findings,
+    /// threads, what is being posted, the lists' filters.
+    let session: ReviewSessionModel
     @ObservationIgnored private let defaults: UserDefaults
     /// The repository's changes on disk, as they settle.
     @ObservationIgnored private let watcher: (() -> AsyncStream<Void>)?
@@ -94,15 +98,19 @@ final class BranchReviewModel {
     @ObservationIgnored var show: (BranchRange, _ file: String?, _ step: Bool) -> Void = { _, _, _ in }
     /// Opens the sheet again, to change the branch or the base.
     @ObservationIgnored var change: () -> Void = {}
-    /// Reads the review again: the branch moved.
-    /// Reads the review again; `false` when it could not for now (a
-    /// comment is being written, another review is opening), and the
-    /// next change of the repository asks again.
+    /// Reads the review again, in place; `false` when it could not for
+    /// now (a comment is being written, the branch cannot be read), and
+    /// the next change of the repository asks again.
     @ObservationIgnored var reload: () async -> Bool = { true }
     /// The branch moved and the review could not be read again then.
     @ObservationIgnored private var reloadHeld = false
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshAgain = false
+    /// The latest reading of the progress: an older one is dropped.
+    @ObservationIgnored private var progressRead = 0
+    /// Why the review could not be read again, until it is: the branch
+    /// was deleted, GitHub did not answer.
+    private(set) var readError: String?
 
     init(
         source: BranchReviewSource,
@@ -112,7 +120,9 @@ final class BranchReviewModel {
         self.source = source
         self.defaults = defaults
         self.watcher = watcher
-        info = source.info()
+        session = ReviewSessionModel(defaults: defaults)
+        let info = source.info()
+        self.info = info
         rings = Array(repeating: .empty, count: info.commits.count)
         folded = defaults.bool(forKey: Self.foldedKey)
     }
@@ -142,12 +152,17 @@ final class BranchReviewModel {
     /// Reads what was viewed, commit by commit and in all changes.
     func refreshProgress() async {
         let source = source
+        progressRead += 1
+        let asked = progressRead
         let read = await Task.detached { () -> (BranchProgress, [ChangesFile], LastReview) in
             let progress = source.progress()
             let files = (try? source.changesSource(range: .all).files()) ?? []
             return (progress, files, source.lastReview())
         }.value
+        // A slower, older reading does not undo a newer one.
+        guard asked == progressRead else { return }
         let (progress, files, last) = read
+        guard progress.commits.count == info.commits.count else { return }
         if last != lastReview { lastReview = last }
         rings = progress.commits
         let paths = Set(files.map(\.path))
@@ -160,12 +175,45 @@ final class BranchReviewModel {
     /// the branch or the base moves, the review is read again.
     func watch() async {
         guard let watcher else { return }
-        let source = source
         for await _ in watcher() {
+            let source = source
             guard await Task.detached(operation: { source.moved() }).value else { continue }
-            if await reload() { return }
-            reloadHeld = true
+            reloadHeld = await !reload()
         }
+    }
+
+    /// The review read again: its commits, what was read of them. The
+    /// ranges on screen are given the new reading by the window.
+    func replace(source: BranchReviewSource) {
+        self.source = source
+        let info = source.info()
+        if info != self.info {
+            self.info = info
+            rings = Array(repeating: .empty, count: info.commits.count)
+        }
+        readError = nil
+        refreshProgressSoon()
+    }
+
+    /// The review could not be read again: `message` says why, until
+    /// it is.
+    func failedToRead(_ message: String) {
+        readError = message
+    }
+
+    /// Where `range` of the review as it was is in the review as it is,
+    /// by its commits; all changes when they are gone.
+    nonisolated static func range(
+        _ range: BranchRange, from old: [BranchCommit], to new: [BranchCommit]
+    ) -> BranchRange {
+        guard let ends = range.ends else { return .all }
+        let commits = ends.filter(old.indices.contains).map { old[$0].id }
+        guard !commits.isEmpty, let first = new.firstIndex(where: { $0.id == commits[0] }),
+              new.dropFirst(first).prefix(commits.count).map(\.id) == commits
+        else { return .all }
+        return commits.count == 1
+            ? .commit(at: UInt32(first))
+            : .commits(first: UInt32(first), end: UInt32(first + commits.count - 1))
     }
 
     /// Reads the review again now; when it cannot be for now, it is
@@ -325,6 +373,9 @@ final class ReviewStartViewModel: Identifiable {
     @ObservationIgnored private let start: (String, String) -> Void
     /// The latest summary asked: an older answer is dropped.
     @ObservationIgnored private var request = 0
+    /// The latest branch chosen: the base found for an older one is
+    /// dropped.
+    @ObservationIgnored private var branchChosen = 0
 
     /// `branch` and `base` are those of the review on screen, when the
     /// sheet changes one.
@@ -367,7 +418,12 @@ final class ReviewStartViewModel: Identifiable {
         self.branch = branch
         let (reader, root) = (reader, root)
         let hadFound = base == foundBase
-        foundBase = await Task.detached { reader.suggestedBase(root, branch) }.value
+        branchChosen += 1
+        let chosen = branchChosen
+        let found = await Task.detached { reader.suggestedBase(root, branch) }.value
+        // Another branch was chosen meanwhile: its own base counts.
+        guard chosen == branchChosen else { return }
+        foundBase = found
         // A base the user chose stays; the one git found follows the branch.
         if hadFound || base == branch { base = foundBase }
         await readSummary()

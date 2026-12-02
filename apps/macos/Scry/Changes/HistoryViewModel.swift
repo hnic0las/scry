@@ -14,24 +14,26 @@ protocol HistorySource: Sendable {
     func loadOlder() throws -> HistoryList
     /// How many commits touched the file, under all its names.
     func count() throws -> UInt32
-    /// The file at the point `index`, as a change of one file: against
-    /// the point before it, or with `pin` against the pinned side.
-    func changes(index: UInt32, pin: HistoryPin?) throws -> ChangesSource
-    /// What differs between the point `index` and `pin`.
-    func pinnedCounts(index: UInt32, pin: HistoryPin) throws -> PointCounts
-    /// The commit of the point `index` with its message and its files;
+    /// The file at the point named `key`, as a change of one file:
+    /// against the point before it, or with `pin` against the pinned
+    /// side. By its key, not its place: the list is read again as the
+    /// repository changes.
+    func changes(key: String, pin: HistoryPin?) throws -> ChangesSource
+    /// What differs between the point `key` and `pin`.
+    func pinnedCounts(key: String, pin: HistoryPin) throws -> PointCounts
+    /// The commit of the point `key` with its message and its files;
     /// `nil` off a commit.
-    func commitDetails(index: UInt32) throws -> CommitDetails?
+    func commitDetails(key: String) throws -> CommitDetails?
 }
 
 extension HistorySource {
     /// A source with no commit to describe.
-    func commitDetails(index: UInt32) throws -> CommitDetails? { nil }
+    func commitDetails(key: String) throws -> CommitDetails? { nil }
 }
 
 extension FileHistory: HistorySource {
-    func changes(index: UInt32, pin: HistoryPin?) throws -> ChangesSource {
-        try pointChanges(index: index, pin: pin)
+    func changes(key: String, pin: HistoryPin?) throws -> ChangesSource {
+        try pointChanges(key: key, pin: pin)
     }
 }
 
@@ -71,7 +73,7 @@ final class HistoryViewModel {
     /// and until it is read.
     private(set) var commit: CommitDetails?
     /// What differs between each point and the pin, by the point's place.
-    private(set) var pinnedCounts: [UInt32: PointCounts] = [:]
+    private(set) var pinnedCounts: [String: PointCounts] = [:]
     /// The points that arrived or changed while the window was open,
     /// until they are shown.
     private(set) var arrived: Set<String> = []
@@ -158,7 +160,7 @@ final class HistoryViewModel {
     /// `pinned`, and without it the mode is "Each change" again.
     private func follow(_ pinned: HistoryPoint?) {
         guard case .point = pin else { return }
-        pin = pinned.flatMap { old in points.first { Self.same($0, old) } }.map { .point(index: $0.index) }
+        pin = pinned.flatMap { old in points.first { Self.same($0, old) } }.map { .point(key: $0.key) }
         if pin == nil { mode = .eachChange }
     }
 
@@ -282,12 +284,12 @@ final class HistoryViewModel {
             self.pin = pin
             mode = .againstPin
             for point in points {
-                pinnedCounts[point.index] = try? source.pinnedCounts(index: point.index, pin: pin)
+                pinnedCounts[point.key] = try? source.pinnedCounts(key: point.key, pin: pin)
             }
         }
         guard points.indices.contains(place) else { return }
         selected = points[place]
-        guard let changes = try? source.changes(index: points[place].index, pin: activePin) else { return }
+        guard let changes = try? source.changes(key: points[place].key, pin: activePin) else { return }
         let file = fileModel(changes, empty: emptyMessage(for: points[place]))
         file.loadNow()
         self.file = file
@@ -350,10 +352,10 @@ final class HistoryViewModel {
         // cannot be read leaves the inspector to the file.
         let known = commit
         let details = Task.detached {
-            point.kind == .commit ? known ?? (try? source.commitDetails(index: point.index)) : nil
+            point.kind == .commit ? known ?? (try? source.commitDetails(key: point.key)) : nil
         }
         do {
-            let changes = try await Task.detached { try source.changes(index: point.index, pin: pin) }.value
+            let changes = try await Task.detached { try source.changes(key: point.key, pin: pin) }.value
             let file = fileModel(changes, empty: empty)
             await file.load()
             let commit = await details.value
@@ -385,7 +387,7 @@ final class HistoryViewModel {
     var canGoToNewer: Bool { (selectedIndex ?? 0) > 0 }
 
     private var selectedIndex: Int? {
-        selected.flatMap { selected in points.firstIndex { $0.index == selected.index } }
+        selected.flatMap { selected in points.firstIndex { $0.key == selected.key } }
     }
 
     /// The point before the selected one in time; at the end of the
@@ -408,8 +410,8 @@ final class HistoryViewModel {
 
     /// The commit pinned, when a commit is.
     private var pinnedPoint: HistoryPoint? {
-        guard case .point(let index) = pin else { return nil }
-        return points.first { $0.index == index }
+        guard case .point(let key) = pin else { return nil }
+        return points.first { $0.key == key }
     }
 
     /// "Against a pin" needs something to pin: a commit, or the working
@@ -418,7 +420,7 @@ final class HistoryViewModel {
 
     /// The newest commit, which holds what HEAD holds of the file.
     private var defaultPin: HistoryPin? {
-        if let commit = points.first(where: { $0.kind == .commit }) { return .point(index: commit.index) }
+        if let commit = points.first(where: { $0.kind == .commit }) { return .point(key: commit.key) }
         return nil
     }
 
@@ -441,7 +443,7 @@ final class HistoryViewModel {
     func isPinned(_ point: HistoryPoint) -> Bool {
         guard mode == .againstPin else { return false }
         switch pin {
-        case .point(let index): return point.index == index
+        case .point(let key): return point.key == key
         case .workingCopy: return point.kind == .notCommitted
         case nil: return false
         }
@@ -452,7 +454,7 @@ final class HistoryViewModel {
     func togglePin(_ point: HistoryPoint) async {
         guard canPin(point) else { return }
         if isPinned(point) { return await setMode(.eachChange) }
-        pin = point.kind == .notCommitted ? .workingCopy : .point(index: point.index)
+        pin = point.kind == .notCommitted ? .workingCopy : .point(key: point.key)
         mode = .againstPin
         await select(selected)
         await readPinnedCounts()
@@ -491,13 +493,13 @@ final class HistoryViewModel {
             return
         }
         let source = source
-        var counts: [UInt32: PointCounts] = clearing ? [:] : pinnedCounts
+        var counts: [String: PointCounts] = clearing ? [:] : pinnedCounts
         pinnedCounts = counts
         for point in points {
-            let index = point.index
-            let read = try? await Task.detached(operation: { try source.pinnedCounts(index: index, pin: pin) }).value
+            let key = point.key
+            let read = try? await Task.detached(operation: { try source.pinnedCounts(key: key, pin: pin) }).value
             guard countsRequest == asked else { return }
-            counts[index] = read
+            counts[key] = read
             pinnedCounts = counts
         }
     }
@@ -506,7 +508,7 @@ final class HistoryViewModel {
     /// the pin otherwise, once read.
     func counts(_ point: HistoryPoint) -> (added: UInt32?, removed: UInt32?) {
         guard mode == .againstPin else { return (point.added, point.removed) }
-        guard let counts = pinnedCounts[point.index], !counts.same else { return (nil, nil) }
+        guard let counts = pinnedCounts[point.key], !counts.same else { return (nil, nil) }
         return (counts.added, counts.removed)
     }
 
@@ -540,18 +542,19 @@ final class HistoryViewModel {
         guard let commit else { return [] }
         let author = !header.me.isEmpty && commit.author == header.me ? "You" : commit.author
         let date = Date(timeIntervalSince1970: TimeInterval(commit.time))
-        let ago = ExplainBlock.relative(UInt64(max(commit.time, 0)) * 1000, now: now())
+        let ago = Moment.relative(UInt64(max(commit.time, 0)) * 1000, now: now())
         var facts = [
             ChangesViewModel.Fact(title: "Author", value: author, help: commit.author),
             ChangesViewModel.Fact(
                 title: "Date", value: "\(date.formatted(date: .abbreviated, time: .shortened)) · \(ago)",
-                help: date.formatted(date: .complete, time: .complete)
+                help: date.formatted(date: .complete, time: .complete), kind: .long
             ),
-            ChangesViewModel.Fact(title: "Commit", value: String(commit.id.prefix(10)), help: commit.id),
+            ChangesViewModel.Fact(title: "Commit", value: String(commit.id.prefix(10)), help: commit.id, kind: .commit),
         ]
         if !commit.parents.isEmpty {
             facts.append(ChangesViewModel.Fact(
-                title: commit.parents.count == 1 ? "Parent" : "Parents", value: commit.parents.joined(separator: "  ")
+                title: commit.parents.count == 1 ? "Parent" : "Parents", value: commit.parents.joined(separator: "  "),
+                kind: .ids
             ))
         }
         return facts

@@ -267,7 +267,19 @@ final class ChangesViewModel {
         let value: String
         /// More in the tooltip: the last commit's subject and author.
         var help: String?
+        /// How its value reads: words, or ids in a fixed width.
+        var kind = Kind.text
         var id: String { title }
+
+        enum Kind: Equatable {
+            case text
+            /// May take two lines: a date with its age.
+            case long
+            /// Commit ids, in a fixed width.
+            case ids
+            /// The commit's own id, which can be copied.
+            case commit
+        }
     }
 
     enum Row: Identifiable, Equatable {
@@ -310,7 +322,9 @@ final class ChangesViewModel {
         case changed
     }
 
-    let header: ChangesHeader
+    /// What the change is, as last read: a review read again can say
+    /// it otherwise.
+    private(set) var header: ChangesHeader
     /// The files that arrived or changed while the window was open, by
     /// path.
     private(set) var arrived: [String: Arrival] = [:]
@@ -382,7 +396,7 @@ final class ChangesViewModel {
     static let layoutKey = "changesLayout"
     static let listModeKey = "changesListMode"
 
-    @ObservationIgnored private let source: ChangesSource
+    @ObservationIgnored private var source: ChangesSource
     @ObservationIgnored private let defaults: UserDefaults
     /// Opens a conflicted file in the merge editor, by its path from the
     /// repository's root.
@@ -436,15 +450,20 @@ final class ChangesViewModel {
     @ObservationIgnored let startReview: (() -> Void)?
     /// The review this change is a range of; `nil` outside a review.
     let review: BranchReviewModel?
-    /// Which commits of the review are read here.
-    let range: BranchRange
+    /// Which commits of the review are read here: the same commits,
+    /// at their new place, once the review is read again.
+    private(set) var range: BranchRange
     /// The files shown as viewed because every commit that touched them
     /// was: their mark is not this range's to remove.
     private(set) var derivedViewed: Set<String> = []
     /// The lines of the open file a later commit changes again.
     private(set) var later: [LaterLines] = []
-    /// What the list is narrowed to: part of a file's path.
-    var filterText = ""
+    /// What the list is narrowed to: part of a file's path. The
+    /// review's: it stays from range to range.
+    var filterText: String {
+        get { session.filterText }
+        set { session.filterText = newValue }
+    }
     /// Goes up when the filter field must take the focus.
     private(set) var filterFocusRequest = 0
     /// "Hide noise": the noise files leave the list for a group at its
@@ -470,10 +489,14 @@ final class ChangesViewModel {
 
     static let hidesNoiseKey = "changesHidesNoise"
 
+    /// What belongs to the review whatever the range: shared by every
+    /// range of it, kept when it is read again.
+    let session: ReviewSessionModel
+
     /// Comments can be written: the change is a range of a review.
-    private(set) var keepsComments = false
+    var keepsComments: Bool { session.keepsComments }
     /// Every comment of the review, in the order they were written.
-    private(set) var reviewComments: [LineComment] = []
+    var reviewComments: [LineComment] { session.comments }
     /// The comments on the open file, each where it shows.
     private(set) var fileComments: [PlacedComment] = [] {
         didSet {
@@ -486,6 +509,8 @@ final class ChangesViewModel {
     private(set) var commentsUnder: [CommentPlace: [PlacedComment]] = [:]
     /// The comment being written or edited.
     var composer: CommentDraft?
+    /// The comment in the composer is being written to the store.
+    private(set) var savingComment = false
     /// Esc was pressed with text typed: the window asks before dropping it.
     var asksToDiscardComment = false
     /// The comment Delete was asked on: the window asks first.
@@ -495,9 +520,7 @@ final class ChangesViewModel {
     @ObservationIgnored private var commentToShow: String?
 
     /// Where the agent's review of the branch stands, as last read.
-    private(set) var agentReview: AgentReview?
-    /// When `agentReview` was read: the waiting time counts from it.
-    private(set) var reviewNow = Date()
+    var agentReview: AgentReview? { session.agentReview }
     /// The agent's findings on the open file, each where it shows.
     private(set) var fileFindings: [PlacedFinding] = [] {
         didSet { groupFindings() }
@@ -506,22 +529,29 @@ final class ChangesViewModel {
     /// ones, and the dismissed ones when asked.
     private(set) var findingsUnder: [CommentPlace: [PlacedFinding]] = [:]
     /// The dismissed findings are back in the code and the list, dimmed.
-    var showsDismissedFindings = false {
-        didSet { groupFindings() }
+    var showsDismissedFindings: Bool {
+        get { session.showsDismissedFindings }
+        set {
+            session.showsDismissedFindings = newValue
+            groupFindings()
+        }
     }
     /// What the inspector's list is narrowed to.
-    var itemFilter = ItemFilter.all
+    var itemFilter: ItemFilter {
+        get { session.itemFilter }
+        set { session.itemFilter = newValue }
+    }
     /// The comment or finding last gone to, which the next one follows.
-    private(set) var itemShown: String?
+    var itemShown: String? { session.itemShown }
     /// Why the last ask of a review, or what was done with a finding,
     /// failed.
-    private(set) var reviewError: String?
+    var reviewError: String? { session.reviewError }
     /// The finding to show once its file is read.
     @ObservationIgnored private var findingToShow: String?
 
     /// The threads of the pull request the review reads, as GitHub had
-    /// them when it was opened. Read only.
-    private(set) var reviewThreads: [ReviewThread] = []
+    /// them when it was last read.
+    var reviewThreads: [ReviewThread] { session.threads }
     /// Those on the open file, each where it shows.
     private(set) var fileThreads: [PlacedThread] = [] {
         didSet {
@@ -531,8 +561,6 @@ final class ChangesViewModel {
         }
     }
     private(set) var threadsUnder: [CommentPlace: [PlacedThread]] = [:]
-    /// The resolved threads the user unfolded, by id.
-    private(set) var unfoldedThreads: Set<String> = []
     /// The thread to show once its file is read.
     @ObservationIgnored private var threadToShow: String?
 
@@ -542,32 +570,30 @@ final class ChangesViewModel {
     /// A pull request with no review model around it, for tests.
     @ObservationIgnored var pullForTests: ReviewedPull?
     /// The sheet that posts a review, while it is shown.
-    private(set) var submit: ReviewSubmitViewModel?
+    var submit: ReviewSubmitViewModel? { session.submit }
     /// The reply being written in a thread.
     struct ReplyDraft: Equatable {
         var thread: String
         var text = ""
     }
 
-    var reply: ReplyDraft?
+    var reply: ReplyDraft? {
+        get { session.reply }
+        set { session.reply = newValue }
+    }
     /// The thread a reply or a resolution is being sent for.
-    private(set) var threadSending: String?
+    var threadSending: String? { session.threadSending }
     /// Why the last one was not taken, by thread.
-    private(set) var threadError: (thread: String, message: String)?
+    var threadError: (thread: String, message: String)? { session.threadError }
     /// What the user must know after a post GitHub took: the pull
-    /// request could not be read again, or a posted comment is still
-    /// among the drafts. Shown until the pull request is read again.
-    private(set) var postedNote: String?
+    /// request could not be read again. Shown until it is.
+    var postedNote: String? { session.postedNote }
 
     /// What was asked of the agent about comments, by thread or comment:
     /// its opinion, and a plan to fix what the comment asks.
-    private(set) var advice: [String: CommentAdvice] = [:]
-    /// A Claude Code session watches the repository, as last read.
-    private(set) var adviceWatching = false
-    /// When `advice` was read: the waiting time counts from it.
-    private(set) var adviceNow = Date()
+    var advice: [String: CommentAdvice] { session.advice }
     /// Why the last ask about a comment was not taken, by comment.
-    private(set) var adviceError: (subject: String, message: String)?
+    var adviceError: (subject: String, message: String)? { session.adviceError }
 
     init(
         source: ChangesSource,
@@ -589,6 +615,8 @@ final class ChangesViewModel {
     ) {
         self.startReview = startReview
         self.review = review
+        session = review?.session ?? ReviewSessionModel(defaults: defaults, now: now)
+        session.attach(source)
         self.range = range
         self.startAt = startAt
         inspectorSwitch = inspector ?? InspectorSwitch(defaults: defaults)
@@ -626,14 +654,14 @@ final class ChangesViewModel {
                     source.keepsComments() ? source.reviewComments() : nil, source.reviewThreads()
                 )
             }.value
-            await review?.refreshProgress()
+            // All changes shows as viewed what every commit marked; a
+            // commit does not wait for the whole branch to be read.
+            if range == .all { await review?.refreshProgress() } else { review?.refreshProgressSoon() }
             let files = derive(read)
             self.files = files
             noiseRules = rules
             keepsNoiseRules = keeps
-            keepsComments = comments != nil
-            reviewComments = comments ?? []
-            reviewThreads = threads
+            session.take(comments: comments, threads: threads)
             listError = nil
             arrived = [:]
             let kept = selected.flatMap { old in
@@ -648,6 +676,44 @@ final class ChangesViewModel {
             loadingFiles = false
             listError = error.message
         }
+    }
+
+    // MARK: The review read again
+
+    /// The review was read again: this range reads it from now on, as
+    /// `range`. Nothing is read until `reread`, or until it is shown.
+    func retarget(source: ChangesSource, range: BranchRange) {
+        self.source = source
+        self.range = range
+        header = source.header()
+        session.attach(source)
+    }
+
+    /// Reads the change again where the reader is: the same file on the
+    /// same line, the files that changed with a dot, the comments,
+    /// findings and threads of the open file as they are now. Nothing
+    /// shows "Opening…".
+    func reread() async {
+        let source = source
+        let read = try? await Task.detached {
+            (
+                try source.files(), source.noiseRules(), source.keepsNoiseRules(),
+                source.keepsComments() ? source.reviewComments() : nil, source.reviewThreads()
+            )
+        }.value
+        guard let (files, rules, keeps, comments, threads) = read else {
+            await load()
+            return
+        }
+        session.take(comments: comments, threads: threads)
+        keepsNoiseRules = keeps
+        if range == .all { await review?.refreshProgress() }
+        await take(files, rules: rules)
+        guard let selected, diff != nil else { return }
+        let asked = request
+        if keepsComments { await readComments(of: selected, asked: asked) }
+        if canReviewWithAgent { await readFindings(of: selected, asked: asked) }
+        await readThreads(of: selected, asked: asked)
     }
 
     // MARK: Live refresh
@@ -672,6 +738,14 @@ final class ChangesViewModel {
         guard
             let (read, rules) = try? await Task.detached(operation: { (try source.files(), source.noiseRules()) }).value
         else { return false }
+        return await take(read, rules: rules)
+    }
+
+    /// Takes the list as read again: the selected file stays selected
+    /// and is read again when its content changed; the others that
+    /// changed or arrived get a dot. Says whether anything changed.
+    @discardableResult
+    private func take(_ read: [ChangesFile], rules: [NoiseRule]) async -> Bool {
         let fresh = derive(read)
         noiseRules = rules
         guard fresh != files else { return false }
@@ -770,12 +844,15 @@ final class ChangesViewModel {
         return files.filter { $0.noise != nil && !kept.contains($0.path) }
     }
 
-    /// The files with a comment not done or a pending finding, read
-    /// once for the whole list.
+    /// The files with a comment not done, a pending finding or a thread
+    /// not resolved, read once for the whole list.
     private var pathsToDealWith: Set<String> {
         var paths = Set(reviewComments.lazy.filter { !$0.done }.map(\.path))
         for finding in agentReview?.findings ?? [] where finding.state == .pending {
             paths.insert(finding.path)
+        }
+        for thread in reviewThreads where !thread.resolved {
+            paths.insert(thread.path)
         }
         return paths
     }
@@ -942,16 +1019,23 @@ final class ChangesViewModel {
 
     /// The second line of a noise file: why it is one.
     func noiseReason(_ file: ChangesFile) -> String? {
-        guard file.viewed != .changedSince, let reason = file.noise?.reason else { return nil }
+        guard file.viewed != .changedSince, let noise = file.noise else { return nil }
         let comment = openComments[file.path] != nil
-        guard comment || pendingFindings[file.path] != nil else { return reason }
+        let thread = openThreads[file.path] != nil
+        guard comment || thread || pendingFindings[file.path] != nil else { return noise.reason }
         // "lock file · kept: it has a comment".
-        let kind = reason.split(separator: ":").first.map(String.init) ?? reason
-        return "\(kind) · kept: it has a \(comment ? "comment" : "finding")"
+        return "\(noise.kind) · kept: it has a \(comment ? "comment" : thread ? "thread" : "finding")"
     }
 
     /// "Hide files like this one": only where rules can be kept, and
     /// not for `.gitattributes`, which no rule hides.
+    /// The rule being written is the one asked on `file`; for `nil`,
+    /// the one of "Add a Rule…".
+    func isRuleDraft(for file: ChangesFile?) -> Bool {
+        guard let ruleDraft else { return false }
+        return ruleDraft.file?.path == file?.path && ruleDraft.file?.group == file?.group
+    }
+
     func canHide(like file: ChangesFile) -> Bool {
         keepsNoiseRules && !file.submodule && file.name != ".gitattributes" && file.noise?.category != .rule
     }
@@ -1061,21 +1145,27 @@ final class ChangesViewModel {
         review?.step(from: range, forward: false, file: selected?.path)
     }
 
-    /// Goes up when the Range section must take the focus.
-    private(set) var rangeFocusRequest = 0
+    /// Goes up when the Range section must take the focus: the
+    /// review's, so that the next range's section takes it too.
+    var rangeFocusRequest: Int { session.rangeFocusRequest }
 
     /// ⌥⌘K: the Range section, open, with the keyboard in it.
     func focusRange() {
         guard let review else { return }
         review.folded = false
-        rangeFocusRequest += 1
+        session.focusRange()
     }
+
+    /// Whether the Range section just shown takes the keyboard.
+    func takeRangeFocus() -> Bool { session.takeRangeFocus() }
 
     /// ↑ and ↓ in the Range section: the commit before or after, all
     /// changes above the first; with shift, the range grows by one commit
     /// at its start or at its end.
     func moveRange(down: Bool, extending: Bool) {
         guard let review else { return }
+        // The next range is another view: its section keeps the keys.
+        session.focusRange()
         guard extending, let ends = range.ends else {
             if !down, range != .all, !canGoToPreviousCommit { return showAllChanges() }
             return down ? nextCommit() : previousCommit()
@@ -1114,7 +1204,9 @@ final class ChangesViewModel {
     func files(in folder: Folder) -> [ChangesFile] {
         let section = folder.key.dropLast(folder.path.count + 1)
         let group = Self.groups.first { $0.1 == section }?.0
-        return files.filter { file in
+        // The files the list shows under it: not those the filter or
+        // Hide noise leave out.
+        return visibleFiles.filter { file in
             (!header.grouped || file.group == group) && file.path.hasPrefix(folder.path + "/")
         }
     }
@@ -1522,24 +1614,14 @@ final class ChangesViewModel {
     var canComment: Bool { keepsComments && diff != nil }
 
     /// How many threads not resolved each file has, by path.
-    var openThreads: [String: Int] {
-        Dictionary(reviewThreads.filter { !$0.resolved }.map { ($0.path, 1) }, uniquingKeysWith: +)
-    }
-
-    var openThreadCount: Int { reviewThreads.count { !$0.resolved } }
-
-    /// The threads the user started, in Scry or on GitHub, that are not
-    /// resolved: they are theirs as their private comments are.
-    var myOpenThreadCount: Int { reviewThreads.count { !$0.resolved && $0.comments.first?.mine == true } }
+    var openThreads: [String: Int] { session.openThreads }
+    var openThreadCount: Int { session.openThreadCount }
+    /// The threads the user started that are not resolved.
+    var myOpenThreadCount: Int { session.myOpenThreadCount }
 
     /// A resolved thread shows as one line until it is unfolded.
-    func isFolded(_ thread: ReviewThread) -> Bool {
-        thread.resolved && !unfoldedThreads.contains(thread.id)
-    }
-
-    func toggleFold(_ thread: ReviewThread) {
-        if !unfoldedThreads.insert(thread.id).inserted { unfoldedThreads.remove(thread.id) }
-    }
+    func isFolded(_ thread: ReviewThread) -> Bool { session.isFolded(thread) }
+    func toggleFold(_ thread: ReviewThread) { session.toggleFold(thread) }
 
     // MARK: Writing to GitHub
 
@@ -1548,9 +1630,9 @@ final class ChangesViewModel {
     func startSubmit() {
         // One sheet at a time: a second one would post the same drafts.
         guard let pull, pull.pending == nil, composer == nil, submit == nil else { return }
-        submit = ReviewSubmitViewModel(pull: pull, source: source) { [weak self] _ in
+        session.submit = ReviewSubmitViewModel(pull: pull, source: source) { [weak self] _ in
             guard let self else { return }
-            self.submit = nil
+            self.session.submit = nil
             await self.readAgainAfterPosting(took: "The review is on GitHub.")
         }
     }
@@ -1570,7 +1652,7 @@ final class ChangesViewModel {
         if submit.taken {
             Task { await submit.close() }
         } else {
-            self.submit = nil
+            session.submit = nil
         }
     }
 
@@ -1583,8 +1665,7 @@ final class ChangesViewModel {
 
     /// Reply, on a thread: its card shows a field.
     func startReply(_ thread: ReviewThread) {
-        guard canReply(thread), threadSending == nil else { return }
-        threadError = nil
+        guard canReply(thread), threadSending == nil, composer == nil else { return }
         reply = ReplyDraft(thread: thread.id)
     }
 
@@ -1600,9 +1681,8 @@ final class ChangesViewModel {
     /// Post Reply: sends the text to the thread on GitHub.
     func sendReply() async {
         guard canSendReply, let reply else { return }
-        let source = source
         await send(for: reply.thread, took: "The reply is on GitHub.") {
-            try source.replyThread(id: reply.thread, text: reply.text)
+            try $0.replyThread(id: reply.thread, text: reply.text)
         }
         if threadError == nil { self.reply = nil }
     }
@@ -1610,21 +1690,13 @@ final class ChangesViewModel {
     /// Resolve, or Unresolve, on a thread.
     func setResolved(_ thread: ReviewThread, _ resolved: Bool) async {
         guard thread.canResolve, threadSending == nil else { return }
-        let source = source
         await send(for: thread.id, took: resolved ? "The thread is resolved on GitHub." : "The thread is open again on GitHub.") {
-            try source.resolveThread(id: thread.id, resolved: resolved)
+            try $0.resolveThread(id: thread.id, resolved: resolved)
         }
     }
 
-    private func send(for thread: String, took: String, _ work: @escaping @Sendable () throws -> Void) async {
-        threadSending = thread
-        threadError = nil
-        let result = await Task.detached { Result { try work() } }.value
-        threadSending = nil
-        switch result {
-        case .success: await readAgainAfterPosting(took: took)
-        case .failure(let failure): threadError = (thread, failure.message)
-        }
+    private func send(for thread: String, took: String, _ work: @escaping @Sendable (ChangesSource) throws -> Void) async {
+        if await session.send(for: thread, work) { await readAgainAfterPosting(took: took) }
     }
 
     /// GitHub has something new: the pull request is read again, on
@@ -1637,18 +1709,13 @@ final class ChangesViewModel {
             return
         }
         let writing = composer != nil
-        if await review.reloadOrHold() {
-            postedNote = nil
-        } else {
-            postedNote = "\(took) Scry could not read the pull request again, so it does not show here yet"
-                + (writing ? ": it will once the comment you are writing is saved or dropped." : ". Read Again asks GitHub once more.")
-        }
+        session.posted(took: took, read: await review.reloadOrHold(), writing: writing)
     }
 
     /// Read Again: asks GitHub for the pull request once more.
     func readPullAgain() async {
         guard let review, threadSending == nil, submit == nil else { return }
-        if await review.reloadOrHold() { postedNote = nil }
+        if await review.reloadOrHold() { session.readAgain() }
     }
 
     private func readThreads(of file: ChangesFile, asked: Int) async {
@@ -1660,9 +1727,7 @@ final class ChangesViewModel {
     }
 
     /// How many comments not done each file has, by path.
-    var openComments: [String: Int] {
-        Dictionary(reviewComments.filter { !$0.done }.map { ($0.path, 1) }, uniquingKeysWith: +)
-    }
+    var openComments: [String: Int] { session.openComments }
 
     /// What shows under the row `row` of the layout on screen: the
     /// comments whose last line it holds, and the composer of a new one.
@@ -1695,14 +1760,16 @@ final class ChangesViewModel {
     /// ⌥⌘C and the Comment button: opens the composer under the
     /// selected lines.
     func commentSelection() {
-        guard canComment, let selection, composer == nil else { return }
+        // One editor at a time: ⌘↩ is Save in one and Post Reply in the
+        // other.
+        guard canComment, let selection, composer == nil, reply == nil else { return }
         commentError = nil
         composer = CommentDraft(id: nil, oldSide: selectsOldSide, lines: selection, text: "")
     }
 
     /// Edit, on a saved comment: its card becomes the composer.
     func edit(_ placed: PlacedComment) {
-        guard canComment, composer == nil else { return }
+        guard canComment, composer == nil, reply == nil else { return }
         commentError = nil
         composer = CommentDraft(
             id: placed.comment.id, oldSide: placed.comment.oldSide,
@@ -1736,19 +1803,26 @@ final class ChangesViewModel {
 
     /// ⌘↩: keeps the comment, on this Mac.
     func saveComment() async {
-        guard canSaveComment, let composer, let selected else { return }
-        do {
-            if let id = composer.id {
-                try source.editComment(id: id, text: composer.text)
-            } else {
-                _ = try source.addComment(
-                    index: selected.index, oldSide: composer.oldSide,
-                    first: UInt32(composer.lines.lowerBound), last: UInt32(composer.lines.upperBound),
-                    text: composer.text
-                )
+        guard canSaveComment, !savingComment, let composer, let selected else { return }
+        // Written off the main thread: the store reads git.
+        let source = source
+        savingComment = true
+        let saved = await Task.detached {
+            Result {
+                if let id = composer.id {
+                    try source.editComment(id: id, text: composer.text)
+                } else {
+                    _ = try source.addComment(
+                        index: selected.index, oldSide: composer.oldSide,
+                        first: UInt32(composer.lines.lowerBound), last: UInt32(composer.lines.upperBound),
+                        text: composer.text
+                    )
+                }
             }
-        } catch {
-            commentError = error.message
+        }.value
+        savingComment = false
+        if case .failure(let failure) = saved {
+            commentError = failure.message
             return
         }
         commentError = nil
@@ -1761,18 +1835,20 @@ final class ChangesViewModel {
     /// Esc: closes the composer, after asking when text was typed.
     func cancelComment() {
         guard composer != nil else { return }
-        if !holdsTypedComment() { discardComment() }
+        if !asksBeforeDroppingComment() { discardComment() }
     }
 
     /// Text was typed in the composer and not saved.
     var hasTypedComment: Bool {
         guard let composer else { return false }
-        return composer.text.trimmingCharacters(in: .whitespacesAndNewlines) != composer.start
+        return composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            != composer.start.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Whether a comment being typed keeps the window where it is: it
-    /// then asks, as Esc does, before anything takes its place.
-    func holdsTypedComment() -> Bool {
+    /// Asks, as Esc does, before a comment being typed is dropped for
+    /// something else; gives whether it asked, and then the window
+    /// stays where it is.
+    func asksBeforeDroppingComment() -> Bool {
         guard hasTypedComment else { return false }
         asksToDiscardComment = true
         return true
@@ -1786,18 +1862,12 @@ final class ChangesViewModel {
     }
 
     func setDone(_ comment: LineComment, _ done: Bool) async {
-        await changeComment { try self.source.setCommentDone(id: comment.id, done: done) }
-    }
-
-    /// Delete, once the window asked.
-    func deleteComment() async {
-        guard let comment = commentToDelete else { return }
-        await delete(comment)
+        await changeComment { try $0.setCommentDone(id: comment.id, done: done) }
     }
 
     func delete(_ comment: LineComment) async {
         commentToDelete = nil
-        await changeComment { try self.source.deleteComment(id: comment.id) }
+        await changeComment { try $0.deleteComment(id: comment.id) }
         // A finding it was kept from is a proposal again.
         await refreshAgentReview()
     }
@@ -1819,20 +1889,19 @@ final class ChangesViewModel {
         await setDone(placed.comment, true)
     }
 
-    private func changeComment(_ action: () throws -> Void) async {
-        do {
-            try action()
-            commentError = nil
-        } catch {
-            commentError = error.message
+    private func changeComment(_ action: @escaping @Sendable (ChangesSource) throws -> Void) async {
+        let source = source
+        let result = await Task.detached { Result { try action(source) } }.value
+        switch result {
+        case .success: commentError = nil
+        case .failure(let failure): commentError = failure.message
         }
         await reloadComments()
     }
 
     /// Reads the review's comments and the open file's again.
     private func reloadComments() async {
-        let source = source
-        reviewComments = await Task.detached { source.reviewComments() }.value
+        await session.readComments()
         if let selected { await readComments(of: selected, asked: request) }
     }
 
@@ -1986,14 +2055,14 @@ final class ChangesViewModel {
     }
 
     /// The user's comments to deal with.
-    var mineCount: Int { reviewComments.count { !$0.done } }
-    var doneCommentCount: Int { reviewComments.count { $0.done } }
+    var mineCount: Int { session.mineCount }
+    var doneCommentCount: Int { session.doneCommentCount }
 
     /// A click on a comment in the inspector: opens its file and scrolls
     /// to it.
     func show(_ comment: LineComment) async {
         guard composer == nil else { return }
-        itemShown = comment.id
+        session.itemShown = comment.id
         if selected?.path == comment.path, let placed = fileComments.first(where: { $0.comment.id == comment.id }) {
             scroll(to: placed)
             return
@@ -2017,131 +2086,32 @@ final class ChangesViewModel {
 
     /// "12 min ago", from when a comment was written.
     func age(of comment: LineComment) -> String {
-        ExplainBlock.relative(comment.edited ?? comment.created, now: now())
+        Moment.relative(comment.edited ?? comment.created, now: now())
     }
 
     // MARK: The agent on a comment
 
-    /// How long an opinion waits before Scry says no answer came; a plan
-    /// waits longer, since the session writes it when what it was doing
-    /// can be paused. The core's own numbers: after that long, an ask is
-    /// no longer told to a session.
-    static let opinionPatience = TimeInterval(advicePatienceSeconds(plan: false))
-    static let planPatience = TimeInterval(advicePatienceSeconds(plan: true))
+    /// How long an opinion, or a plan, waits before Scry says no answer
+    /// came: the session's numbers.
+    static let opinionPatience = ReviewSessionModel.opinionPatience
+    static let planPatience = ReviewSessionModel.planPatience
 
-    /// What shows under a comment for its opinion, or its plan.
-    enum AdviceShown: Equatable {
-        /// Asked, a session watching.
-        case waiting(seconds: Int)
-        /// Asked, nobody watching: the ask waits for a session.
-        case noSession
-        /// Asked long ago and nothing came: a session opened now would
-        /// not be told of it.
-        case noAnswer
-        case answered(AdviceAnswer)
-        /// Claude Code could not answer: the problem it met.
-        case failed(AdviceAnswer)
-    }
+    typealias AdviceShown = ReviewSessionModel.AdviceShown
 
     /// The agent can be asked about a comment: this is a range of a
     /// branch's review, with Explain on in Settings.
-    var canAskAdvice: Bool { canReviewWithAgent }
+    var canAskAdvice: Bool { session.canAskAgent }
 
-    /// Where the opinion on the comment `subject` stands, or with `plan`
-    /// its plan; `nil` when none was asked.
-    func adviceShown(_ subject: String, plan: Bool) -> AdviceShown? {
-        guard let item = advice[subject], let state = plan ? item.plan : item.opinion else { return nil }
-        if let asked = state.askedAt {
-            let waited = max(adviceNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
-            let patience = plan ? Self.planPatience : Self.opinionPatience
-            if waited >= patience { return .noAnswer }
-            return adviceWatching ? .waiting(seconds: Int(waited)) : .noSession
-        }
-        guard let answer = state.answer else { return nil }
-        return answer.failed ? .failed(answer) : .answered(answer)
-    }
-
-    /// The last answer, kept under a newer ask while it waits.
-    func adviceEarlier(_ subject: String, plan: Bool) -> AdviceAnswer? {
-        guard let item = advice[subject], let state = plan ? item.plan : item.opinion,
-              state.askedAt != nil, let answer = state.answer, !answer.failed
-        else { return nil }
-        return answer
-    }
-
-    /// An opinion, or a plan, is asked about the comment and not
-    /// answered yet.
-    func adviceIsAsked(_ subject: String, plan: Bool) -> Bool {
-        guard let item = advice[subject] else { return false }
-        return (plan ? item.plan : item.opinion)?.askedAt != nil
-    }
-
-    /// How many plans wait for the user in their Claude Code session.
-    var proposedPlanCount: Int {
-        advice.values.count { $0.plan?.askedAt == nil && $0.plan?.answer?.standing == .proposed }
-    }
-
-    /// "A plan waits for you in Claude Code", for the status bar.
-    var planNote: String? {
-        switch proposedPlanCount {
-        case 0: nil
-        case 1: "A plan waits for you in Claude Code"
-        case let count: "\(count) plans wait for you in Claude Code"
-        }
-    }
-
-    /// Reads where the opinions and plans stand again: the window does
-    /// it every second, since the agent answers from outside.
-    func refreshAdvice() async {
-        guard canAskAdvice else {
-            if !advice.isEmpty { advice = [:] }
-            return
-        }
-        let source = source
-        let read = await Task.detached { source.advice() }.value
-        adviceNow = now()
-        if read.watching != adviceWatching { adviceWatching = read.watching }
-        let items = Dictionary(read.items.map { ($0.subject, $0) }, uniquingKeysWith: { _, last in last })
-        if items != advice { advice = items }
-    }
-
-    /// Ask Opinion, on a thread or a private comment: what the agent
-    /// thinks of the remark, for the user alone.
-    func askOpinion(_ subject: String) async {
-        await changeAdvice(subject) { try self.source.askAdvice(subject: subject, plan: false) }
-    }
-
-    /// Plan Fix: a plan to fix what the comment asks, which the user
-    /// approves in their Claude Code session.
-    func askPlan(_ subject: String) async {
-        await changeAdvice(subject) { try self.source.askAdvice(subject: subject, plan: true) }
-    }
-
-    func cancelAdvice(_ subject: String, plan: Bool) async {
-        await changeAdvice(subject) { try self.source.cancelAdvice(subject: subject, plan: plan) }
-    }
-
-    /// Remove, on an opinion or a plan.
-    func forgetAdvice(_ subject: String, plan: Bool) async {
-        await changeAdvice(subject) { try self.source.forgetAdvice(subject: subject, plan: plan) }
-    }
-
-    private func changeAdvice(_ subject: String, _ action: () throws -> Any) async {
-        guard canAskAdvice else { return }
-        do {
-            _ = try action()
-            adviceError = nil
-        } catch {
-            adviceError = (subject, error.message)
-        }
-        await refreshAdvice()
-    }
-
-    /// Shows opinions and plans given at once, for previews and tests.
-    func showNow(advice: ReviewAdvice) {
-        self.advice = Dictionary(advice.items.map { ($0.subject, $0) }, uniquingKeysWith: { _, last in last })
-        adviceWatching = advice.watching
-    }
+    func adviceShown(_ subject: String, plan: Bool) -> AdviceShown? { session.adviceShown(subject, plan: plan) }
+    func adviceEarlier(_ subject: String, plan: Bool) -> AdviceAnswer? { session.adviceEarlier(subject, plan: plan) }
+    func adviceIsAsked(_ subject: String, plan: Bool) -> Bool { session.adviceIsAsked(subject, plan: plan) }
+    var proposedPlanCount: Int { session.proposedPlanCount }
+    var planNote: String? { session.planNote }
+    func refreshAdvice() async { await session.refreshAdvice() }
+    func askOpinion(_ subject: String) async { await session.askOpinion(subject) }
+    func askPlan(_ subject: String) async { await session.askPlan(subject) }
+    func cancelAdvice(_ subject: String, plan: Bool) async { await session.cancelAdvice(subject, plan: plan) }
+    func forgetAdvice(_ subject: String, plan: Bool) async { await session.forgetAdvice(subject, plan: plan) }
 
     // MARK: The agent's review
 
@@ -2172,15 +2142,13 @@ final class ChangesViewModel {
 
     /// The agent can be asked for a review: this is a range of a
     /// branch's review, with Explain on in Settings.
-    var canReviewWithAgent: Bool {
-        keepsComments && InspectorViewModel.explainEnabled(in: defaults)
-    }
+    var canReviewWithAgent: Bool { session.canAskAgent }
 
     var reviewState: ReviewState? {
         guard canReviewWithAgent, let agentReview, agentReview.available else { return nil }
         if let asked = agentReview.askedAt {
             let range = agentReview.askedRange ?? ""
-            let waited = max(reviewNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
+            let waited = max(session.reviewNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
             if waited >= Self.reviewPatience { return .noAnswer }
             return agentReview.watching ? .waiting(seconds: Int(waited), range: range) : .noSession(range: range)
         }
@@ -2211,16 +2179,7 @@ final class ChangesViewModel {
     /// Reads where the agent's review stands again: the window does it
     /// every second, since the agent answers from outside.
     func refreshAgentReview() async {
-        guard canReviewWithAgent else {
-            agentReview = nil
-            return
-        }
-        let source = source
-        let read = await Task.detached { source.agentReview() }.value
-        reviewNow = now()
-        guard read != agentReview else { return }
-        let changed = read.findings != agentReview?.findings
-        agentReview = read
+        let changed = await session.refreshAgentReview()
         if changed, let selected, diff != nil { await readFindings(of: selected, asked: request) }
     }
 
@@ -2242,15 +2201,9 @@ final class ChangesViewModel {
     }
 
     /// How many pending findings each file has, by path.
-    var pendingFindings: [String: Int] {
-        Dictionary(
-            (agentReview?.findings ?? []).filter { $0.state == .pending }.map { ($0.path, 1) },
-            uniquingKeysWith: +
-        )
-    }
-
-    var pendingFindingCount: Int { agentReview?.findings.count { $0.state == .pending } ?? 0 }
-    var dismissedFindingCount: Int { agentReview?.findings.count { $0.state == .dismissed } ?? 0 }
+    var pendingFindings: [String: Int] { session.pendingFindings }
+    var pendingFindingCount: Int { session.pendingFindingCount }
+    var dismissedFindingCount: Int { session.dismissedFindingCount }
 
     /// "6 findings on All changes: 1 high, 3 medium, 2 low." What the
     /// agent found in its last answer, whatever was done with it since,
@@ -2274,53 +2227,46 @@ final class ChangesViewModel {
     /// ⌃⌘P and Review with Claude: asks the agent to review the range on
     /// screen.
     func reviewWithAgent() async {
-        guard canReviewWithAgent, !reviewIsAsked else { return }
-        do {
-            _ = try source.askReview(range: rangeLabel)
-            reviewError = nil
-        } catch {
-            reviewError = error.message
-        }
-        await refreshAgentReview()
+        await session.askReview(range: rangeLabel)
+        await readFindingsAgain()
     }
 
     func cancelReview() async {
-        await changeFindings { try self.source.cancelReview() }
+        await changeFindings { try $0.cancelReview() }
     }
 
     /// Keep as My Comment: the finding becomes a private draft.
     func keep(_ finding: ReviewFinding) async {
         guard composer == nil else { return }
-        await changeFindings {
-            let comment = try self.source.keepFinding(id: finding.id)
-            // The next and previous keys go on from the comment it became.
-            if self.itemShown == finding.id { self.itemShown = comment }
-        }
+        let comment = await session.changeFindings { try $0.keepFinding(id: finding.id) }
+        // The next and previous keys go on from the comment it became.
+        if let comment, session.itemShown == finding.id { session.itemShown = comment }
+        await readFindingsAgain()
         await reloadComments()
     }
 
     func dismiss(_ finding: ReviewFinding) async {
-        await changeFindings { try self.source.dismissFindings(ids: [finding.id]) }
+        await changeFindings { try $0.dismissFindings(ids: [finding.id]) }
     }
 
     func restore(_ finding: ReviewFinding) async {
-        await changeFindings { try self.source.restoreFinding(id: finding.id) }
+        await changeFindings { try $0.restoreFinding(id: finding.id) }
     }
 
     func dismissPendingFindings() async {
         let pending = (agentReview?.findings ?? []).filter { $0.state == .pending }.map(\.id)
         guard !pending.isEmpty else { return }
-        await changeFindings { try self.source.dismissFindings(ids: pending) }
+        await changeFindings { try $0.dismissFindings(ids: pending) }
     }
 
-    private func changeFindings(_ action: () throws -> Void) async {
-        do {
-            try action()
-            reviewError = nil
-        } catch {
-            reviewError = error.message
-        }
-        await refreshAgentReview()
+    private func changeFindings(_ action: @escaping @Sendable (ChangesSource) throws -> Void) async {
+        await session.changeFindings(action)
+        await readFindingsAgain()
+    }
+
+    /// The open file's findings, read again after the review's changed.
+    private func readFindingsAgain() async {
+        if let selected, diff != nil, canReviewWithAgent { await readFindings(of: selected, asked: request) }
     }
 
     /// The finding ⌥⌘Y keeps and ⌥⌘⌫ dismisses: the one last gone to,
@@ -2359,8 +2305,8 @@ final class ChangesViewModel {
 
     func show(_ thread: ReviewThread) async {
         guard composer == nil else { return }
-        itemShown = thread.id
-        if thread.resolved { unfoldedThreads.insert(thread.id) }
+        session.itemShown = thread.id
+        session.unfold(thread)
         if selected?.path == thread.path, let placed = fileThreads.first(where: { $0.thread.id == thread.id }) {
             scroll(toLine: placed.last, oldSide: thread.oldSide)
             return
@@ -2372,7 +2318,7 @@ final class ChangesViewModel {
 
     func show(_ finding: ReviewFinding) async {
         guard composer == nil else { return }
-        itemShown = finding.id
+        session.itemShown = finding.id
         if selected?.path == finding.path, let placed = fileFindings.first(where: { $0.finding.id == finding.id }) {
             scroll(toLine: placed.last, oldSide: finding.oldSide)
             return
@@ -2398,11 +2344,6 @@ final class ChangesViewModel {
 
     var canStepItems: Bool { reviewItems.contains(where: \.reachable) && composer == nil }
 
-    /// Shows a review and findings given at once, for previews.
-    func showNow(agentReview: AgentReview, fileFindings: [PlacedFinding]) {
-        self.agentReview = agentReview
-        self.fileFindings = fileFindings
-    }
 
     // MARK: Inspector
 
@@ -2449,7 +2390,7 @@ final class ChangesViewModel {
             let sizes = [facts.oldSize, facts.newSize].compactMap { $0 }.map { Self.size($0) }
             if !sizes.isEmpty { rows.append(Fact(title: "Size", value: sizes.joined(separator: " → "))) }
             if let commit = facts.lastCommit {
-                let when = ExplainBlock.relative(UInt64(max(commit.time, 0)) * 1000)
+                let when = Moment.relative(UInt64(max(commit.time, 0)) * 1000)
                 rows.append(Fact(
                     title: "Last commit", value: "\(commit.shortId) · \(when)",
                     help: "\(commit.subject)\n\(commit.author)"
@@ -2512,13 +2453,21 @@ final class ChangesViewModel {
 
     private func ask(_ lines: ClosedRange<Int>) async {
         guard canExplainLines, let selected else { return }
-        do {
-            openExplanation = try source.askLines(
-                index: selected.index, first: UInt32(lines.lowerBound), last: UInt32(lines.upperBound)
-            )
+        // Written off the main thread: the store reads git.
+        let source = source
+        let asked = await Task.detached {
+            Result {
+                try source.askLines(
+                    index: selected.index, first: UInt32(lines.lowerBound), last: UInt32(lines.upperBound)
+                )
+            }
+        }.value
+        switch asked {
+        case .success(let id):
+            openExplanation = id
             explainError = nil
-        } catch {
-            explainError = error.message
+        case .failure(let failure):
+            explainError = failure.message
         }
         await refreshExplanations()
         // The ask covers the explanations it touched: so does the selection.
@@ -2529,21 +2478,21 @@ final class ChangesViewModel {
 
     /// Takes back a waiting ask; its last answer stays.
     func cancelExplain(_ item: LineExplanation) async {
-        await change { try self.source.cancelLines(index: $0, id: item.id) }
+        await change { try $0.cancelLines(index: $1, id: item.id) }
     }
 
     /// Removes an explanation.
     func forgetExplanation(_ item: LineExplanation) async {
-        await change { try self.source.forgetLines(index: $0, id: item.id) }
+        await change { try $0.forgetLines(index: $1, id: item.id) }
     }
 
-    private func change(_ action: (UInt32) throws -> Void) async {
+    private func change(_ action: @escaping @Sendable (ChangesSource, UInt32) throws -> Void) async {
         guard let selected else { return }
-        do {
-            try action(selected.index)
-            explainError = nil
-        } catch {
-            explainError = error.message
+        let (source, index) = (source, selected.index)
+        let result = await Task.detached { Result { try action(source, index) } }.value
+        switch result {
+        case .success: explainError = nil
+        case .failure(let failure): explainError = failure.message
         }
         await refreshExplanations()
     }
@@ -2679,9 +2628,18 @@ final class ChangesViewModel {
 
     private func neighbour(_ step: Int) -> ChangesFile? {
         let files = listed
-        guard let selected, let index = files.firstIndex(of: selected) else { return nil }
-        let target = index + step
-        return files.indices.contains(target) ? files[target] : nil
+        guard let selected else { return nil }
+        if let index = files.firstIndex(of: selected) {
+            let target = index + step
+            return files.indices.contains(target) ? files[target] : nil
+        }
+        // The open file is not listed (filtered out, or hidden as noise):
+        // the next listed one after its place among all the files.
+        let order = Dictionary(self.files.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { first, _ in first })
+        guard let place = order[selected.path] else { return nil }
+        return step > 0
+            ? files.first { (order[$0.path] ?? 0) > place }
+            : files.last { (order[$0.path] ?? 0) < place }
     }
 
     // MARK: The file
@@ -2692,7 +2650,7 @@ final class ChangesViewModel {
         // The same file read again keeps the comment being written;
         // another one asks before it takes its place.
         let again = file != nil && file?.path == selected?.path && file?.group == selected?.group
-        if !again, holdsTypedComment() { return }
+        if !again, asksBeforeDroppingComment() { return }
         request += 1
         let asked = request
         selected = file

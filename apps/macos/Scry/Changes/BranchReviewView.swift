@@ -102,6 +102,15 @@ struct ReviewSidebarHeader: View {
                     .foregroundStyle(Theme.Severity.error)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            // The branch moved and could not be read again: what is on
+            // screen is the review as it was.
+            if let error = review.readError {
+                Text("Not read again: \(error)")
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Severity.warning)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -176,8 +185,10 @@ struct RangeSection: View {
             return .handled
         }
         .onExitCommand { viewModel.showAllChanges() }
-        .onChange(of: viewModel.rangeFocusRequest, initial: true) { old, new in
-            if new > old || (old == new && new > 0) { focused = true }
+        // The request is the review's: the section of the next range,
+        // a new view, takes the keyboard the arrows left in this one.
+        .onChange(of: viewModel.rangeFocusRequest, initial: true) {
+            if viewModel.takeRangeFocus() { focused = true }
         }
     }
 

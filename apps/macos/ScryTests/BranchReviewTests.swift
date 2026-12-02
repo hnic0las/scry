@@ -249,9 +249,51 @@ struct BranchReviewTests {
         #expect(middle.rangeTitle == "Range · Commit 2 of 3")
 
         review.folded = true
+        let before = middle.rangeFocusRequest
         middle.focusRange()
         #expect(!review.folded)
-        #expect(middle.rangeFocusRequest == 1)
+        #expect(middle.rangeFocusRequest == before + 1)
+    }
+
+    /// The arrows in the Range section show another range, which is
+    /// another view: its section takes the keyboard, once. A range
+    /// chosen otherwise later does not take it.
+    @Test func theNextRangeKeepsTheKeys() async {
+        let source = FakeReview()
+        let (review, _) = model(source)
+        let all = changes(source, review)
+        all.focusRange()
+        #expect(all.takeRangeFocus())
+
+        all.moveRange(down: true, extending: false)
+        let first = changes(source, review, range: .commit(at: 0))
+        #expect(first.takeRangeFocus())
+        first.moveRange(down: true, extending: false)
+        let second = changes(source, review, range: .commit(at: 1))
+        #expect(second.takeRangeFocus())
+        #expect(!second.takeRangeFocus())
+
+        // A click on a commit: no keyboard to keep.
+        second.clickCommit(2, extending: false)
+        let third = changes(source, review, range: .commit(at: 2))
+        #expect(!third.takeRangeFocus())
+    }
+
+    /// The filter, the chip of the inspector's list and the threads
+    /// unfolded are the review's: another range finds them as they were.
+    @Test func whatTheUserNarrowedStaysFromRangeToRange() async {
+        let source = FakeReview()
+        let (review, _) = model(source)
+        let all = changes(source, review)
+        all.filterText = "Sync"
+        all.itemFilter = .findings
+        all.showsDismissedFindings = true
+
+        let first = changes(source, review, range: .commit(at: 0))
+        #expect(first.filterText == "Sync")
+        #expect(first.itemFilter == .findings)
+        #expect(first.showsDismissedFindings)
+        #expect(first.session === all.session)
     }
 
     // MARK: What was read
@@ -318,6 +360,9 @@ struct BranchReviewTests {
         let (review, _) = model(source)
         let viewModel = changes(source, review, range: .commit(at: 0))
         await viewModel.load()
+        // A commit shows without waiting for the whole branch to be
+        // read; what was viewed in all changes follows.
+        await review.refreshProgress()
 
         #expect(viewModel.viewedElsewhere(viewModel.files[0]) == "viewed in All changes")
         #expect(viewModel.viewedElsewhere(viewModel.files[1]) == nil)
@@ -458,17 +503,17 @@ struct BranchReviewTests {
 
     // MARK: The window
 
-    @Test func aRangeTakesThePlaceOfTheOneOnScreenAndALaterCommitIsAStep() async {
+    @Test func aRangeTakesThePlaceOfTheOneOnScreenAndALaterCommitIsAStep() async throws {
         let root = RootViewModel(defaults: .isolated)
         let source = FakeReview()
         root.open(review: source, file: "Sources/Sync/SyncEngine.swift")
-        let all = try! #require(root.changes)
+        let all = try #require(root.changes)
         #expect(all.range == .all && all.review != nil)
         #expect(!root.canGoBack)
         #expect(root.reviewRoot == "/r")
 
         all.clickCommit(0, extending: false)
-        let first = try! #require(root.changes)
+        let first = try #require(root.changes)
         #expect(first.range == .commit(at: 0))
         #expect(first.review === all.review)
         #expect(!root.canGoBack)
@@ -482,6 +527,126 @@ struct BranchReviewTests {
         #expect(root.backHelp == "Back to Review · feature/offline-sync, commit 1 of 3")
         root.goBack()
         #expect(root.changes === first)
+    }
+
+    // MARK: Read again in place
+
+    /// The branch as it is after a commit landed before the second one:
+    /// the commits read before are one place further.
+    private func landed(on source: FakeReview) -> FakeReview {
+        let again = FakeReview()
+        again.commits = [source.commits[0]] + [
+            BranchCommit(
+                id: "9f8e7d60000", shortId: "9f8e7d6", subject: "Log uploads", author: "Priya Shah", age: "now",
+                files: 1, merge: false
+            ),
+        ] + source.commits.dropFirst()
+        again.read.commits = Array(repeating: .empty, count: again.commits.count)
+        return again
+    }
+
+    /// The branch moved: the review is read again where the reader is.
+    /// The same window and models, the same file, the same commits at
+    /// their new place, Back as it was; nothing shows "Opening…".
+    @Test func aReviewReadAgainKeepsTheReadersPlace() async throws {
+        let root = RootViewModel(defaults: .isolated)
+        let source = FakeReview()
+        root.open(review: source, file: "Sources/Sync/SyncEngine.swift")
+        let all = try #require(root.changes)
+        all.clickCommit(1, extending: false)
+        let second = try #require(root.changes)
+        second.showLater(LaterLines(first: 2, count: 1, commit: 2, shortId: "a1b2c3d"))
+        let third = try #require(root.changes)
+        await third.load()
+        third.filterText = "Sync"
+        let review = try #require(third.review)
+
+        let again = landed(on: source)
+        root.readReview = { _ in again }
+        #expect(await review.reloadOrHold())
+
+        #expect(root.opening == nil)
+        #expect(root.changes === third && third.review === review)
+        #expect(review.commitCount == 4)
+        // Commit 3 of 3 is commit 4 of 4 now; the place before it too.
+        #expect(third.range == .commit(at: 3))
+        #expect(second.range == .commit(at: 2))
+        #expect(third.selected?.path == "Sources/Sync/SyncEngine.swift")
+        #expect(third.filterText == "Sync")
+        #expect(root.canGoBack)
+        root.goBack()
+        #expect(root.changes === second)
+        #expect(again.asked.contains(.commit(at: 2)) && again.asked.contains(.commit(at: 3)))
+    }
+
+    /// Commits the branch no longer has: their range is all changes.
+    @Test func aRangeWhoseCommitsAreGoneIsAllChanges() {
+        let old = FakeReview().commits
+        let new = Array(old.prefix(1))
+        #expect(BranchReviewModel.range(.commit(at: 0), from: old, to: new) == .commit(at: 0))
+        #expect(BranchReviewModel.range(.commit(at: 2), from: old, to: new) == .all)
+        #expect(BranchReviewModel.range(.commits(first: 0, end: 1), from: old, to: new) == .all)
+        #expect(BranchReviewModel.range(.all, from: old, to: new) == .all)
+        // The same commits in another order are not the range.
+        let swapped = [old[1], old[0], old[2]]
+        #expect(BranchReviewModel.range(.commits(first: 0, end: 1), from: old, to: swapped) == .all)
+        #expect(BranchReviewModel.range(.commits(first: 1, end: 2), from: old, to: old) == .commits(first: 1, end: 2))
+    }
+
+    /// The branch was deleted: the review stays as it was, says it was
+    /// not read again, and no alert comes back at each change of the
+    /// repository.
+    @Test func aReviewThatCannotBeReadAgainStaysAndSaysSo() async throws {
+        let root = RootViewModel(defaults: .isolated)
+        root.open(review: FakeReview())
+        let shown = try #require(root.changes)
+        let review = try #require(shown.review)
+        root.readReview = { _ in throw ScryError.Failed(message: "fatal: bad revision 'topic'") }
+
+        #expect(await !review.reloadOrHold())
+        #expect(review.readError == "fatal: bad revision 'topic'")
+        #expect(root.openError == nil && !root.failedOverOverview)
+        #expect(root.changes === shown)
+
+        // Read again later: the note goes.
+        root.readReview = { _ in FakeReview() }
+        await review.reloadIfHeld()
+        #expect(review.readError == nil)
+    }
+
+    /// A comment being written holds the reading: its lines could move
+    /// under it. Saved, the review is read.
+    @Test func aCommentBeingWrittenHoldsTheReading() async throws {
+        let root = RootViewModel(defaults: .isolated)
+        let source = FakeReview()
+        source.changes[.all] = {
+            let changes = FakeChanges(files: [FakeChanges.file(0, "Sources/Sync/SyncEngine.swift", group: nil)])
+            changes.grouped = false
+            changes.keepsCommentsHere = true
+            changes.diffs[0] = FakeChanges.added(lines: 4, addedAt: [1])
+            return changes
+        }()
+        root.open(review: source)
+        let shown = try #require(root.changes)
+        shown.pollsExplanations = false
+        await shown.load()
+        let review = try #require(shown.review)
+        final class Reads: @unchecked Sendable { var count = 0 }
+        let reads = Reads()
+        root.readReview = { _ in
+            reads.count += 1
+            return FakeReview()
+        }
+
+        shown.pressLine(row: 0)
+        shown.releaseLine()
+        shown.commentSelection()
+        shown.composer?.text = "Why?"
+        #expect(await !review.reloadOrHold())
+        #expect(reads.count == 0)
+
+        await shown.saveComment()
+        #expect(reads.count == 1)
     }
 
     @Test func aBranchAgainstItsMergeBaseIsAskedAsAReview() {

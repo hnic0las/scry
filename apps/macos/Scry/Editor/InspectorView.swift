@@ -246,10 +246,10 @@ struct ExplainBlock: View {
                         .foregroundStyle(Theme.Surfaces.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    Text("\(explanation.by) · \(Self.relative(explanation.at))")
+                    Text("\(explanation.by) · \(Moment.relative(explanation.at))")
                         .font(Metrics.caption)
                         .foregroundStyle(Theme.Surfaces.textSecondary)
-                        .help(Self.exact(explanation.at))
+                        .help(Moment.exact(explanation.at))
                     HStack {
                         Spacer()
                         askAgain
@@ -297,10 +297,10 @@ struct ExplainBlock: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             HStack {
-                Text(Self.relative(explanation.at))
+                Text(Moment.relative(explanation.at))
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
-                    .help(Self.exact(explanation.at))
+                    .help(Moment.exact(explanation.at))
                 Spacer()
                 if Self.isLong(explanation.text) {
                     Button(expanded ? "Show Less" : "Show More", action: toggleExpanded)
@@ -332,10 +332,10 @@ struct ExplainBlock: View {
                 .textSelection(.enabled)
             // Who and when on a line of its own: beside the buttons, the
             // agent's name wrapped on four lines.
-            Text("Explained by \(explanation.by) · \(Self.relative(explanation.at))")
+            Text("Explained by \(explanation.by) · \(Moment.relative(explanation.at))")
                 .font(Metrics.caption)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
-                .help(Self.exact(explanation.at))
+                .help(Moment.exact(explanation.at))
             HStack {
                 Spacer()
                 if Self.isLong(explanation.text) {
@@ -390,20 +390,6 @@ struct ExplainBlock: View {
 
     /// More than eight lines in the inspector, about.
     static func isLong(_ text: String) -> Bool { text.count > 420 }
-
-    /// "2 minutes ago"; an answer stamped a moment after the app's clock
-    /// reads as now, not "in 0 seconds".
-    static func relative(_ milliseconds: UInt64, now: Date = Date()) -> String {
-        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
-        // The formatter says "in 0 seconds" for two equal dates.
-        guard now.timeIntervalSince(date) >= 60 else { return "just now" }
-        return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: now)
-    }
-
-    static func exact(_ milliseconds: UInt64) -> String {
-        Date(timeIntervalSince1970: Double(milliseconds) / 1000)
-            .formatted(date: .abbreviated, time: .standard)
-    }
 }
 
 /// Suggest: asking the user's Claude Code for a resolution, until it
@@ -479,10 +465,10 @@ struct SuggestBlock: View {
                         .foregroundStyle(Theme.Surfaces.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    Text("\(failure.by) · \(ExplainBlock.relative(failure.at))")
+                    Text("\(failure.by) · \(Moment.relative(failure.at))")
                         .font(Metrics.caption)
                         .foregroundStyle(Theme.Surfaces.textSecondary)
-                        .help(ExplainBlock.exact(failure.at))
+                        .help(Moment.exact(failure.at))
                     HStack {
                         Spacer()
                         Button("Ask Again", action: ask).help(Shortcut.suggest.help())
@@ -571,10 +557,10 @@ struct ProposalCard: View {
                     .help(Shortcut.suggest.help())
             }
             .disabled(!enabled)
-            Text(ExplainBlock.relative(proposal.at))
+            Text(Moment.relative(proposal.at))
                 .font(Metrics.caption)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
-                .help(ExplainBlock.exact(proposal.at))
+                .help(Moment.exact(proposal.at))
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)

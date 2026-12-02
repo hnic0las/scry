@@ -92,7 +92,7 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         return list.map { file in
             guard file.noise == nil, let rule = rules.first(where: { Self.names($0, file.path) }) else { return file }
             var file = file
-            file.noise = FileNoise(category: .rule, reason: "your rule: \(rule)")
+            file.noise = FileNoise(category: .rule, reason: "your rule: \(rule)", kind: "your rule")
             return file
         }
     }
@@ -385,7 +385,7 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
             index: index, path: path, oldPath: oldPath, name: url.lastPathComponent, directory: directory,
             state: state, binary: binary, submodule: false, added: added, removed: removed, group: group,
             partlyStaged: partlyStaged, contentId: content, viewed: viewed,
-            noise: noise.map { FileNoise(category: $0.0, reason: $0.1) }
+            noise: noise.map { FileNoise(category: $0.0, reason: $0.1, kind: $0.1.components(separatedBy: ":")[0]) }
         )
     }
 
@@ -926,10 +926,10 @@ struct ChangesViewModelTests {
     /// app's clock, reads "just now".
     @Test func aFreshAnswerIsJustNow() {
         let now = Date(timeIntervalSince1970: 10_000)
-        #expect(ExplainBlock.relative(10_000_000, now: now) == "just now")
-        #expect(ExplainBlock.relative(10_002_000, now: now) == "just now")
-        #expect(ExplainBlock.relative(9_941_000, now: now) == "just now")
-        #expect(ExplainBlock.relative(9_880_000, now: now).contains("2 minutes"))
+        #expect(Moment.relative(10_000_000, now: now) == "just now")
+        #expect(Moment.relative(10_002_000, now: now) == "just now")
+        #expect(Moment.relative(9_941_000, now: now) == "just now")
+        #expect(Moment.relative(9_880_000, now: now).contains("2 minutes"))
     }
 
     /// A group's title hides its files and shows them again; a file

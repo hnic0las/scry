@@ -46,6 +46,13 @@ pub struct Noise {
 }
 
 impl Noise {
+    /// What kind of noise, without why: "lock file", "your rule".
+    pub fn kind(&self) -> &str {
+        self.reason
+            .split_once(':')
+            .map_or(self.reason.as_str(), |(kind, _)| kind)
+    }
+
     fn new(category: Category, reason: impl Into<String>) -> Noise {
         Noise {
             category,
@@ -773,6 +780,19 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_noise_says_its_kind_without_why() {
+        assert_eq!(
+            Noise::new(Category::Lock, "lock file: known name").kind(),
+            "lock file"
+        );
+        assert_eq!(
+            Noise::new(Category::Rule, "your rule: *.md").kind(),
+            "your rule"
+        );
+        assert_eq!(Noise::new(Category::Binary, "binary").kind(), "binary");
+    }
 
     fn file(path: &str) -> ChangedFile {
         let (directory, name) = match path.rfind('/') {

@@ -106,6 +106,20 @@ struct ChangesFileArea: View {
         .sheet(item: Binding(get: { viewModel.submit }, set: { if $0 == nil { viewModel.cancelSubmit() } })) { submit in
             ReviewSubmitSheet(viewModel: submit) { viewModel.cancelSubmit() }
         }
+        // Here, not in the composer's row: a row scrolled away is no
+        // longer built, and its dialog would never show.
+        .confirmationDialog(
+            "Discard this comment?",
+            isPresented: Binding(
+                get: { viewModel.asksToDiscardComment },
+                set: { viewModel.asksToDiscardComment = $0 }
+            )
+        ) {
+            Button("Discard", role: .destructive) { viewModel.discardComment() }
+            Button("Keep Writing", role: .cancel) {}
+        } message: {
+            Text("What you typed is not saved.")
+        }
         .confirmationDialog(
             "Delete this comment?",
             isPresented: Binding(
@@ -452,7 +466,7 @@ struct ChangesSidebar: View {
                     FileFilterBar(viewModel: viewModel)
                         .padding(.top, 6)
                     if viewModel.offersNoise {
-                        NoiseSwitch(viewModel: viewModel)
+                        NoiseSwitch(hides: $viewModel.hidesNoise, summary: viewModel.noiseSummary)
                             .padding(.top, 4)
                     }
                 }
@@ -523,7 +537,7 @@ struct ChangesSidebar: View {
                                             Button("Hide Files Like This One…") { viewModel.hide(like: file) }
                                         }
                                     }
-                                    .popover(isPresented: viewModel.ruleDraftShown(for: file), arrowEdge: .trailing) {
+                                    .popover(isPresented: NoiseSection.draftShown(viewModel, for: file), arrowEdge: .trailing) {
                                         NoiseRulePopover(viewModel: viewModel)
                                     }
                                 }
@@ -833,7 +847,9 @@ struct ChangesFileRow: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
             if let toggleViewed {
+                // Derived, the mark is the commits': nothing to toggle here.
                 ViewedBox(state: file.viewed, toggle: toggleViewed)
+                    .disabled(derived)
                     .help(derived ? ViewedBox.derivedHelp : ViewedBox.help(file.viewed))
             }
         }

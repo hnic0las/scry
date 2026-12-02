@@ -239,19 +239,19 @@ struct HistorySidebar: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(viewModel.points, id: \.index) { point in
+                    ForEach(viewModel.points, id: \.key) { point in
                         HistoryPointRow(
                             point: point,
                             detail: viewModel.detail(point),
                             counts: viewModel.counts(point),
-                            selected: point.index == viewModel.selected?.index,
+                            selected: point.key == viewModel.selected?.key,
                             pinned: viewModel.isPinned(point),
-                            first: point.index == viewModel.points.first?.index,
-                            last: point.index == viewModel.points.last?.index && !viewModel.more,
+                            first: point.key == viewModel.points.first?.key,
+                            last: point.key == viewModel.points.last?.key && !viewModel.more,
                             arrived: viewModel.hasArrived(point)
                         ) { Task { await viewModel.select(point) } }
                             .contextMenu { menu(point) }
-                            .id(point.index)
+                            .id(point.key)
                     }
                     if viewModel.more { older }
                 }
@@ -263,8 +263,8 @@ struct HistorySidebar: View {
                 Task { press.key == .upArrow ? await viewModel.newer() : await viewModel.older() }
                 return .handled
             }
-            .onChange(of: viewModel.selected?.index) { _, index in
-                if let index { proxy.scrollTo(index) }
+            .onChange(of: viewModel.selected?.key) { _, key in
+                if let key { proxy.scrollTo(key) }
             }
         }
     }
@@ -457,10 +457,9 @@ struct CommitSection: View {
             .background(card)
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(viewModel.commitFacts) { fact in
-                    let isId = fact.title == "Commit"
                     FactRow(
-                        fact: fact, monospaced: isId || fact.title.hasPrefix("Parent"),
-                        trailing: isId ? AnyView(copy) : nil, lines: fact.title == "Date" ? 2 : 1
+                        fact: fact, monospaced: fact.kind == .commit || fact.kind == .ids,
+                        trailing: fact.kind == .commit ? AnyView(copy) : nil, lines: fact.kind == .long ? 2 : 1
                     )
                 }
             }

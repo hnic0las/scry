@@ -88,10 +88,10 @@ struct AgentReviewBlock: View {
                         .font(Metrics.callout)
                         .foregroundStyle(Theme.Surfaces.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Reviewed by \(answer.by) · \(ExplainBlock.relative(answer.at, now: viewModel.reviewNow))")
+                    Text("Reviewed by \(answer.by) · \(Moment.relative(answer.at, now: viewModel.session.reviewNow))")
                         .font(Metrics.caption)
                         .foregroundStyle(Theme.Surfaces.textSecondary)
-                        .help(ExplainBlock.exact(answer.at))
+                        .help(Moment.exact(answer.at))
                     HStack {
                         Spacer()
                         reviewButton("Review Again")
@@ -111,7 +111,7 @@ struct AgentReviewBlock: View {
                         .foregroundStyle(Theme.Surfaces.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    Text("\(answer.byName) · \(ExplainBlock.relative(answer.at, now: viewModel.reviewNow))")
+                    Text("\(answer.byName) · \(Moment.relative(answer.at, now: viewModel.session.reviewNow))")
                         .font(Metrics.caption)
                         .foregroundStyle(Theme.Surfaces.textSecondary)
                     HStack {
@@ -155,10 +155,10 @@ struct AgentReviewBlock: View {
 
     private func footer(_ answer: AgentReviewAnswer) -> some View {
         HStack {
-            Text(ExplainBlock.relative(answer.at, now: viewModel.reviewNow))
+            Text(Moment.relative(answer.at, now: viewModel.session.reviewNow))
                 .font(Metrics.caption)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
-                .help(ExplainBlock.exact(answer.at))
+                .help(Moment.exact(answer.at))
             Spacer()
             reviewButton("Review Again")
         }
@@ -298,8 +298,16 @@ struct SeverityBadge: View {
 /// A finding of the agent under its lines: a proposal, with the dashed
 /// agent strip, until the user keeps it as a comment or dismisses it.
 struct FindingCard: View {
-    let viewModel: ChangesViewModel
     let placed: PlacedFinding
+    /// Who made it: "claude-code".
+    let by: String
+    /// It is the one ⌥⌘Y keeps and ⌥⌘⌫ dismisses: the keys show.
+    let inHand: Bool
+    /// Keep waits while a comment is being written.
+    let canKeep: Bool
+    let keep: () -> Void
+    let dismiss: () -> Void
+    let restore: () -> Void
 
     private var finding: ReviewFinding { placed.finding }
     private var dismissed: Bool { finding.state == .dismissed }
@@ -309,8 +317,6 @@ struct FindingCard: View {
         placed.first == placed.last ? "line \(placed.first)" : "lines \(placed.first)–\(placed.last)"
     }
 
-    private var inHand: Bool { viewModel.findingInHand?.finding.id == finding.id }
-
     var body: some View {
         ReviewBox(strip: .dashed, padding: 12, spacing: 8) {
             HStack(spacing: 6) {
@@ -319,7 +325,7 @@ struct FindingCard: View {
                     .foregroundStyle(Theme.Provenance.agent)
                 Text("Finding").font(Metrics.captionBold).lineLimit(1).fixedSize()
                 SeverityBadge(severity: finding.severity)
-                Text("\(viewModel.agentReview?.answer?.by ?? "agent") · \(placed.outdated ? "was on \(lines)" : lines) · \(dismissed ? "dismissed" : "pending")")
+                Text("\(by) · \(placed.outdated ? "was on \(lines)" : lines) · \(dismissed ? "dismissed" : "pending")")
                     .font(Metrics.caption)
                     .foregroundStyle(Theme.Surfaces.textSecondary)
                     .monospacedDigit()
@@ -375,12 +381,12 @@ struct FindingCard: View {
             }
             Spacer(minLength: 4)
             if dismissed {
-                Button("Restore") { Task { await viewModel.restore(finding) } }
+                Button("Restore", action: restore)
                     .controlSize(.small)
                     .fixedSize()
                     .help("Make it a proposal again")
             } else {
-                Button { Task { await viewModel.dismiss(finding) } } label: {
+                Button(action: dismiss) {
                     HStack(spacing: 5) {
                         Text("Dismiss")
                         if inHand, keys {
@@ -398,7 +404,7 @@ struct FindingCard: View {
 
     @ViewBuilder
     private func keep(primary: Bool, keys: Bool) -> some View {
-        let button = Button { Task { await viewModel.keep(finding) } } label: {
+        let button = Button(action: keep) {
             HStack(spacing: 5) {
                 Text("Keep as My Comment")
                 if primary, keys { Text(Shortcut.keepFinding.keys).opacity(0.8) }
@@ -406,7 +412,7 @@ struct FindingCard: View {
         }
         .controlSize(.small)
         .fixedSize()
-        .disabled(viewModel.composer != nil)
+        .disabled(!canKeep)
         .help(Shortcut.keepFinding.help("It becomes a private draft of yours, which you can edit"))
         if primary { button.buttonStyle(.borderedProminent) } else { button }
     }

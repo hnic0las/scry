@@ -169,8 +169,9 @@ struct CommentsTests {
         await viewModel.setDone(viewModel.reviewComments[0], false)
         #expect(!source.comments[0].done)
 
+        // What the window's dialog does: Delete on the comment it asked about.
         viewModel.commentToDelete = viewModel.reviewComments[0]
-        await viewModel.deleteComment()
+        await viewModel.delete(viewModel.reviewComments[0])
         #expect(source.comments.map(\.id) == ["c2"])
         #expect(viewModel.commentToDelete == nil)
         #expect(viewModel.fileComments.isEmpty)
@@ -276,4 +277,66 @@ struct CommentsTests {
         #expect(viewModel.composer == nil)
         #expect(viewModel.cards(underRow: 0) == nil)
     }
+
+    /// Esc on a comment opened for editing and not changed closes it,
+    /// whatever spaces its saved text ends with.
+    @Test func anUnchangedEditClosesWithoutAsking() async throws {
+        let source = sample()
+        source.comments = [LineComment(
+            id: "c1", path: "Sources/Sync/SyncEngine.swift", oldSide: false, first: 3, last: 3,
+            on: ["line"], text: "Why?\n", created: 1, edited: nil, done: false
+        )]
+        let viewModel = await model(source)
+        let placed = try #require(viewModel.fileComments.first)
+        viewModel.edit(placed)
+        #expect(viewModel.composer != nil)
+        viewModel.cancelComment()
+        #expect(viewModel.composer == nil && !viewModel.asksToDiscardComment)
+    }
+
+    /// Next and previous file go on from a file the filter left out of
+    /// the list, by its place among all the files.
+    @Test func theNextFileFollowsAFileFilteredOut() async {
+        let viewModel = await model(sample())
+        await viewModel.select(viewModel.files[1])
+        viewModel.filterText = "Engine"
+        #expect(viewModel.listed.map(\.path) == ["Sources/Sync/SyncEngine.swift"])
+        #expect(viewModel.canGoToPreviousFile && !viewModel.canGoToNextFile)
+        await viewModel.previousFile()
+        #expect(viewModel.selected?.path == "Sources/Sync/SyncEngine.swift")
+    }
+
+    /// The folder menu marks the files the list shows, not those the
+    /// filter leaves out.
+    @Test func theFolderMenuMarksTheFilesShown() async {
+        let viewModel = await model(sample())
+        viewModel.filterText = "Queue"
+        let folder = ChangesViewModel.Folder(
+            key: "/Sources/Sync", name: "Sources/Sync", path: "Sources/Sync", depth: 0, count: 1,
+            added: 0, removed: 0, collapsed: false
+        )
+        #expect(viewModel.files(in: folder).map(\.path) == ["Sources/Sync/SyncQueue.swift"])
+    }
+
+    /// Another review over a comment being typed asks first, as Esc does.
+    @Test func anotherReviewAsksBeforeDroppingAComment() async throws {
+        let root = RootViewModel(defaults: .isolated)
+        let source = sample()
+        root.open(changes: source)
+        let viewModel = try #require(root.changes)
+        viewModel.pollsExplanations = false
+        await viewModel.load()
+        viewModel.pressLine(row: row(viewModel, newLine: 3))
+        viewModel.releaseLine()
+        viewModel.commentSelection()
+        viewModel.composer?.text = "Why?"
+        root.startReview(root: "/r")
+        #expect(root.reviewStart == nil && viewModel.asksToDiscardComment)
+        root.showPullRequests(root: "/r")
+        #expect(root.pullRequests == nil)
+        viewModel.discardComment()
+        root.startReview(root: "/r")
+        #expect(root.reviewStart != nil)
+    }
 }
+

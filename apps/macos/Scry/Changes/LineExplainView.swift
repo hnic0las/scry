@@ -297,7 +297,7 @@ struct FoldedExplanation: View {
         if explained.item.askedAt != nil { return "Waiting for the answer" }
         guard let answer = explained.item.answer else { return "" }
         let stale = explained.item.stale ? " · the lines changed since" : ""
-        return "\(answer.by) · \(ExplainBlock.relative(answer.at))\(stale)"
+        return "\(answer.by) · \(Moment.relative(answer.at))\(stale)"
     }
 }
 

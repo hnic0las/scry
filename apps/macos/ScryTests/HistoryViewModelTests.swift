@@ -55,18 +55,25 @@ final class FakeHistory: HistorySource, @unchecked Sendable {
     var commits: [UInt32: CommitDetails] = [:]
     private(set) var commitsRead: [UInt32] = []
 
-    func commitDetails(index: UInt32) throws -> CommitDetails? {
+    /// The point named `key` now, as the core finds it.
+    private func point(_ key: String) throws -> HistoryPoint {
+        guard let point = points.first(where: { $0.key == key }) else {
+            throw ScryError.Refused(message: "This point is no longer in the history.")
+        }
+        return point
+    }
+
+    func commitDetails(key: String) throws -> CommitDetails? {
+        let index = try point(key).index
         commitsRead.append(index)
         return commits[index]
     }
 
-    func changes(index: UInt32, pin: HistoryPin?) throws -> ChangesSource {
-        asked.append((index, pin))
-        guard let point = points.first(where: { $0.index == index }) else {
-            throw ScryError.Refused(message: "This point is no longer in the history.")
-        }
+    func changes(key: String, pin: HistoryPin?) throws -> ChangesSource {
+        let point = try point(key)
+        asked.append((point.index, pin))
         // The pin itself has nothing to show.
-        let isPin = pin == .point(index: index) || (pin == .workingCopy && point.kind == .notCommitted)
+        let isPin = pin == .point(key: key) || (pin == .workingCopy && point.kind == .notCommitted)
         let source = FakeChanges(files: isPin ? [] : [FakeChanges.file(0, point.path, group: nil)])
         source.diffs[0] = FakeChanges.text(lines: 10, changesAt: [2])
         source.singleFile = true
@@ -75,9 +82,9 @@ final class FakeHistory: HistorySource, @unchecked Sendable {
         return source
     }
 
-    func pinnedCounts(index: UInt32, pin: HistoryPin) throws -> PointCounts {
+    func pinnedCounts(key: String, pin: HistoryPin) throws -> PointCounts {
         counted.append(pin)
-        return PointCounts(added: index, removed: 0, same: pin == .point(index: index))
+        return PointCounts(added: try point(key).index, removed: 0, same: pin == .point(key: key))
     }
 
     static func commit(
@@ -85,14 +92,14 @@ final class FakeHistory: HistorySource, @unchecked Sendable {
         path: String = "Sources/SyncEngine.swift", oldPath: String? = nil
     ) -> HistoryPoint {
         HistoryPoint(
-            index: index, kind: .commit, id: "id\(subject)", shortId: "id\(index)", subject: subject, author: author,
+            index: index, key: "id\(subject)", kind: .commit, id: "id\(subject)", shortId: "id\(index)", subject: subject, author: author,
             time: time, path: path, oldPath: oldPath, added: 2, removed: 1, head: head
         )
     }
 
     static func uncommitted(_ index: UInt32, staged: Bool = false) -> HistoryPoint {
         HistoryPoint(
-            index: index, kind: staged ? .staged : .notCommitted, id: "", shortId: "", subject: "", author: "",
+            index: index, key: staged ? "staged" : "not-committed", kind: staged ? .staged : .notCommitted, id: "", shortId: "", subject: "", author: "",
             time: 0, path: "Sources/SyncEngine.swift", oldPath: nil, added: 1, removed: 0, head: false
         )
     }
@@ -191,7 +198,7 @@ struct HistoryViewModelTests {
         // Its counts change while a commit is shown: a dot.
         await history.select(history.points[1])
         source.points[0] = HistoryPoint(
-            index: 0, kind: .notCommitted, id: "", shortId: "", subject: "", author: "", time: 0,
+            index: 0, key: "not-committed", kind: .notCommitted, id: "", shortId: "", subject: "", author: "", time: 0,
             path: "Sources/SyncEngine.swift", oldPath: nil, added: 4, removed: 0, head: false
         )
         await history.refresh()
@@ -349,6 +356,8 @@ struct HistoryViewModelTests {
         // A merge names its parents; an author who is not the user, by name.
         await history.older()
         #expect(history.commitFacts.map(\.title) == ["Author", "Date", "Commit", "Parents"])
+        // How each reads is said, not found from its title.
+        #expect(history.commitFacts.map(\.kind) == [.text, .long, .commit, .ids])
         #expect(history.commitFacts[0].value == "Sam Lee")
         #expect(history.commitFacts[3].value == "a  b")
 
@@ -387,10 +396,10 @@ struct HistoryViewModelTests {
         await history.select(history.points[3])
         await history.setMode(.againstPin)
         #expect(history.mode == .againstPin)
-        #expect(history.pin == .point(index: 1))
+        #expect(history.pin == .point(key: history.points[1].key))
         #expect(history.pinName == "HEAD")
         #expect(history.isPinned(history.points[1]))
-        #expect(source.asked.last?.pin == .point(index: 1))
+        #expect(source.asked.last?.pin == .point(key: history.points[1].key))
         #expect(history.modeSentence == "Each point shows everything between it and the pin, HEAD.")
         // The counts on the rows are against the pin; none on the pin.
         #expect(history.counts(history.points[3]).added == 3)
@@ -403,7 +412,7 @@ struct HistoryViewModelTests {
         #expect(source.asked.last?.pin == nil)
         #expect(history.counts(history.points[3]).added == 2)
         #expect(!history.isPinned(history.points[1]))
-        #expect(history.pin == .point(index: 1))
+        #expect(history.pin == .point(key: history.points[1].key))
     }
 
     /// The key pins the selected point, the working copy included but
@@ -426,7 +435,7 @@ struct HistoryViewModelTests {
         #expect(history.pin == .workingCopy)
         await history.select(history.points[3])
         await history.togglePinOnSelected()
-        #expect(history.pin == .point(index: 3))
+        #expect(history.pin == .point(key: history.points[3].key))
         #expect(history.pinName == "id3")
         await history.togglePinOnSelected()
         #expect(history.mode == .eachChange)
@@ -450,8 +459,29 @@ struct HistoryViewModelTests {
         ]
         await history.load()
         #expect(history.selected?.subject == "Start")
-        #expect(history.pin == .point(index: 2))
+        #expect(history.pin == .point(key: history.points[2].key))
         #expect(history.mode == .againstPin)
+    }
+
+    /// A commit lands while a point is being read: the core's list moved
+    /// under the window, and the point read is still the one asked, not
+    /// the one now at its place.
+    @Test func aPointIsReadByItsKeyNotItsPlace() async {
+        let source = sample()
+        let history = viewModel(source)
+        await history.load()
+        let rename = history.points[2]
+        // The core read its list again: every place moved by one.
+        source.points = [
+            FakeHistory.uncommitted(0),
+            FakeHistory.commit(1, "New", head: true),
+            FakeHistory.commit(2, "Retry", author: "Alex Martin"),
+            FakeHistory.commit(3, "Rename", oldPath: "Sources/SyncManager.swift"),
+            FakeHistory.commit(4, "Start", path: "Sources/SyncManager.swift"),
+        ]
+        await history.select(rename)
+        #expect(source.asked.last?.index == 3)
+        #expect(history.selected?.subject == "Rename")
     }
 
     /// A history that cannot be read says why; a file with no point has

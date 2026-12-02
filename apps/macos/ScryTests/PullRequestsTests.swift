@@ -479,7 +479,7 @@ struct PullRequestsTests {
     /// Submit Review… shows the comments not done, each with where it
     /// lands, all included; Post sends the verdict, the text and those
     /// left in, which then are threads and no longer drafts.
-    @Test func aReviewIsPostedWithTheCommentsLeftIn() async {
+    @Test func aReviewIsPostedWithTheCommentsLeftIn() async throws {
         let (viewModel, source) = await changes([])
         viewModel.pullForTests = reviewed()
         for (line, text) in [(2, "On the lines"), (4, "In the text"), (5, "Not this one"), (6, "Done")] {
@@ -494,7 +494,7 @@ struct PullRequestsTests {
         await viewModel.load()
 
         viewModel.startSubmit()
-        let submit = try! #require(viewModel.submit)
+        let submit = try #require(viewModel.submit)
         await submit.load()
         #expect(submit.drafts.map(\.comment.id) == ["c1", "c2", "c3"])
         #expect(submit.included == ["c1", "c2", "c3"])
@@ -524,11 +524,11 @@ struct PullRequestsTests {
 
     /// An approval may say nothing; a comment must. What GitHub refuses
     /// is said in the sheet, which stays with everything in it.
-    @Test func whatCannotBePostedStaysInTheSheet() async {
+    @Test func whatCannotBePostedStaysInTheSheet() async throws {
         let (viewModel, source) = await changes([])
         viewModel.pullForTests = reviewed()
         viewModel.startSubmit()
-        let submit = try! #require(viewModel.submit)
+        let submit = try #require(viewModel.submit)
         await submit.load()
 
         #expect(!submit.canPost)
@@ -548,13 +548,13 @@ struct PullRequestsTests {
 
     /// While a review is being posted, Cancel does nothing and no second
     /// sheet opens: the same drafts are not posted twice.
-    @Test func aReviewBeingPostedIsNotPostedTwice() async {
+    @Test func aReviewBeingPostedIsNotPostedTwice() async throws {
         let (viewModel, source) = await changes([])
         viewModel.pullForTests = reviewed()
         _ = try? source.addComment(index: 0, oldSide: false, first: 2, last: 2, text: "Once")
         await viewModel.load()
         viewModel.startSubmit()
-        let submit = try! #require(viewModel.submit)
+        let submit = try #require(viewModel.submit)
         await submit.load()
 
         let held = DispatchSemaphore(value: 0)
@@ -584,7 +584,7 @@ struct PullRequestsTests {
 
     /// GitHub refuses a whole review for one comment whose lines it
     /// does not find: the sheet then offers to put them all in the text.
-    @Test func aRefusedReviewCanGoWithItsCommentsInItsText() async {
+    @Test func aRefusedReviewCanGoWithItsCommentsInItsText() async throws {
         let (viewModel, source) = await changes([])
         viewModel.pullForTests = reviewed()
         for line in [2, 4] {
@@ -592,7 +592,7 @@ struct PullRequestsTests {
         }
         await viewModel.load()
         viewModel.startSubmit()
-        let submit = try! #require(viewModel.submit)
+        let submit = try #require(viewModel.submit)
         await submit.load()
         #expect(!submit.offersInText)
 
@@ -610,14 +610,14 @@ struct PullRequestsTests {
     }
 
     /// A refusal of a review with no comment on lines offers nothing.
-    @Test func aRefusedReviewWithNothingOnLinesOffersNothing() async {
+    @Test func aRefusedReviewWithNothingOnLinesOffersNothing() async throws {
         let (viewModel, source) = await changes([])
         viewModel.pullForTests = reviewed()
         _ = try? source.addComment(index: 0, oldSide: false, first: 2, last: 2, text: "x")
         source.inText = ["c1"]
         await viewModel.load()
         viewModel.startSubmit()
-        let submit = try! #require(viewModel.submit)
+        let submit = try #require(viewModel.submit)
         await submit.load()
         source.refusal = ScryError.Refused(message: "no network")
         await submit.post()
@@ -626,13 +626,13 @@ struct PullRequestsTests {
 
     /// A posted comment Scry could not remove from the drafts is said
     /// before the sheet closes: posted again, it would be there twice.
-    @Test func aPostedCommentLeftAmongTheDraftsIsSaid() async {
+    @Test func aPostedCommentLeftAmongTheDraftsIsSaid() async throws {
         let (viewModel, source) = await changes([])
         viewModel.pullForTests = reviewed()
         _ = try? source.addComment(index: 0, oldSide: false, first: 2, last: 2, text: "x")
         await viewModel.load()
         viewModel.startSubmit()
-        let submit = try! #require(viewModel.submit)
+        let submit = try #require(viewModel.submit)
         await submit.load()
         source.leftAfterReview = 1
 
@@ -859,4 +859,41 @@ struct PullRequestsTests {
         #expect(failure == "Pull request #9 was not found in acme/app.")
         #expect(root.changes == nil && root.openError == nil)
     }
+
+    /// ⌘↩ is Save in the composer and Post Reply in a thread: the two
+    /// are never open at once.
+    @Test func aCommentAndAReplyAreNeverWrittenAtOnce() async {
+        let (viewModel, _) = await changes([thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)])
+        viewModel.startReply(viewModel.reviewThreads[0])
+        #expect(viewModel.reply != nil)
+        viewModel.pressLine(row: row(viewModel, newLine: 2))
+        viewModel.releaseLine()
+        viewModel.commentSelection()
+        #expect(viewModel.composer == nil)
+
+        viewModel.cancelReply()
+        viewModel.commentSelection()
+        #expect(viewModel.composer != nil)
+        viewModel.startReply(viewModel.reviewThreads[0])
+        #expect(viewModel.reply == nil)
+    }
+
+    /// A noise file with a thread not resolved is not hidden: the
+    /// thread is to deal with.
+    @Test func aNoiseFileWithAnOpenThreadStaysInTheList() async {
+        let source = FakeChanges(files: [
+            FakeChanges.file(0, "Sources/Sync/SyncEngine.swift", group: nil),
+            FakeChanges.file(1, "Podfile.lock", group: nil, noise: (.lock, "lock file: known name")),
+        ])
+        source.grouped = false
+        source.keepsCommentsHere = true
+        source.threads = [thread("T1", "Podfile.lock", lines: 1...1)]
+        let viewModel = ChangesViewModel(source: source, defaults: .isolated)
+        viewModel.pollsExplanations = false
+        await viewModel.load()
+        viewModel.hidesNoise = true
+        #expect(viewModel.visibleFiles.map(\.path) == ["Sources/Sync/SyncEngine.swift", "Podfile.lock"])
+        #expect(viewModel.noiseReason(viewModel.files[1]) == "lock file · kept: it has a thread")
+    }
 }
+

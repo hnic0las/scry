@@ -41,8 +41,12 @@ pub enum HistoryPointKind {
 /// A point of the history, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HistoryPoint {
-    /// Its place in the list: what `point_changes` takes.
+    /// Its place in the list as read.
     pub index: u32,
+    /// What names it whatever the list holds: what `point_changes`,
+    /// `pinned_counts`, `commit_details` and a pin take. The list is
+    /// read again as the repository changes, and places move.
+    pub key: String,
     pub kind: HistoryPointKind,
     /// The commit's id; empty off a commit.
     pub id: String,
@@ -70,12 +74,12 @@ pub struct HistoryList {
 }
 
 /// The side held still in "Against a pin".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum HistoryPin {
     WorkingCopy,
-    /// A commit of the list, by its place.
+    /// A commit of the list, by its key.
     Point {
-        index: u32,
+        key: String,
     },
 }
 
@@ -237,15 +241,15 @@ impl FileHistory {
         Ok(history::count(&self.git, self.from.as_deref(), &followed)? as u32)
     }
 
-    /// The file at the point `index` of the list, as a change of one
+    /// The file at the point `key` of the list, as a change of one
     /// file: against the point before it, or with `pin` against the
     /// pinned side.
     pub fn point_changes(
         &self,
-        index: u32,
+        key: String,
         pin: Option<HistoryPin>,
     ) -> Result<Arc<ChangeSet>, ScryError> {
-        let (point, pinned, order) = self.asked(index, pin)?;
+        let (point, pinned, order) = self.asked(&key, pin)?;
         let sides = history::sides(
             &self.git,
             &self.root,
@@ -295,8 +299,8 @@ impl FileHistory {
 
     /// The commit of the point `index`, with its whole message and the
     /// files it changed; `None` for a point that is not a commit.
-    pub fn commit_details(&self, index: u32) -> Result<Option<CommitDetails>, ScryError> {
-        let (point, _, _) = self.asked(index, None)?;
+    pub fn commit_details(&self, key: String) -> Result<Option<CommitDetails>, ScryError> {
+        let (point, _, _) = self.asked(&key, None)?;
         if point.kind != PointKind::Commit {
             return Ok(None);
         }
@@ -324,8 +328,8 @@ impl FileHistory {
     }
 
     /// What differs between the point `index` and `pin`, for the list.
-    pub fn pinned_counts(&self, index: u32, pin: HistoryPin) -> Result<PointCounts, ScryError> {
-        let (point, pinned, order) = self.asked(index, Some(pin))?;
+    pub fn pinned_counts(&self, key: String, pin: HistoryPin) -> Result<PointCounts, ScryError> {
+        let (point, pinned, order) = self.asked(&key, Some(pin))?;
         let pin = pinned.as_ref().map(|pin| &pin.0);
         let file = history::point_file(&self.git, &self.root, &point, pin, order)?;
         Ok(match file {
@@ -386,32 +390,32 @@ impl FileHistory {
         }
     }
 
-    /// The point at `index`, the pin with the point it names, and where
-    /// the point stands relative to it.
+    /// The point named `key`, the pin with the point it names, and
+    /// where the point stands relative to it.
     fn asked(
         &self,
-        index: u32,
+        key: &str,
         pin: Option<HistoryPin>,
     ) -> Result<(Point, Option<Pinned>, Order), ScryError> {
         let gone = || ScryError::Refused {
             message: String::from("This point is no longer in the history."),
         };
         let loaded = self.lock();
-        let point = loaded
-            .points
-            .get(index as usize)
-            .cloned()
-            .ok_or_else(gone)?;
+        let find = |key: &str| {
+            loaded
+                .points
+                .iter()
+                .position(|point| point_key(point) == key)
+        };
+        let index = find(key).ok_or_else(gone)?;
+        let point = loaded.points[index].clone();
         let mut order = Order::Older;
         let pinned = match pin {
             None => None,
             Some(HistoryPin::WorkingCopy) => Some((self.working_copy(), None)),
-            Some(HistoryPin::Point { index: pinned }) => {
-                let at = loaded
-                    .points
-                    .get(pinned as usize)
-                    .cloned()
-                    .ok_or_else(gone)?;
+            Some(HistoryPin::Point { key: pinned }) => {
+                let pinned = find(&pinned).ok_or_else(gone)?;
+                let at = loaded.points[pinned].clone();
                 if index < pinned {
                     order = Order::Newer;
                 }
@@ -444,6 +448,7 @@ fn list(loaded: &Loaded) -> HistoryList {
             .enumerate()
             .map(|(index, point)| HistoryPoint {
                 index: index as u32,
+                key: point_key(point),
                 kind: match point.kind {
                     PointKind::NotCommitted => HistoryPointKind::NotCommitted,
                     PointKind::Staged => HistoryPointKind::Staged,
@@ -462,6 +467,16 @@ fn list(loaded: &Loaded) -> HistoryList {
             })
             .collect(),
         more: loaded.more,
+    }
+}
+
+/// What names a point in the list whatever its place: its commit, or
+/// what is not committed, or what is staged.
+fn point_key(point: &Point) -> String {
+    match point.kind {
+        PointKind::NotCommitted => String::from("not-committed"),
+        PointKind::Staged => String::from("staged"),
+        PointKind::Commit => point.id.clone(),
     }
 }
 
@@ -552,8 +567,11 @@ mod tests {
         let path = root.display().to_string();
         let history = FileHistory::open(path, String::from("a.txt"), None).unwrap();
         let list = history.start().unwrap();
-        assert_eq!(history.commit_details(0).unwrap(), None);
-        let commit = history.commit_details(1).unwrap().unwrap();
+        let key = |at: usize| list.points[at].key.clone();
+        assert_eq!(key(0), "not-committed");
+        assert_eq!(key(1), list.points[1].id);
+        assert_eq!(history.commit_details(key(0)).unwrap(), None);
+        let commit = history.commit_details(key(1)).unwrap().unwrap();
         assert_eq!(commit.id, list.points[1].id);
         assert_eq!(
             (commit.subject.as_str(), commit.body.as_str()),
@@ -574,10 +592,10 @@ mod tests {
                 (1, "b.txt", ChangeState::Added, Some(1)),
             ]
         );
-        let first = history.commit_details(2).unwrap().unwrap();
+        let first = history.commit_details(key(2)).unwrap().unwrap();
         assert!(first.parents.is_empty() && first.body.is_empty());
         assert_eq!(first.files.len(), 1);
-        assert!(history.commit_details(9).is_err());
+        assert!(history.commit_details(String::from("0000000")).is_err());
     }
 
     /// The window reads a history again when the repository changes: the
@@ -610,7 +628,9 @@ mod tests {
         assert_ne!(list.points.last().unwrap().id, oldest);
 
         // What is not committed is read again from the same change.
-        let changes = history.point_changes(0, None).unwrap();
+        let changes = history
+            .point_changes(String::from("not-committed"), None)
+            .unwrap();
         let before = changes.files().unwrap();
         assert_eq!(changes.files().unwrap(), before);
         fs::write(root.join("a.txt"), "edited again\n").unwrap();
@@ -618,7 +638,9 @@ mod tests {
         assert_ne!(after[0].content_id, before[0].content_id);
         git(root, &["add", "."]);
         // A commit against its parent has nothing to read again.
-        let commit = history.point_changes(1, None).unwrap();
+        let commit = history
+            .point_changes(list.points[1].key.clone(), None)
+            .unwrap();
         let committed = commit.files().unwrap();
         assert!(!committed[0].content_id.is_empty());
 
@@ -668,8 +690,9 @@ mod tests {
         assert_eq!(history.count().unwrap(), 2);
         assert_eq!(history.load_older().unwrap().points.len(), 3);
 
+        let key = |at: usize| list.points[at].key.clone();
         // Each change: the commit against its parent.
-        let changes = history.point_changes(1, None).unwrap();
+        let changes = history.point_changes(key(1), None).unwrap();
         let shown = changes.header();
         assert!(shown.single_file && !shown.has_history && !shown.live);
         assert!(shown.old_label.ends_with(" parent"));
@@ -685,27 +708,39 @@ mod tests {
             changes.file_diff(0, false).unwrap(),
             crate::FileDiffInfo::Text { .. }
         ));
-        let first = history.point_changes(2, None).unwrap().header();
+        let first = history.point_changes(key(2), None).unwrap().header();
         assert_eq!(first.old_label, "nothing: the first commit");
 
         // Against the newest commit, pinned: the older side first.
-        let pin = HistoryPin::Point { index: 1 };
-        let pinned = history.point_changes(2, Some(pin)).unwrap();
+        let pin = HistoryPin::Point { key: key(1) };
+        let pinned = history.point_changes(key(2), Some(pin.clone())).unwrap();
         assert!(pinned.header().new_label.starts_with("Pinned: "));
         assert_eq!(pinned.files().unwrap()[0].added, Some(1));
-        let newer = history.point_changes(0, Some(pin)).unwrap();
+        let newer = history.point_changes(key(0), Some(pin.clone())).unwrap();
         assert!(newer.header().old_label.starts_with("Pinned: "));
         assert_eq!(newer.header().new_label, "Working copy");
         // The pin itself has nothing to show.
-        let itself = history.point_changes(1, Some(pin)).unwrap();
+        let itself = history.point_changes(key(1), Some(pin.clone())).unwrap();
         assert!(itself.files().unwrap().is_empty());
-        assert!(history.pinned_counts(1, pin).unwrap().same);
-        let counts = history.pinned_counts(2, HistoryPin::WorkingCopy).unwrap();
+        assert!(history.pinned_counts(key(1), pin).unwrap().same);
+        let counts = history
+            .pinned_counts(key(2), HistoryPin::WorkingCopy)
+            .unwrap();
         assert_eq!(
             (counts.added, counts.removed, counts.same),
             (Some(2), Some(0), false)
         );
-        assert!(history.point_changes(9, None).is_err());
+        assert!(history.point_changes(String::from("9"), None).is_err());
+        // What is staged is no pin.
+        let staged = HistoryPin::Point {
+            key: String::from("staged"),
+        };
+        assert!(history.point_changes(key(1), Some(staged)).is_err());
+        // A pinned point that is gone is said so.
+        let gone = HistoryPin::Point {
+            key: String::from("0000000"),
+        };
+        assert!(history.pinned_counts(key(1), gone).is_err());
 
         // From a commit: no point for what is not committed.
         let from = FileHistory::open(
@@ -722,5 +757,34 @@ mod tests {
         assert!(commit.header().title.starts_with("Commit "));
         assert!(commit.header().history_from.is_some());
         assert_eq!(commit.files().unwrap().len(), 1);
+    }
+
+    /// A commit lands while a point is asked for: the point named is
+    /// the one shown, not the one now at its place (P2#5).
+    #[test]
+    fn a_point_is_the_same_after_the_list_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet", "--initial-branch=main"]);
+        for subject in ["Start", "Second"] {
+            fs::write(root.join("a.txt"), format!("{subject}\n")).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "--quiet", "-m", subject]);
+        }
+        let path = root.display().to_string();
+        let history = FileHistory::open(path, String::from("a.txt"), None).unwrap();
+        let list = history.start().unwrap();
+        let second = list.points[0].clone();
+        assert_eq!(second.subject, "Second");
+
+        fs::write(root.join("a.txt"), "Third\n").unwrap();
+        git(root, &["commit", "--quiet", "-am", "Third"]);
+        let again = history.refresh().unwrap();
+        assert_eq!(again.points[0].subject, "Third");
+
+        let details = history.commit_details(second.key.clone()).unwrap().unwrap();
+        assert_eq!(details.subject, "Second");
+        let changes = history.point_changes(second.key, None).unwrap();
+        assert!(changes.header().new_label.ends_with("Second"));
     }
 }
