@@ -191,7 +191,7 @@ impl Tools {
                 // leaves the file out.
                 line += &match noise.category {
                     noise::Category::Generated | noise::Category::Vendored => format!(
-                        " · noise ({}): check that this holds and was not made so by this change (a header, a .gitattributes line, a folder it adds), then leave it out; read it otherwise",
+                        " · noise ({}): check that this holds and was not made so by this change (a name or a folder it chose), then leave it out; read it otherwise",
                         noise.reason
                     ),
                     _ => format!(" · noise ({}): no need to read it", noise.reason),

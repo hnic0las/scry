@@ -1229,7 +1229,9 @@ impl ChangeSet {
     pub fn noise_matches(&self, pattern: String) -> Vec<String> {
         self.lock()
             .iter()
-            .filter(|listed| !listed.file.submodule && noise::matches(&pattern, &listed.file.path))
+            .filter(|listed| {
+                !noise::always_read(&listed.file) && noise::matches(&pattern, &listed.file.path)
+            })
             .map(|listed| listed.file.path.clone())
             .collect()
     }
@@ -1720,11 +1722,13 @@ mod tests {
         assert!(changes.noise_rules().is_empty());
 
         let proposals = changes.noise_proposals(String::from("NOTES.md"));
-        assert_eq!(proposals.first, "*.md");
+        assert_eq!(proposals.first, "/NOTES.md");
         assert_eq!(proposals.extension.as_deref(), Some(".md"));
-        assert_eq!(changes.noise_matches(proposals.first.clone()), ["NOTES.md"]);
+        let kind = proposals.kind.unwrap();
+        assert_eq!(kind, "*.md");
+        assert_eq!(changes.noise_matches(kind.clone()), ["NOTES.md"]);
 
-        changes.add_noise_rule(proposals.first).unwrap();
+        changes.add_noise_rule(kind).unwrap();
         let files = changes.files().unwrap();
         assert_eq!(
             noise(&files, "NOTES.md").map(|noise| noise.reason),

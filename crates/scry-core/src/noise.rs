@@ -6,10 +6,15 @@
 //! from its name, its place, git's attributes or its first lines. The
 //! user's rules are patterns kept per repository, in one file under the
 //! git folder, so nothing is written to the working folder.
+//!
+//! A change cannot hide its own files: attributes and headers are read
+//! on the old side, so a `.gitattributes` line or a "do not edit" header
+//! the change adds tells nothing yet, and `.gitattributes` itself is
+//! always to read, since what it says hides files of the next change.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -52,9 +57,15 @@ impl Noise {
 /// How much of a file is read to find a "generated" header.
 const HEAD: usize = 1_000;
 
-/// Above this many files left to read, headers are not looked for: the
-/// list must stay quick on a very large change.
+/// The most files whose header is looked for, the first of the list:
+/// it must stay quick on a very large change.
 const MAX_HEADS: usize = 1_500;
+
+/// Whether `file` is never noise, whatever names it: a submodule, a file
+/// left with conflicts, and `.gitattributes`.
+pub fn always_read(file: &ChangedFile) -> bool {
+    file.submodule || file.state == FileState::Conflicted || file.name == ".gitattributes"
+}
 
 /// What each of `files`, the files of `changed_files(comparison)`, is
 /// noise for; `None` for a file to read.
@@ -68,11 +79,11 @@ pub fn classify(
     files: &[ChangedFile],
     rules: &[String],
 ) -> Vec<Option<Noise>> {
-    let attributes = attributes(git, files);
+    let attributes = attributes(git, comparison, files);
     let mut found: Vec<Option<Noise>> = files
         .iter()
         .map(|file| {
-            if file.submodule || file.state == FileState::Conflicted {
+            if always_read(file) {
                 return None;
             }
             let (generated, vendored) = attributes
@@ -83,30 +94,27 @@ pub fn classify(
         })
         .collect();
 
-    // The files nothing named yet may say it themselves, in a header.
+    // The files nothing named yet may have said it themselves, in the
+    // header they had before the change.
     let unread: Vec<usize> = (0..files.len())
         .filter(|&at| {
             let file = &files[at];
-            found[at].is_none()
-                && !file.binary
-                && !file.submodule
-                && file.state != FileState::Conflicted
+            found[at].is_none() && !file.binary && !always_read(file) && file.old_id.is_some()
         })
+        .take(MAX_HEADS)
         .collect();
-    if unread.len() <= MAX_HEADS {
-        let heads = heads(git, root, comparison, files, &unread);
-        for (at, head) in unread.iter().zip(heads) {
-            if head.is_some_and(|head| says_generated(&head)) {
-                found[*at] = Some(Noise::new(
-                    Category::Generated,
-                    "generated: its header says so",
-                ));
-            }
+    let heads = heads(git, files, &unread);
+    for (at, head) in unread.iter().zip(heads) {
+        if head.is_some_and(|head| says_generated(&head)) {
+            found[*at] = Some(Noise::new(
+                Category::Generated,
+                "generated: its header says so",
+            ));
         }
     }
 
     let binary: Vec<usize> = (0..files.len())
-        .filter(|&at| found[at].is_none() && files[at].binary && !files[at].submodule)
+        .filter(|&at| found[at].is_none() && files[at].binary && !always_read(&files[at]))
         .collect();
     let sizes = sizes(git, root, comparison, files, &binary);
     for (at, (old, new)) in binary.iter().zip(sizes) {
@@ -120,7 +128,7 @@ pub fn classify(
     }
 
     for (at, file) in files.iter().enumerate() {
-        if found[at].is_some() || file.submodule || file.state == FileState::Conflicted {
+        if found[at].is_some() || always_read(file) {
             continue;
         }
         if let Some(rule) = rules.iter().find(|rule| matches(rule, &file.path)) {
@@ -190,9 +198,6 @@ fn generated_name(name: &str) -> Option<&'static str> {
         (".generated.swift", "known name"),
         (".Designer.cs", "known name"),
     ];
-    if name == "project.pbxproj" {
-        return Some("Xcode project file");
-    }
     ENDS.iter()
         .find(|(end, _)| name.ends_with(end))
         .map(|(_, kind)| *kind)
@@ -200,21 +205,27 @@ fn generated_name(name: &str) -> Option<&'static str> {
 
 /// The folder of other people's code `directory` is under, with its
 /// trailing slash.
+///
+/// `vendor` counts at the repository's root only, and `Pods` and
+/// `Carthage` as their tools write them: deeper or in another case these
+/// are names of the project's own (`app/models/vendor/`, `deploy/pods/`).
 fn vendor_folder(directory: &str) -> Option<String> {
-    const FOLDERS: [&str; 7] = [
-        "vendor",
+    const ANYWHERE: [&str; 4] = [
         "node_modules",
-        "pods",
-        "carthage",
         "third_party",
         "third-party",
         "bower_components",
     ];
+    const AS_WRITTEN: [&str; 2] = ["Pods", "Carthage"];
     let mut end = 0;
-    for part in directory.split_inclusive('/') {
+    for (depth, part) in directory.split_inclusive('/').enumerate() {
         end += part.len();
-        let name = part.trim_end_matches('/').to_lowercase();
-        if FOLDERS.contains(&name.as_str()) {
+        let name = part.trim_end_matches('/');
+        let lower = name.to_lowercase();
+        if ANYWHERE.contains(&lower.as_str())
+            || AS_WRITTEN.contains(&name)
+            || (depth == 0 && lower == "vendor")
+        {
             return Some(directory[..end].to_string());
         }
     }
@@ -223,13 +234,6 @@ fn vendor_folder(directory: &str) -> Option<String> {
 
 /// "test data: JSON under Tests/data/" for a data file among tests.
 fn test_data(file: &ChangedFile) -> Option<String> {
-    // Files that set tests up, not what they read.
-    const SETTINGS: [&str; 4] = [
-        "package.json",
-        "tsconfig.json",
-        "jest.config.json",
-        "pubspec.yaml",
-    ];
     let extension = file
         .name
         .rsplit_once('.')
@@ -246,13 +250,10 @@ fn test_data(file: &ChangedFile) -> Option<String> {
         Some("golden") => "golden file",
         _ => return None,
     };
-    if SETTINGS.contains(&file.name.as_str()) {
-        return None;
-    }
-    // Text and YAML among tests are often what builds or sets them up
-    // (CMakeLists.txt, requirements.txt, application.yml, a compose
-    // file): they are data only in a folder made for data.
-    let data_only = matches!(kind, "text" | "YAML");
+    // A file among tests is often what builds or sets them up (pom.xml,
+    // tsconfig.spec.json, CMakeLists.txt, a compose file): it is data
+    // only in a folder made for data, unless its kind is only ever data.
+    let data_only = !matches!(kind, "HAR" | "snapshot" | "golden file");
     let folder = test_folder(&file.directory, data_only)?;
     Some(format!("test data: {kind} under {folder}"))
 }
@@ -298,8 +299,12 @@ fn test_folder(directory: &str, data_only: bool) -> Option<String> {
 fn unchanged(file: &ChangedFile) -> Option<String> {
     let same = match (&file.old_id, &file.new_id) {
         (Some(old), Some(new)) => old == new,
-        // The new side is on disk, not hashed: the counts tell.
-        _ => !file.binary && file.added == Some(0) && file.removed == Some(0),
+        // The new side is on disk, not hashed: the counts tell. Not for
+        // a file staged then put back by hand: the index still holds a
+        // change the next commit would take.
+        _ => {
+            !file.partly_staged && !file.binary && file.added == Some(0) && file.removed == Some(0)
+        }
     };
     if !same {
         return None;
@@ -357,8 +362,14 @@ fn size(bytes: u64) -> String {
 
 /// For each path git's attributes mark: whether it is generated, and
 /// vendored (`linguist-generated`, `linguist-vendored`, as GitHub reads
-/// them). The attributes are those of the working folder.
-fn attributes<'a>(git: &dyn Git, files: &'a [ChangedFile]) -> BTreeMap<&'a str, (bool, bool)> {
+/// them). The attributes are those of the old side of `comparison`: what
+/// the change adds to `.gitattributes` does not count, nor what the
+/// working folder holds when another branch is read.
+fn attributes<'a>(
+    git: &dyn Git,
+    comparison: &Comparison,
+    files: &'a [ChangedFile],
+) -> BTreeMap<&'a str, (bool, bool)> {
     let mut marked = BTreeMap::new();
     if files.is_empty() {
         return marked;
@@ -368,17 +379,27 @@ fn attributes<'a>(git: &dyn Git, files: &'a [ChangedFile]) -> BTreeMap<&'a str, 
         input.extend_from_slice(file.path.as_bytes());
         input.push(0);
     }
-    let Ok(output) = git.run_with_input(
-        &[
-            "check-attr",
-            "-z",
-            "--stdin",
-            "linguist-generated",
-            "linguist-vendored",
-        ],
-        &input,
-    ) else {
-        return marked;
+    const ASKED: [&str; 2] = ["linguist-generated", "linguist-vendored"];
+    let old = match comparison {
+        Comparison::Unstaged => None,
+        Comparison::WorkingCopy { base } | Comparison::Staged { base } => Some(base.as_str()),
+        Comparison::Commits { old, .. } => Some(old.as_str()),
+    };
+    let mut arguments = vec!["check-attr"];
+    match old {
+        Some(old) => arguments.extend(["--source", old]),
+        None => arguments.push("--cached"),
+    }
+    arguments.extend(["-z", "--stdin"]);
+    arguments.extend(ASKED);
+    let output = match (git.run_with_input(&arguments, &input), old) {
+        (Ok(output), _) => output,
+        // A git before 2.40 has no `--source`.
+        (Err(_), Some(old)) => match attributes_through_an_index(git, old, files, &ASKED) {
+            Some(output) => output,
+            None => return marked,
+        },
+        (Err(_), None) => return marked,
     };
     let by_path: BTreeMap<&str, &str> = files
         .iter()
@@ -405,6 +426,48 @@ fn attributes<'a>(git: &dyn Git, files: &'a [ChangedFile]) -> BTreeMap<&'a str, 
     marked
 }
 
+/// What `check-attr -z` says of `files` with the attributes of the tree
+/// `old`, for a git that cannot be told where to read them: the tree is
+/// read into an index of its own, in a temporary file, and the
+/// attributes are those of that index. `None` when git fails.
+fn attributes_through_an_index(
+    git: &dyn Git,
+    old: &str,
+    files: &[ChangedFile],
+    asked: &[&str],
+) -> Option<String> {
+    /// Paths go as arguments: few enough at a time for any system.
+    const AT_ONCE: usize = 200;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let index = std::env::temp_dir().join(format!(
+        "scry-attributes-{}-{nanos}.index",
+        std::process::id()
+    ));
+    let index_text = index.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index_text.as_str())];
+    let run = |arguments: &[&str]| {
+        let output = git.output_with_env(arguments, &env).ok()?;
+        (output.status == Some(0)).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let read = || {
+        run(&["read-tree", old])?;
+        let mut all = String::new();
+        for some in files.chunks(AT_ONCE) {
+            let mut arguments = vec!["check-attr", "--cached", "-z"];
+            arguments.extend(asked);
+            arguments.push("--");
+            arguments.extend(some.iter().map(|file| file.path.as_str()));
+            all += &run(&arguments)?;
+        }
+        Some(all)
+    };
+    let all = read();
+    let _ = fs::remove_file(&index);
+    all
+}
+
 /// Whether the new side of `comparison` is the file on disk.
 fn on_disk(comparison: &Comparison) -> bool {
     matches!(
@@ -413,29 +476,16 @@ fn on_disk(comparison: &Comparison) -> bool {
     )
 }
 
-/// The first bytes of the files at `at`: of their new side, or of the
-/// old one for a deleted file. `None` for a file that could not be read.
-fn heads(
-    git: &dyn Git,
-    root: &Path,
-    comparison: &Comparison,
-    files: &[ChangedFile],
-    at: &[usize],
-) -> Vec<Option<Vec<u8>>> {
+/// The first bytes of the files at `at`, on their old side. `None` for a
+/// file that is not there, or could not be read.
+fn heads(git: &dyn Git, files: &[ChangedFile], at: &[usize]) -> Vec<Option<Vec<u8>>> {
     let mut heads: Vec<Option<Vec<u8>>> = vec![None; at.len()];
     // What git holds is read in one run, by id.
     let mut asked: Vec<(usize, &str)> = Vec::new();
     for (place, &index) in at.iter().enumerate() {
-        let file = &files[index];
-        if file.state != FileState::Deleted && on_disk(comparison) {
-            heads[place] = disk_head(&root.join(&file.path));
+        let Some(id) = files[index].old_id.as_deref() else {
             continue;
-        }
-        let id = match file.state {
-            FileState::Deleted => file.old_id.as_deref(),
-            _ => file.new_id.as_deref(),
         };
-        let Some(id) = id else { continue };
         // A blob read once is not read again: the list is made again at
         // each refresh, and git hands whole blobs over.
         match read_heads().get(id) {
@@ -454,7 +504,11 @@ fn heads(
     let bytes = output.stdout;
     let mut from = 0;
     for (place, id) in asked {
-        let Some(line_end) = bytes[from..].iter().position(|byte| *byte == b'\n') else {
+        // Output cut short ends the reading.
+        let Some(line_end) = bytes
+            .get(from..)
+            .and_then(|rest| rest.iter().position(|byte| *byte == b'\n'))
+        else {
             break;
         };
         let line = String::from_utf8_lossy(&bytes[from..from + line_end]).into_owned();
@@ -493,20 +547,6 @@ fn read_heads() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<u8>>> {
     static READ: std::sync::Mutex<BTreeMap<String, Vec<u8>>> =
         std::sync::Mutex::new(BTreeMap::new());
     READ.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn disk_head(path: &Path) -> Option<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let mut head = Vec::with_capacity(HEAD);
-    fs::File::open(path)
-        .ok()?
-        .take(HEAD as u64)
-        .read_to_end(&mut head)
-        .ok()?;
-    Some(head)
 }
 
 /// The sizes in bytes of the two sides of the files at `at`; `None` for a
@@ -665,12 +705,10 @@ impl Proposals {
         }
     }
 
-    /// The pattern proposed first: the kind of file, or the file alone.
+    /// The pattern proposed first: the file alone, the narrowest. A
+    /// whole kind of file (`*.swift`) is for the user to choose.
     pub fn first(&self) -> &str {
-        match &self.kind {
-            Some((pattern, _)) => pattern,
-            None => &self.file,
-        }
+        &self.file
     }
 }
 
@@ -780,11 +818,6 @@ mod tests {
             ),
             ("web/yarn.lock", Category::Lock, "lock file: known name"),
             (
-                "App.xcodeproj/project.pbxproj",
-                Category::Generated,
-                "generated: Xcode project file",
-            ),
-            (
                 "dist/app.min.js",
                 Category::Generated,
                 "generated: minified",
@@ -804,12 +837,55 @@ mod tests {
                 Category::Vendored,
                 "vendored: under web/node_modules/",
             ),
+            (
+                "ios/Pods/Yams/Parser.swift",
+                Category::Vendored,
+                "vendored: under ios/Pods/",
+            ),
+            (
+                "Carthage/Checkouts/Yams/Parser.swift",
+                Category::Vendored,
+                "vendored: under Carthage/",
+            ),
+            (
+                "tools/Third_Party/zlib/inflate.c",
+                Category::Vendored,
+                "vendored: under tools/Third_Party/",
+            ),
         ];
         for (path, category, reason) in expected {
             assert_eq!(named(path), Some((category, reason.to_string())), "{path}");
         }
-        assert_eq!(named("src/vendor.rs"), None);
-        assert_eq!(named("Sources/Sync/Queue.swift"), None);
+        for path in [
+            "src/vendor.rs",
+            "Sources/Sync/Queue.swift",
+            // The project's own code and settings, under a name that is
+            // elsewhere other people's code.
+            "deploy/pods/api.yaml",
+            "app/models/vendor/payout.rb",
+            "services/api/vendor/lib.go",
+            "carthage/notes.md",
+            // Build settings, script phases and the files of each target.
+            "App.xcodeproj/project.pbxproj",
+        ] {
+            assert_eq!(named(path), None, "{path}");
+        }
+    }
+
+    /// `.gitattributes` is never noise: not for its place, not for a
+    /// move, not for a rule of the user's.
+    #[test]
+    fn gitattributes_is_always_to_read() {
+        let mut moved = file("vendor/.gitattributes");
+        assert!(always_read(&moved));
+        assert!(!always_read(&file("vendor/gitattributes.md")));
+        moved.submodule = true;
+        moved.name = String::from("Yams");
+        assert!(always_read(&moved));
+        let mut conflicted = file("src/queue.rs");
+        assert!(!always_read(&conflicted));
+        conflicted.state = FileState::Conflicted;
+        assert!(always_read(&conflicted));
     }
 
     /// Data files among tests are test data; code among tests, data
@@ -817,7 +893,17 @@ mod tests {
     #[test]
     fn data_files_among_tests_are_test_data() {
         let expected = [
-            ("Tests/data/case1.json", "test data: JSON under Tests/"),
+            ("Tests/data/case1.json", "test data: JSON under Tests/data/"),
+            (
+                "tests/fixtures/app/package.json",
+                "test data: JSON under tests/fixtures/",
+            ),
+            (
+                "spec/testdata/feed.xml",
+                "test data: XML under spec/testdata/",
+            ),
+            ("tests/api/login.har", "test data: HAR under tests/"),
+            ("AppTests/Home.ambr", "test data: snapshot under AppTests/"),
             (
                 "web/src/__snapshots__/App.test.tsx.snap",
                 "test data: snapshot under web/src/__snapshots__/",
@@ -844,6 +930,12 @@ mod tests {
             "config/settings.json",
             "tests/package.json",
             "latest/data.json",
+            "data/names.csv",
+            "tests/pom.xml",
+            "src/androidTest/AndroidManifest.xml",
+            "tests/tsconfig.spec.json",
+            "tests/cases.csv",
+            "src/api/login.har",
             // What builds tests or sets them up, not what they read.
             "tests/CMakeLists.txt",
             "tests/requirements.txt",
@@ -886,6 +978,164 @@ mod tests {
                 String::from("mode changed, same content")
             ))
         );
+
+        // On disk nothing is hashed: the counts tell.
+        mode.new_id = None;
+        mode.added = Some(0);
+        mode.removed = Some(0);
+        assert!(by_name(&mode, false, false).is_some());
+        mode.removed = Some(1);
+        assert_eq!(by_name(&mode, false, false), None);
+        mode.removed = Some(0);
+        mode.added = Some(1);
+        assert_eq!(by_name(&mode, false, false), None);
+        mode.added = Some(0);
+        mode.binary = true;
+        assert_eq!(by_name(&mode, false, false), None);
+        // Staged, then put back by hand: the index holds a change.
+        mode.binary = false;
+        mode.partly_staged = true;
+        assert_eq!(by_name(&mode, false, false), None);
+    }
+
+    /// A git that only hands blobs over: each id's content is the id
+    /// after a header, for the ids in `generated`. `cut` drops that many
+    /// bytes from the end of what git writes.
+    struct Blobs {
+        generated: Vec<String>,
+        cut: usize,
+    }
+
+    impl Git for Blobs {
+        fn output(&self, _: &[&str]) -> Result<crate::git::GitOutput, crate::git::GitError> {
+            unreachable!("nothing is asked without input")
+        }
+
+        fn output_with_input(
+            &self,
+            args: &[&str],
+            input: &[u8],
+        ) -> Result<crate::git::GitOutput, crate::git::GitError> {
+            let mut stdout = Vec::new();
+            if args == ["cat-file", "--batch"] {
+                for id in String::from_utf8_lossy(input).lines() {
+                    let content = if self.generated.iter().any(|known| known == id) {
+                        format!("// DO NOT EDIT\n{id}")
+                    } else {
+                        format!("// By hand\n{id}")
+                    };
+                    stdout.extend(format!("{id} blob {}\n{content}\n", content.len()).bytes());
+                }
+                stdout.truncate(stdout.len() - self.cut);
+            }
+            Ok(crate::git::GitOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn output_with_env(
+            &self,
+            _: &[&str],
+            _: &[(&str, &str)],
+        ) -> Result<crate::git::GitOutput, crate::git::GitError> {
+            unreachable!("no environment is set")
+        }
+    }
+
+    fn with_old_id(path: &str, id: &str) -> ChangedFile {
+        ChangedFile {
+            old_id: Some(id.to_string()),
+            ..file(path)
+        }
+    }
+
+    fn classified(git: &Blobs, files: &[ChangedFile]) -> Vec<Option<String>> {
+        let comparison = Comparison::Commits {
+            old: String::from("main"),
+            new: String::from("feature"),
+        };
+        classify(git, Path::new("/nowhere"), &comparison, files, &[])
+            .into_iter()
+            .map(|noise| noise.map(|noise| noise.reason))
+            .collect()
+    }
+
+    /// The header read is the one the file had before the change: a
+    /// file the change adds has none, whatever it says of itself.
+    #[test]
+    fn the_header_is_read_on_the_old_side() {
+        let git = Blobs {
+            generated: vec![String::from("old-side-1"), String::from("old-side-3")],
+            cut: 0,
+        };
+        let mut added = with_old_id("src/added.rs", "old-side-3");
+        added.state = FileState::Added;
+        added.old_id = None;
+        let mut attributes = with_old_id("api/.gitattributes", "old-side-1");
+        attributes.name = String::from(".gitattributes");
+        let files = [
+            with_old_id("api/user.go", "old-side-1"),
+            with_old_id("src/queue.rs", "old-side-2"),
+            added,
+            attributes,
+        ];
+        assert_eq!(
+            classified(&git, &files),
+            [
+                Some(String::from("generated: its header says so")),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    /// Output cut short by git stops the reading: what was read counts,
+    /// the rest is to read.
+    #[test]
+    fn output_cut_short_leaves_the_rest_to_read() {
+        let ids = ["cut-short-1", "cut-short-2", "cut-short-3"];
+        let files: Vec<ChangedFile> = ids
+            .iter()
+            .map(|id| with_old_id(&format!("src/{id}.rs"), id))
+            .collect();
+        let generated: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let whole = "cut-short-3 blob 26\n// DO NOT EDIT\ncut-short-3\n".len();
+        // The last line feed missing, the last blob, then its header too.
+        for (cut, read) in [(1, 3), (2, 2), (whole, 2), (whole + 1, 2), (whole + 2, 1)] {
+            let git = Blobs {
+                generated: generated.clone(),
+                cut,
+            };
+            let found = classified(&git, &files);
+            assert_eq!(
+                found.iter().filter(|noise| noise.is_some()).count(),
+                read,
+                "{cut} bytes short"
+            );
+            read_heads().retain(|id, _| !id.starts_with("cut-short"));
+        }
+    }
+
+    /// On a very large change the first files' headers are read, not
+    /// all of them.
+    #[test]
+    fn only_the_first_headers_are_read() {
+        let count = MAX_HEADS + 2;
+        let ids: Vec<String> = (0..count).map(|at| format!("many-{at}")).collect();
+        let files: Vec<ChangedFile> = ids
+            .iter()
+            .map(|id| with_old_id(&format!("src/{id}.rs"), id))
+            .collect();
+        let git = Blobs {
+            generated: ids,
+            cut: 0,
+        };
+        let found = classified(&git, &files);
+        assert!(found[..MAX_HEADS].iter().all(|noise| noise.is_some()));
+        assert_eq!(found[MAX_HEADS..], [None, None]);
     }
 
     #[test]
@@ -940,14 +1190,15 @@ mod tests {
     }
 
     #[test]
-    fn a_file_proposes_its_kind_first() {
+    fn a_file_proposes_itself_first() {
         let root = Proposals::of("CHANGELOG.md");
-        assert_eq!(root.first(), "*.md");
+        assert_eq!(root.first(), "/CHANGELOG.md");
         assert_eq!(root.file, "/CHANGELOG.md");
         assert_eq!(root.folder, None);
         assert_eq!(root.kind, Some((String::from("*.md"), String::from(".md"))));
 
         let nested = Proposals::of("Tests/data/case1.json");
+        assert_eq!(nested.first(), "Tests/data/case1.json");
         assert_eq!(nested.file, "Tests/data/case1.json");
         assert_eq!(nested.folder.as_deref(), Some("/Tests/data/"));
         assert!(matches(

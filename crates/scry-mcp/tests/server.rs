@@ -1515,7 +1515,11 @@ fn a_review_asked_in_scry_is_read_and_answered() {
     let repo = Repo::new();
     repo.commit(&[("Sources/a.swift", BASE), ("gone.txt", "old\nlines\n")]);
     repo.ok(&["switch", "--quiet", "-c", "feature"]);
-    repo.commit(&[("Sources/a.swift", THEIRS), ("Package.resolved", "{}\n")]);
+    repo.commit(&[
+        ("Sources/a.swift", THEIRS),
+        ("Package.resolved", "{}\n"),
+        ("node_modules/pad/index.js", "pad()\n"),
+    ]);
     repo.ok(&["rm", "--quiet", "gone.txt"]);
     repo.ok(&[
         "commit",
@@ -1563,11 +1567,18 @@ fn a_review_asked_in_scry_is_read_and_answered() {
         "{shown}"
     );
     assert!(shown.contains(" Ann: Drop gone\n"), "{shown}");
-    assert!(shown.contains("\n3 files changed:\n"), "{shown}");
+    assert!(shown.contains("\n4 files changed:\n"), "{shown}");
     assert!(shown.contains("  Sources/a.swift (modified, +"), "{shown}");
     assert!(shown.contains("  gone.txt (deleted, +0 -2)\n"), "{shown}");
     assert!(
-        shown.contains("  Package.resolved (added, +1 -0) · noise (lock file"),
+        shown.contains("  Package.resolved (added, +1 -0) · noise (lock file: known name): no need to read it\n"),
+        "{shown}"
+    );
+    // Noise the branch could have made itself is for the agent to check.
+    assert!(
+        shown.contains(
+            "  node_modules/pad/index.js (added, +1 -0) · noise (vendored: under node_modules/): check that this holds and was not made so by this change (a name or a folder it chose), then leave it out; read it otherwise\n"
+        ),
         "{shown}"
     );
 

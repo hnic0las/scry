@@ -943,9 +943,10 @@ final class ChangesViewModel {
         return "\(kind) · kept: it has a \(comment ? "comment" : "finding")"
     }
 
-    /// "Hide files like this one": only where rules can be kept.
+    /// "Hide files like this one": only where rules can be kept, and
+    /// not for `.gitattributes`, which no rule hides.
     func canHide(like file: ChangesFile) -> Bool {
-        keepsNoiseRules && !file.submodule && file.noise?.category != .rule
+        keepsNoiseRules && !file.submodule && file.name != ".gitattributes" && file.noise?.category != .rule
     }
 
     func hide(like file: ChangesFile) {

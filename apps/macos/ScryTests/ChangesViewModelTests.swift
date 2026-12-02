@@ -347,9 +347,9 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         let name = URL(fileURLWithPath: path).lastPathComponent
         let end = name.contains(".") ? "." + (name.split(separator: ".").last.map(String.init) ?? "") : nil
         let folder = path.contains("/") ? "/" + path.dropLast(name.count) : nil
+        let file = path.contains("/") ? path : "/" + path
         return NoiseProposals(
-            first: end.map { "*" + $0 } ?? "/" + path, file: path.contains("/") ? path : "/" + path,
-            folder: folder, kind: end.map { "*" + $0 }, extension: end
+            first: file, file: file, folder: folder, kind: end.map { "*" + $0 }, extension: end
         )
     }
 

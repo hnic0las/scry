@@ -110,7 +110,23 @@ struct NoiseFilterTests {
         #expect(!inReview.hidesNoise)
     }
 
-    /// "Hide files like this one" proposes the kind of file, says what
+    /// No rule hides `.gitattributes`: none is offered for it.
+    @Test func gitattributesOffersNoRule() async {
+        let source = FakeChanges(files: [
+            FakeChanges.file(0, "docs/.gitattributes", group: nil),
+            FakeChanges.file(1, "docs/gitattributes.md", group: nil)
+        ])
+        source.grouped = false
+        source.keepsRules = true
+        let viewModel = ChangesViewModel(source: source, defaults: .isolated)
+        await viewModel.load()
+        #expect(!viewModel.canHide(like: viewModel.files[0]))
+        #expect(viewModel.canHide(like: viewModel.files[1]))
+        viewModel.hide(like: viewModel.files[0])
+        #expect(viewModel.ruleDraft == nil)
+    }
+
+    /// "Hide files like this one" proposes the file alone, says what
     /// the pattern names, keeps the rule and turns the switch on.
     @Test func hidingFilesLikeOneWritesARule() async {
         let source = sample()
@@ -120,7 +136,7 @@ struct NoiseFilterTests {
         #expect(viewModel.canHide(like: changelog))
 
         viewModel.hide(like: changelog)
-        #expect(viewModel.ruleDraft?.pattern == "*.md")
+        #expect(viewModel.ruleDraft?.pattern == "/CHANGELOG.md")
         #expect(viewModel.ruleMatchesText == "Matches 1 file in this change: CHANGELOG.md.")
         #expect(viewModel.ruleConfirmTitle == "Hide 1 File")
 
