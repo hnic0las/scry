@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::diff::{LineKind, TextDiff, UnifiedLine, fnv};
 use crate::file_blame::Target;
 use crate::records::{decoded, encoded};
-use crate::session::write_atomically;
+use crate::store;
 
 /// The most lines one ask is about: more is a file to read, not lines to
 /// explain.
@@ -264,17 +264,22 @@ impl LineStore {
 
     /// Keeps `ask`, in place of the explanations `replaces` names.
     pub fn ask(&self, path: &str, ask: LineAsk, replaces: &[String]) -> io::Result<()> {
-        let mut asks = self.asks(path);
-        for id in replaces {
-            asks.remove(id);
-        }
-        asks.insert(ask.id.clone(), ask);
-        self.write(&self.file("asks", path), &asks)?;
-        let mut answers = self.answers(path);
-        let before = answers.len();
-        answers.retain(|id, _| !replaces.contains(id));
-        if answers.len() != before {
-            self.write(&self.file("answers", path), &answers)?;
+        store::update(
+            &self.file("asks", path),
+            |asks: &mut BTreeMap<String, LineAsk>| {
+                for id in replaces {
+                    asks.remove(id);
+                }
+                asks.insert(ask.id.clone(), ask);
+            },
+        )?;
+        if self.answers(path).keys().any(|id| replaces.contains(id)) {
+            store::update(
+                &self.file("answers", path),
+                |answers: &mut BTreeMap<String, LineAnswer>| {
+                    answers.retain(|id, _| !replaces.contains(id));
+                },
+            )?;
         }
         Ok(())
     }
@@ -282,38 +287,56 @@ impl LineStore {
     /// Takes back the waiting ask `id`: its last answer stays; with none,
     /// the ask is gone.
     pub fn cancel(&self, path: &str, id: &str) -> io::Result<()> {
-        let mut asks = self.asks(path);
-        let Some(ask) = asks.get_mut(id) else {
+        if !self.asks(path).contains_key(id) {
             return Ok(());
-        };
-        match self.answers(path).get(id) {
-            Some(answer) if answer.at >= ask.at => return Ok(()),
-            Some(answer) => ask.at = answer.at,
-            None => {
-                asks.remove(id);
-            }
         }
-        self.write(&self.file("asks", path), &asks)
+        let answer = self.answers(path).remove(id);
+        store::update(
+            &self.file("asks", path),
+            |asks: &mut BTreeMap<String, LineAsk>| {
+                let Some(ask) = asks.get_mut(id) else {
+                    return;
+                };
+                match answer {
+                    Some(answer) if answer.at >= ask.at => {}
+                    Some(answer) => ask.at = answer.at,
+                    None => {
+                        asks.remove(id);
+                    }
+                }
+            },
+        )
     }
 
     /// Removes the explanation `id` and its ask.
     pub fn forget(&self, path: &str, id: &str) -> io::Result<()> {
-        let mut asks = self.asks(path);
-        if asks.remove(id).is_some() {
-            self.write(&self.file("asks", path), &asks)?;
+        if self.asks(path).contains_key(id) {
+            store::update(
+                &self.file("asks", path),
+                |asks: &mut BTreeMap<String, LineAsk>| {
+                    asks.remove(id);
+                },
+            )?;
         }
-        let mut answers = self.answers(path);
-        if answers.remove(id).is_some() {
-            self.write(&self.file("answers", path), &answers)?;
+        if self.answers(path).contains_key(id) {
+            store::update(
+                &self.file("answers", path),
+                |answers: &mut BTreeMap<String, LineAnswer>| {
+                    answers.remove(id);
+                },
+            )?;
         }
         Ok(())
     }
 
     /// Keeps the agent's answer, replacing an earlier one.
     pub fn answer(&self, path: &str, answer: LineAnswer) -> io::Result<()> {
-        let mut answers = self.answers(path);
-        answers.insert(answer.id.clone(), answer);
-        self.write(&self.file("answers", path), &answers)
+        store::update(
+            &self.file("answers", path),
+            |answers: &mut BTreeMap<String, LineAnswer>| {
+                answers.insert(answer.id.clone(), answer);
+            },
+        )
     }
 
     /// Every ask still waiting for its answer, with its file, oldest
@@ -372,12 +395,6 @@ impl LineStore {
 
     fn file(&self, kind: &str, path: &str) -> PathBuf {
         self.folder.join(format!("{kind}-{}.json", encoded(path)))
-    }
-
-    fn write<T: Serialize>(&self, file: &Path, value: &T) -> io::Result<()> {
-        fs::create_dir_all(&self.folder)?;
-        let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-        write_atomically(file, &text)
     }
 }
 
@@ -590,6 +607,22 @@ diff --git a/f.txt b/f.txt
         store.ask("f.txt", ask, &[]).unwrap();
         store.cancel("f.txt", &id).unwrap();
         assert!(store.asks("f.txt").is_empty());
+    }
+
+    /// An ask already answered is not changed by Cancel: nothing waits.
+    #[test]
+    fn an_answered_ask_is_left_as_it_is_when_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LineStore::new(dir.path());
+        let (ask, _) = ask_on(1, 1, &[], 10);
+        let id = ask.id.clone();
+        store.ask("f.txt", ask, &[]).unwrap();
+        store.answer("f.txt", answer(&id, 20)).unwrap();
+        store.cancel("f.txt", &id).unwrap();
+        assert_eq!(store.asks("f.txt")[&id].at, 10);
+        // Nothing asked: nothing to take back.
+        store.cancel("f.txt", "nothing").unwrap();
+        assert_eq!(store.asks("f.txt").len(), 1);
     }
 
     #[test]

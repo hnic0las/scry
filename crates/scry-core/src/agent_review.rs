@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::comments::Side;
 use crate::diff::{LineKind, TextDiff, fnv};
 use crate::records::{decoded, encoded};
-use crate::session::write_atomically;
+use crate::store;
 
 /// The most findings one review proposes: more is not read.
 pub const MAX_FINDINGS: usize = 40;
@@ -170,13 +170,18 @@ pub struct ReviewAnswer {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
-    /// In reading order: file, then line.
-    #[serde(default)]
+    /// In reading order: file, then line. One Scry does not understand
+    /// is left out, and no other.
+    #[serde(default, deserialize_with = "store::each")]
     pub findings: Vec<Finding>,
     /// The findings of earlier answers the user had neither kept nor
     /// dismissed when this one came: a new answer does not take them
     /// away. Filled by [`ReviewStore::give`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "store::each"
+    )]
     pub earlier: Vec<Finding>,
 }
 
@@ -200,7 +205,11 @@ pub struct Asked {
     /// What the dismissed findings said, for those the answer held when
     /// they were dismissed: the next review is told to leave them out,
     /// since the agent does not write the same words twice.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "store::each_entry"
+    )]
     pub declined: BTreeMap<String, Finding>,
     /// The findings kept, with the comment each became.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -240,10 +249,12 @@ pub struct ReviewStore {
 }
 
 impl ReviewStore {
-    /// The store of the repository whose git folder is `git_dir`.
+    /// The store of the repository whose git folder is `git_dir`, kept
+    /// in its common git folder: a review is the same from every
+    /// worktree.
     pub fn new(git_dir: &Path) -> ReviewStore {
         ReviewStore {
-            folder: git_dir.join("scry").join("agent-review"),
+            folder: store::shared(git_dir).join("scry").join("agent-review"),
         }
     }
 
@@ -321,13 +332,21 @@ impl ReviewStore {
     /// a new answer, or one saying the review failed, loses nothing the
     /// user has not read.
     pub fn give(&self, review: &str, answer: &ReviewAnswer) -> io::Result<()> {
-        let mut answer = answer.clone();
-        answer.earlier = self
-            .pending(review)
-            .into_iter()
-            .filter(|earlier| answer.findings.iter().all(|new| new.id != earlier.id))
-            .collect();
-        self.write(&self.file("answers", review), &answer)
+        let asked = self.asked(review);
+        store::update(
+            &self.file("answers", review),
+            |stored: &mut Option<ReviewAnswer>| {
+                let mut answer = answer.clone();
+                answer.earlier = stored
+                    .iter()
+                    .flat_map(ReviewAnswer::all)
+                    .filter(|finding| asked.state(&finding.id) == State::Pending)
+                    .filter(|earlier| answer.findings.iter().all(|new| new.id != earlier.id))
+                    .cloned()
+                    .collect();
+                *stored = Some(answer);
+            },
+        )
     }
 
     /// The findings of the last answer, and of those before it, that the
@@ -369,45 +388,16 @@ impl ReviewStore {
     /// A file that is there and cannot be read is left as it is: what
     /// the user dismissed and kept is not written over.
     fn change(&self, review: &str, change: impl FnOnce(&mut Asked)) -> io::Result<()> {
-        let file = self.file("asks", review);
-        let mut asked: Asked = read_stored(&file)?;
-        change(&mut asked);
-        self.write(&file, &asked)
+        store::update(&self.file("asks", review), change)
     }
 
     fn file(&self, kind: &str, review: &str) -> PathBuf {
         self.folder.join(format!("{kind}-{}.json", encoded(review)))
     }
-
-    fn write<T: Serialize>(&self, file: &Path, value: &T) -> io::Result<()> {
-        fs::create_dir_all(&self.folder)?;
-        let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-        write_atomically(file, &text)
-    }
 }
 
 fn read<T: for<'de> Deserialize<'de>>(file: &Path) -> Option<T> {
-    serde_json::from_slice(&fs::read(file).ok()?).ok()
-}
-
-/// What the JSON file `file` holds, to change it and write it again:
-/// nothing when it is missing, and an error when it is there and cannot
-/// be read or understood, so that the caller does not replace it.
-pub(crate) fn read_stored<T: Default + for<'de> Deserialize<'de>>(file: &Path) -> io::Result<T> {
-    let bytes = match fs::read(file) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(error) => return Err(error),
-    };
-    serde_json::from_slice(&bytes).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} is not understood ({error}); it was left as it is",
-                file.display()
-            ),
-        )
-    })
+    store::read(file)
 }
 
 /// What of a file's change a listing shows.
@@ -750,6 +740,35 @@ mod tests {
             findings,
             earlier: Vec::new(),
         }
+    }
+
+    /// A finding of a severity Scry does not know is left out, and the
+    /// others are read.
+    #[test]
+    fn a_finding_scry_does_not_understand_hides_no_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = ReviewStore::new(folder.path());
+        store
+            .give(
+                "main...topic",
+                &answer(
+                    "R1",
+                    vec![finding("One."), finding("Two."), finding("Three.")],
+                ),
+            )
+            .unwrap();
+        let file = store.file("answers", "main...topic");
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replacen("\"medium\"", "\"dire\"", 1);
+        std::fs::write(&file, text).unwrap();
+        let read = store.answer("main...topic").unwrap();
+        let texts: Vec<&str> = read
+            .findings
+            .iter()
+            .map(|finding| finding.text.as_str())
+            .collect();
+        assert_eq!(texts, ["Two.", "Three."]);
     }
 
     fn finding(text: &str) -> Finding {

@@ -132,6 +132,34 @@ mod tests {
     }
 
     #[test]
+    fn what_a_program_started_is_stopped_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let pid = folder.path().join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid.display());
+        let ended = run(
+            Command::new("/bin/sh").args(["-c", &script]),
+            b"",
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(ended.is_none());
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        let alive = || {
+            Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "the sleep it started still runs");
+    }
+
+    #[test]
     fn a_program_that_is_not_there_is_an_error() {
         assert!(
             run(

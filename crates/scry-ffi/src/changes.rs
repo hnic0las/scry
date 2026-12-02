@@ -1085,14 +1085,15 @@ impl ChangeSet {
         else {
             return Vec::new();
         };
-        if comments.on(&file.path).next().is_none() {
+        let old_path = file.old_path.as_deref();
+        if comments.on_file(&file.path, old_path).next().is_none() {
             return Vec::new();
         }
         let Ok(diff::FileDiff::Text(text)) = self.read(&file, Marks::Auto) else {
             return Vec::new();
         };
         comments
-            .on(&file.path)
+            .on_file(&file.path, old_path)
             .map(|comment| {
                 let lines = match comment.side {
                     comments::Side::Old => &text.old_lines,

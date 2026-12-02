@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::{Git, GitError};
 use crate::resolution::CandidateKind;
-use crate::session::write_atomically;
+use crate::store;
 
 /// An agent's name as the user reads it: its MCP client's name, without
 /// the version that follows it ("claude-code 2.1.331" is "Claude Code").
@@ -238,9 +238,12 @@ impl Store {
     /// Records how a conflict of `path` was resolved, replacing what was
     /// recorded for that conflict before.
     pub fn add_record(&self, path: &str, record: Record) -> io::Result<()> {
-        let mut records = self.records(path);
-        records.insert(record.conflict.clone(), record);
-        self.write(&self.file("records", path), &records)
+        store::update(
+            &self.file("records", path),
+            |records: &mut BTreeMap<String, Record>| {
+                records.insert(record.conflict.clone(), record);
+            },
+        )
     }
 
     /// The conflicts of `path` the user reviewed, each with the text it
@@ -251,7 +254,7 @@ impl Store {
 
     /// Replaces the reviewed conflicts of `path`.
     pub fn set_reviewed(&self, path: &str, reviewed: &BTreeMap<String, String>) -> io::Result<()> {
-        self.write(&self.file("reviewed", path), reviewed)
+        self.replace(&self.file("reviewed", path), reviewed)
     }
 
     /// What the user chose in Scry for the conflicts of `path`, by
@@ -262,7 +265,7 @@ impl Store {
 
     /// Replaces what the user chose for the conflicts of `path`.
     pub fn set_chosen(&self, path: &str, chosen: &BTreeMap<String, Chosen>) -> io::Result<()> {
-        self.write(&self.file("chosen", path), chosen)
+        self.replace(&self.file("chosen", path), chosen)
     }
 
     /// What the user asked about the conflicts of `path`, of `kind`, by
@@ -274,19 +277,26 @@ impl Store {
     /// Asks about a conflict of `path`, replacing an earlier ask of the
     /// same kind about it.
     pub fn ask(&self, path: &str, ask: Ask) -> io::Result<()> {
-        let mut asks = self.all_asks(path);
-        asks.insert(ask.kind.key(&ask.conflict), ask);
-        self.write(&self.file("asks", path), &asks)
+        store::update(
+            &self.file("asks", path),
+            |asks: &mut BTreeMap<String, Ask>| {
+                asks.insert(ask.kind.key(&ask.conflict), ask);
+            },
+        )
     }
 
     /// Takes back the ask of `kind` about a conflict of `path`, answered
     /// or not.
     pub fn cancel_ask(&self, path: &str, kind: AskKind, conflict: &str) -> io::Result<()> {
-        let mut asks = self.all_asks(path);
-        if asks.remove(&kind.key(conflict)).is_some() {
-            self.write(&self.file("asks", path), &asks)?;
+        if !self.all_asks(path).contains_key(&kind.key(conflict)) {
+            return Ok(());
         }
-        Ok(())
+        store::update(
+            &self.file("asks", path),
+            |asks: &mut BTreeMap<String, Ask>| {
+                asks.remove(&kind.key(conflict));
+            },
+        )
     }
 
     /// The agents' answers of `kind` about the conflicts of `path`, by
@@ -301,19 +311,26 @@ impl Store {
     /// earlier one of the same kind: an agent correcting itself leaves one
     /// answer.
     pub fn answer(&self, path: &str, answer: Answer) -> io::Result<()> {
-        let mut answers = self.all_answers(path);
-        answers.insert(answer.kind.key(&answer.conflict), answer);
-        self.write(&self.file("answers", path), &answers)
+        store::update(
+            &self.file("answers", path),
+            |answers: &mut BTreeMap<String, Answer>| {
+                answers.insert(answer.kind.key(&answer.conflict), answer);
+            },
+        )
     }
 
     /// Forgets the answer of `kind` about a conflict of `path`: a proposal
     /// the user rejected.
     pub fn forget_answer(&self, path: &str, kind: AskKind, conflict: &str) -> io::Result<()> {
-        let mut answers = self.all_answers(path);
-        if answers.remove(&kind.key(conflict)).is_some() {
-            self.write(&self.file("answers", path), &answers)?;
+        if !self.all_answers(path).contains_key(&kind.key(conflict)) {
+            return Ok(());
         }
-        Ok(())
+        store::update(
+            &self.file("answers", path),
+            |answers: &mut BTreeMap<String, Answer>| {
+                answers.remove(&kind.key(conflict));
+            },
+        )
     }
 
     /// Whether the ask of `kind` about `conflict` of `path` waits for its
@@ -441,10 +458,11 @@ impl Store {
         self.folder.join(format!("{kind}-{}.json", encoded(path)))
     }
 
-    fn write<T: Serialize>(&self, file: &Path, value: &T) -> io::Result<()> {
-        fs::create_dir_all(&self.folder)?;
-        let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-        write_atomically(file, &text)
+    /// Writes `value` in place of what `file` holds, under its lock.
+    fn replace<T: Serialize>(&self, file: &Path, value: &T) -> io::Result<()> {
+        store::update(file, |held: &mut serde_json::Value| {
+            *held = serde_json::to_value(value).unwrap_or_default();
+        })
     }
 }
 

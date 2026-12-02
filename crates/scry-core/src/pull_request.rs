@@ -1996,6 +1996,9 @@ pub struct Landing {
     /// `None` when it goes into the review's text: its lines are gone,
     /// or are not in what the change shows.
     pub lines: Option<(usize, usize)>,
+    /// The path it is posted on: the file's name in the change, which a
+    /// rename since the comment was written may have changed.
+    pub path: String,
 }
 
 /// The comments of `comments` not done, each with where a review of the
@@ -2013,9 +2016,16 @@ pub fn landings(
     comments
         .iter()
         .filter(|comment| !comment.done)
-        .map(|comment| Landing {
-            lines: lands(git, base, head, files, comment, read),
-            comment: comment.clone(),
+        .map(|comment| {
+            let (lines, path) = match lands(git, base, head, files, comment, read) {
+                Some((lines, path)) => (Some(lines), path),
+                None => (None, comment.path.clone()),
+            };
+            Landing {
+                lines,
+                path,
+                comment: comment.clone(),
+            }
         })
         .collect()
 }
@@ -2027,13 +2037,14 @@ fn lands(
     files: &[ChangedFile],
     comment: &Comment,
     read: &dyn Fn(&ChangedFile) -> Option<TextDiff>,
-) -> Option<(usize, usize)> {
+) -> Option<((usize, usize), String)> {
     let old = comment.side == comments::Side::Old;
     let file = files.iter().find(|file| {
         if old {
             file.old_path.as_deref().unwrap_or(&file.path) == comment.path
         } else {
-            file.path == comment.path
+            // Written before the file was renamed, it follows it.
+            comment.is_on(&file.path, file.old_path.as_deref())
         }
     })?;
     // The old side of a renamed file: which of its two paths GitHub
@@ -2053,7 +2064,7 @@ fn lands(
     };
     hunks(git, base, head, file.old_path.as_deref(), &file.path)
         .is_ok_and(|hunks| hunks.iter().any(|hunk| hunk.holds(side, first, last)))
-        .then_some((first, last))
+        .then(|| ((first, last), file.path.clone()))
 }
 
 /// A review ready to post.
@@ -2099,14 +2110,19 @@ pub fn compose(body: &str, landings: &[Landing], ids: &[String], in_text: bool) 
         on_lines: Vec::new(),
         carried: Vec::new(),
     };
-    for Landing { comment, lines } in landings {
+    for Landing {
+        comment,
+        lines,
+        path,
+    } in landings
+    {
         if !ids.contains(&comment.id) {
             continue;
         }
         composed.carried.push(comment.id.clone());
         match lines.filter(|_| !in_text) {
             Some((first, last)) => composed.on_lines.push(Posted {
-                path: comment.path.clone(),
+                path: path.clone(),
                 side: match comment.side {
                     comments::Side::Old => Side::Old,
                     comments::Side::New => Side::New,

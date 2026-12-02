@@ -12,16 +12,14 @@
 //! Kept per review (`main...topic`) in `<git dir>/scry/reviewed.json`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_review::read_stored;
 use crate::branch_review::Review;
 use crate::git::Git;
-use crate::session::write_atomically;
+use crate::store;
 
 /// One commit read, with what it changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,16 +56,17 @@ pub struct Store {
 }
 
 impl Store {
+    /// The last reviews of the repository whose git folder is
+    /// `git_dir`, kept in its common git folder.
     pub fn new(git_dir: &Path) -> Store {
         Store {
-            file: git_dir.join("scry").join("reviewed.json"),
+            file: store::shared(git_dir).join("scry").join("reviewed.json"),
         }
     }
 
     /// What was last reviewed of `review` (`main...topic`).
     pub fn get(&self, review: &str) -> Option<Record> {
-        let stored: Stored = serde_json::from_slice(&fs::read(&self.file).ok()?).ok()?;
-        stored.reviews.get(review).cloned()
+        store::read::<Stored>(&self.file)?.reviews.remove(review)
     }
 
     pub fn set(&self, review: &str, record: Record) -> io::Result<()> {
@@ -87,12 +86,9 @@ impl Store {
 
     /// A file that is there and cannot be read is left as it is.
     fn change(&self, change: impl FnOnce(&mut BTreeMap<String, Record>)) -> io::Result<()> {
-        let mut stored: Stored = read_stored(&self.file)?;
-        change(&mut stored.reviews);
-        if let Some(folder) = self.file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        write_atomically(&self.file, &serde_json::to_string_pretty(&stored)?)
+        store::update(&self.file, |stored: &mut Stored| {
+            change(&mut stored.reviews)
+        })
     }
 }
 

@@ -83,6 +83,81 @@ pub struct Watch {
     deferred: Vec<String>,
 }
 
+/// A folder of asks of the agent, besides a merge's: each says what of
+/// it waits, in the words `git scry wait` prints.
+trait AskSource {
+    fn folder(&self) -> &Path;
+    /// The asks waiting at `now`, in milliseconds since 1970: one asked
+    /// longer ago than the app waits for it is not.
+    fn waiting(&self, now: u64) -> Vec<OpenAsk>;
+}
+
+/// The ask `id` of `kind`, about `path`, made at `at`.
+fn open_ask(path: String, id: String, kind: AskKind, at: u64) -> OpenAsk {
+    OpenAsk {
+        path,
+        ask: Ask {
+            conflict: id,
+            kind,
+            at,
+            edited: None,
+        },
+    }
+}
+
+/// A review of a branch: its file is the review's two branches, its id
+/// starts with R.
+impl AskSource for ReviewStore {
+    fn folder(&self) -> &Path {
+        ReviewStore::folder(self)
+    }
+
+    fn waiting(&self, now: u64) -> Vec<OpenAsk> {
+        self.open_asks()
+            .into_iter()
+            .filter(|(_, ask)| !ask.expired(now))
+            .map(|(review, ask)| open_ask(review, ask.id, AskKind::Review, ask.at))
+            .collect()
+    }
+}
+
+/// An opinion or a plan on a comment: its file is the review's two
+/// branches, its id starts with O or P.
+impl AskSource for AdviceStore {
+    fn folder(&self) -> &Path {
+        AdviceStore::folder(self)
+    }
+
+    fn waiting(&self, now: u64) -> Vec<OpenAsk> {
+        self.open_asks()
+            .into_iter()
+            .filter(|(_, ask)| !ask.expired(now))
+            .map(|(review, ask)| {
+                let kind = match ask.kind {
+                    advice::Kind::Opinion => AskKind::Opinion,
+                    advice::Kind::Plan => AskKind::Plan,
+                };
+                open_ask(review, ask.id, kind, ask.at)
+            })
+            .collect()
+    }
+}
+
+/// Lines of the Changes window: an Explain like the others, told apart
+/// by its id. They wait as long as they are not answered.
+impl AskSource for LineStore {
+    fn folder(&self) -> &Path {
+        LineStore::folder(self)
+    }
+
+    fn waiting(&self, _: u64) -> Vec<OpenAsk> {
+        self.open_asks()
+            .into_iter()
+            .map(|(path, ask)| open_ask(path, ask.id, AskKind::Explain, ask.at))
+            .collect()
+    }
+}
+
 /// How long a claim is kept after its ask is no longer open, and how
 /// long one just made may read as empty.
 const CLAIM_KEPT: Duration = Duration::from_secs(60);
@@ -167,61 +242,17 @@ impl Watch {
                     .map(|open| (folder.clone(), open)),
             );
         }
-        if any_ask(Some(self.reviews_asked.folder())) {
-            // A review of a branch: its file is the review's two
-            // branches, its id starts with R.
-            let folder = self.reviews_asked.folder().to_path_buf();
-            open.extend(
-                self.reviews_asked
-                    .open_asks()
-                    .into_iter()
-                    .filter(|(_, ask)| !ask.expired(now))
-                    .map(|(review, ask)| {
-                        let ask = Ask {
-                            conflict: ask.id,
-                            kind: AskKind::Review,
-                            at: ask.at,
-                            edited: None,
-                        };
-                        (folder.clone(), OpenAsk { path: review, ask })
-                    }),
-            );
-        }
-        if any_ask(Some(self.advice.folder())) {
-            // An opinion or a plan on a comment: its file is the
-            // review's two branches, its id starts with O or P.
-            let folder = self.advice.folder().to_path_buf();
-            let waiting = self.advice.open_asks().into_iter();
-            open.extend(
-                waiting
-                    .filter(|(_, ask)| !ask.expired(now))
-                    .map(|(review, ask)| {
-                        let ask = Ask {
-                            conflict: ask.id,
-                            kind: match ask.kind {
-                                advice::Kind::Opinion => AskKind::Opinion,
-                                advice::Kind::Plan => AskKind::Plan,
-                            },
-                            at: ask.at,
-                            edited: None,
-                        };
-                        (folder.clone(), OpenAsk { path: review, ask })
-                    }),
-            );
-        }
-        if any_ask(Some(self.lines.folder())) {
-            // Lines of the Changes window: an Explain like the others,
-            // told apart by its id.
-            let folder = self.lines.folder().to_path_buf();
-            open.extend(self.lines.open_asks().into_iter().map(|(path, ask)| {
-                let ask = Ask {
-                    conflict: ask.id,
-                    kind: AskKind::Explain,
-                    at: ask.at,
-                    edited: None,
-                };
-                (folder.clone(), OpenAsk { path, ask })
-            }));
+        let sources: [&dyn AskSource; 3] = [&self.reviews_asked, &self.advice, &self.lines];
+        for source in sources {
+            if any_ask(Some(source.folder())) {
+                let folder = source.folder().to_path_buf();
+                open.extend(
+                    source
+                        .waiting(now)
+                        .into_iter()
+                        .map(|open| (folder.clone(), open)),
+                );
+            }
         }
         self.seen = Some(signature);
         open.sort_by(|a, b| (a.1.ask.at, &a.1.path).cmp(&(b.1.ask.at, &b.1.path)));

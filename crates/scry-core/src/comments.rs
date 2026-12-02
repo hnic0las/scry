@@ -9,14 +9,12 @@
 //! written to the working folder.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_review::read_stored;
-use crate::session::write_atomically;
+use crate::store;
 
 /// The side of the change a comment is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +68,12 @@ impl Comment {
     pub fn place(&self, lines: &[String]) -> Place {
         place(self.first, self.last, &self.on, lines)
     }
+
+    /// Whether it is on the file at `path`, which was at `old_path`
+    /// before a rename.
+    pub fn is_on(&self, path: &str, old_path: Option<&str>) -> bool {
+        self.path == path || old_path == Some(self.path.as_str())
+    }
 }
 
 /// Where what was written on lines `first..=last`, whose text was `on`,
@@ -83,21 +87,32 @@ pub fn place(first: usize, last: usize, on: &[String], lines: &[String]) -> Plac
     if found(was) {
         return Place::At { first, last };
     }
-    let nearest = (0..lines.len())
-        .filter(|start| found(*start))
-        .min_by_key(|start| start.abs_diff(was));
-    match nearest {
-        Some(start) => Place::At {
+    // Moved: found again once, it is there. Found in several places,
+    // nothing tells which: it is not moved to any. Lines that say
+    // nothing of their own (`}`, a blank line) are never taken for the
+    // same lines elsewhere: the file holds others like them.
+    if !on
+        .iter()
+        .any(|line| line.chars().any(char::is_alphanumeric))
+    {
+        return outdated(first, last, lines);
+    }
+    let mut elsewhere = (0..lines.len()).filter(|start| found(*start));
+    match (elsewhere.next(), elsewhere.next()) {
+        (Some(start), None) => Place::At {
             first: start + 1,
             last: start + count,
         },
-        None => {
-            let end = lines.len().max(1);
-            Place::Outdated {
-                first: first.clamp(1, end),
-                last: last.clamp(1, end),
-            }
-        }
+        _ => outdated(first, last, lines),
+    }
+}
+
+/// Where lines no longer found were, as far as the file goes.
+fn outdated(first: usize, last: usize, lines: &[String]) -> Place {
+    let end = lines.len().max(1);
+    Place::Outdated {
+        first: first.clamp(1, end),
+        last: last.clamp(1, end),
     }
 }
 
@@ -117,11 +132,16 @@ pub struct Comments {
 
 impl Comments {
     /// The comments of `review` (`main...topic`) in the repository whose
-    /// git folder is `git_dir`. A file missing or not understood means
-    /// no comment.
+    /// git folder is `git_dir`, kept in its common git folder: every
+    /// worktree sees them. A file missing or not understood means no
+    /// comment.
     pub fn load(git_dir: &Path, review: &str) -> Comments {
-        let file = git_dir.join("scry").join("comments.json");
-        let comments = read(&file).reviews.remove(review).unwrap_or_default();
+        let file = store::shared(git_dir).join("scry").join("comments.json");
+        let comments = store::read::<Stored>(&file)
+            .unwrap_or_default()
+            .reviews
+            .remove(review)
+            .unwrap_or_default();
         Comments {
             file,
             review: review.to_string(),
@@ -136,9 +156,19 @@ impl Comments {
 
     /// Those on the file at `path`.
     pub fn on<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Comment> {
+        self.on_file(path, None)
+    }
+
+    /// Those on the file at `path`, which was at `old_path` before: a
+    /// comment written before the file was renamed follows it.
+    pub fn on_file<'a>(
+        &'a self,
+        path: &'a str,
+        old_path: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Comment> {
         self.comments
             .iter()
-            .filter(move |comment| comment.path == path)
+            .filter(move |comment| comment.is_on(path, old_path))
     }
 
     /// Writes a comment on lines `first...last` of `path`, whose text is
@@ -217,34 +247,26 @@ impl Comments {
 
     /// The file is read again first: another window may have written
     /// other comments since.
+    /// A file that cannot be read is not written over: these drafts are
+    /// kept nowhere else. What is in memory changes once written.
     fn change(&mut self, change: impl FnOnce(&mut Vec<Comment>)) -> io::Result<()> {
-        // A file that cannot be read is not written over: these drafts
-        // are kept nowhere else.
-        let mut stored: Stored = read_stored(&self.file)?;
-        let mut comments = stored.reviews.remove(&self.review).unwrap_or_default();
-        change(&mut comments);
-        if !comments.is_empty() {
-            stored.reviews.insert(self.review.clone(), comments.clone());
-        }
-        self.comments = comments;
-        if let Some(folder) = self.file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        // Written beside, then moved: a reader never sees half a file.
-        write_atomically(&self.file, &serde_json::to_string_pretty(&stored)?)
+        let review = self.review.clone();
+        self.comments = store::update(&self.file, |stored: &mut Stored| {
+            let mut comments = stored.reviews.remove(&review).unwrap_or_default();
+            change(&mut comments);
+            if !comments.is_empty() {
+                stored.reviews.insert(review, comments.clone());
+            }
+            comments
+        })?;
+        Ok(())
     }
-}
-
-fn read(file: &Path) -> Stored {
-    fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn lines(text: &[&str]) -> Vec<String> {
         text.iter().map(|line| line.to_string()).collect()
@@ -284,16 +306,49 @@ mod tests {
         );
     }
 
-    /// Lines found twice: the comment is on those nearest to where it
-    /// was written, and on its own place when that is one of them.
+    /// Lines found twice: the comment stays on its own place when that
+    /// is one of them; moved, nothing tells which it is, and it is
+    /// outdated where it was rather than on lines it was not written on.
     #[test]
-    fn the_nearest_of_two_places_is_the_comment_s() {
+    fn lines_found_twice_elsewhere_are_not_the_comment_s() {
         let written = comment(6, &["}"]);
         let twice = lines(&["a {", "}", "b {", "x", "y", "}", "z"]);
         assert_eq!(written.place(&twice), Place::At { first: 6, last: 6 });
 
         let moved = lines(&["a {", "}", "b {", "x", "y", "more", "more", "}", "z"]);
-        assert_eq!(written.place(&moved), Place::At { first: 8, last: 8 });
+        assert_eq!(written.place(&moved), Place::Outdated { first: 6, last: 6 });
+        // The review's case: `}` on line 6 became `} else {`.
+        let changed = lines(&["a {", "}", "b {", "x", "y", "} else {", "z"]);
+        assert_eq!(
+            written.place(&changed),
+            Place::Outdated { first: 6, last: 6 }
+        );
+        // Found once elsewhere, a line that says something moved there;
+        // found twice, it is outdated.
+        let said = comment(3, &["let total = 0;"]);
+        let once = lines(&["a {", "x", "y", "let total = 0;", "z"]);
+        assert_eq!(said.place(&once), Place::At { first: 4, last: 4 });
+        let twice = lines(&["let total = 0;", "x", "y", "let total = 0;"]);
+        assert_eq!(said.place(&twice), Place::Outdated { first: 3, last: 3 });
+        // A brace and a blank line say nothing: never moved.
+        let brace = comment(2, &["}", ""]);
+        let shifted = lines(&["a", "b", "}", ""]);
+        assert_eq!(brace.place(&shifted), Place::Outdated { first: 2, last: 3 });
+        assert_eq!(
+            brace.place(&lines(&["a", "}", ""])),
+            Place::At { first: 2, last: 3 }
+        );
+    }
+
+    /// A comment written before its file was renamed is on it after.
+    #[test]
+    fn a_comment_follows_its_file_across_a_rename() {
+        let mut written = comment(1, &["x"]);
+        written.path = String::from("a.txt");
+        assert!(written.is_on("a.txt", None));
+        assert!(written.is_on("b.txt", Some("a.txt")));
+        assert!(!written.is_on("b.txt", None));
+        assert!(!written.is_on("b.txt", Some("c.txt")));
     }
 
     /// In a file that got shorter, or empty, an outdated comment stays

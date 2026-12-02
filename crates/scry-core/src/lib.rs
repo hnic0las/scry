@@ -44,6 +44,7 @@ pub mod resolution;
 pub mod resolved;
 pub mod review;
 pub mod session;
+pub mod store;
 pub mod syntax;
 pub mod theme;
 pub mod viewed;

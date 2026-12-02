@@ -726,11 +726,16 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The rules of the repository whose git folder is `git_dir`. A file
-    /// missing or not understood means no rule.
+    /// The rules of the repository whose git folder is `git_dir`, kept in
+    /// its common git folder. A file missing or not understood means no
+    /// rule.
     pub fn load(git_dir: &Path) -> Rules {
-        let file = git_dir.join("scry").join("noise.json");
-        let patterns = read(&file).rules;
+        let file = crate::store::shared(git_dir)
+            .join("scry")
+            .join("noise.json");
+        let patterns = crate::store::read::<Stored>(&file)
+            .unwrap_or_default()
+            .rules;
         Rules { file, patterns }
     }
 
@@ -757,22 +762,12 @@ impl Rules {
     /// other rules since.
     fn change(&mut self, change: impl FnOnce(&mut Vec<String>)) -> io::Result<()> {
         // A file that cannot be read is not written over.
-        let mut stored: Stored = crate::agent_review::read_stored(&self.file)?;
-        change(&mut stored.rules);
-        self.patterns = stored.rules.clone();
-        if let Some(folder) = self.file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        // Written beside, then moved: a reader never sees half a file.
-        crate::session::write_atomically(&self.file, &serde_json::to_string_pretty(&stored)?)
+        self.patterns = crate::store::update(&self.file, |stored: &mut Stored| {
+            change(&mut stored.rules);
+            stored.rules.clone()
+        })?;
+        Ok(())
     }
-}
-
-fn read(file: &Path) -> Stored {
-    fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

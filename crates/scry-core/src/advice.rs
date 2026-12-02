@@ -21,11 +21,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_review::read_stored;
 use crate::comments::Side;
 use crate::diff::fnv;
 use crate::records::{decoded, encoded};
-use crate::session::write_atomically;
+use crate::store::{self, Entries};
 
 /// The most comments of a thread the agent is shown: the first, then
 /// the last ones.
@@ -255,11 +254,19 @@ pub struct Advice {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
-    /// For an opinion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// For an opinion. One Scry does not know reads as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "store::or_none"
+    )]
     pub verdict: Option<Verdict>,
     /// For a plan.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "store::or_none"
+    )]
     pub state: Option<PlanState>,
 }
 
@@ -281,10 +288,11 @@ pub struct AdviceStore {
 }
 
 impl AdviceStore {
-    /// The store of the repository whose git folder is `git_dir`.
+    /// The store of the repository whose git folder is `git_dir`, kept
+    /// in its common git folder.
     pub fn new(git_dir: &Path) -> AdviceStore {
         AdviceStore {
-            folder: git_dir.join("scry").join("advice"),
+            folder: store::shared(git_dir).join("scry").join("advice"),
         }
     }
 
@@ -346,21 +354,23 @@ impl AdviceStore {
         self.change_asks(review, |asks| {
             asks.remove(&key);
         })?;
-        let file = self.file("answers", review);
-        let mut answers: BTreeMap<String, Advice> = read_stored(&file)?;
-        if answers.remove(&key).is_some() {
-            self.write(&file, &answers)?;
-        }
-        Ok(())
+        store::update(
+            &self.file("answers", review),
+            |answers: &mut Entries<Advice>| {
+                answers.0.remove(&key);
+            },
+        )
     }
 
     /// Keeps the agent's answer, in place of an earlier one of the same
     /// kind about the same comment.
     pub fn give(&self, review: &str, kind: Kind, subject: &str, advice: Advice) -> io::Result<()> {
-        let file = self.file("answers", review);
-        let mut answers: BTreeMap<String, Advice> = read_stored(&file)?;
-        answers.insert(key(kind, subject), advice);
-        self.write(&file, &answers)
+        store::update(
+            &self.file("answers", review),
+            |answers: &mut Entries<Advice>| {
+                answers.0.insert(key(kind, subject), advice);
+            },
+        )
     }
 
     /// Every ask still waiting for its answer, with its review, oldest
@@ -413,12 +423,17 @@ impl AdviceStore {
         reviews
     }
 
+    /// One ask, or one answer, Scry does not understand hides no other.
     fn read_asks(&self, review: &str) -> BTreeMap<String, AdviceAsk> {
-        read(&self.file("asks", review)).unwrap_or_default()
+        store::read::<Entries<AdviceAsk>>(&self.file("asks", review))
+            .unwrap_or_default()
+            .0
     }
 
     fn read_answers(&self, review: &str) -> BTreeMap<String, Advice> {
-        read(&self.file("answers", review)).unwrap_or_default()
+        store::read::<Entries<Advice>>(&self.file("answers", review))
+            .unwrap_or_default()
+            .0
     }
 
     /// A file that is there and cannot be read is left as it is.
@@ -427,25 +442,15 @@ impl AdviceStore {
         review: &str,
         change: impl FnOnce(&mut BTreeMap<String, AdviceAsk>),
     ) -> io::Result<()> {
-        let file = self.file("asks", review);
-        let mut asks: BTreeMap<String, AdviceAsk> = read_stored(&file)?;
-        change(&mut asks);
-        self.write(&file, &asks)
+        store::update(
+            &self.file("asks", review),
+            |asks: &mut Entries<AdviceAsk>| change(&mut asks.0),
+        )
     }
 
     fn file(&self, kind: &str, review: &str) -> PathBuf {
         self.folder.join(format!("{kind}-{}.json", encoded(review)))
     }
-
-    fn write<T: Serialize>(&self, file: &Path, value: &T) -> io::Result<()> {
-        fs::create_dir_all(&self.folder)?;
-        let text = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
-        write_atomically(file, &text)
-    }
-}
-
-fn read<T: for<'de> Deserialize<'de>>(file: &Path) -> Option<T> {
-    serde_json::from_slice(&fs::read(file).ok()?).ok()
 }
 
 /// The comments of a thread the agent is shown: all of them up to
@@ -518,6 +523,54 @@ mod tests {
             verdict: (ask.kind == Kind::Opinion).then_some(Verdict::Partly),
             state: (ask.kind == Kind::Plan).then_some(PlanState::Proposed),
         }
+    }
+
+    /// An answer Scry does not understand, or a verdict it does not
+    /// know, hides no other answer.
+    #[test]
+    fn what_scry_does_not_know_hides_nothing_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = AdviceStore::new(folder.path());
+        let opinion = ask(Kind::Opinion, "T1", 10);
+        let plan = ask(Kind::Plan, "c1", 10);
+        store
+            .give(
+                "main...topic",
+                Kind::Opinion,
+                "T1",
+                advice(&opinion, "Yes."),
+            )
+            .unwrap();
+        store
+            .give("main...topic", Kind::Plan, "c1", advice(&plan, "Do it."))
+            .unwrap();
+        let file = store.file("answers", "main...topic");
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\"partly\"", "\"mostly\"")
+            .replacen('{', "{\"broken:x\": {\"id\": 3},", 1);
+        std::fs::write(&file, text).unwrap();
+
+        let answers = store.answers("main...topic");
+        let read: Vec<(Kind, &str, Option<Verdict>)> = answers
+            .iter()
+            .map(|(kind, subject, advice)| (*kind, subject.as_str(), advice.verdict))
+            .collect();
+        assert_eq!(
+            read,
+            [(Kind::Opinion, "T1", None), (Kind::Plan, "c1", None)]
+        );
+        assert_eq!(
+            store
+                .answer("main...topic", Kind::Plan, "c1")
+                .unwrap()
+                .state,
+            Some(PlanState::Proposed)
+        );
+        // Written again, what is not understood goes; the rest stays.
+        store.forget("main...topic", Kind::Plan, "c1").unwrap();
+        assert_eq!(store.answers("main...topic").len(), 1);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("broken"));
     }
 
     #[test]

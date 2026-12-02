@@ -706,12 +706,14 @@ impl ChangeSet {
     pub fn review_drafts(&self) -> Vec<DraftLanding> {
         self.landings()
             .into_iter()
-            .map(|pull_request::Landing { comment, lines }| DraftLanding {
-                on_lines: lines.is_some(),
-                first: lines.map_or(comment.first, |(first, _)| first) as u32,
-                last: lines.map_or(comment.last, |(_, last)| last) as u32,
-                comment: crate::changes::line_comment(&comment),
-            })
+            .map(
+                |pull_request::Landing { comment, lines, .. }| DraftLanding {
+                    on_lines: lines.is_some(),
+                    first: lines.map_or(comment.first, |(first, _)| first) as u32,
+                    last: lines.map_or(comment.last, |(_, last)| last) as u32,
+                    comment: crate::changes::line_comment(&comment),
+                },
+            )
             .collect()
     }
 
