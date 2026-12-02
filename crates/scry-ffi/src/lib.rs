@@ -44,6 +44,8 @@ mod file_blame;
 mod history;
 mod line_explain;
 mod pull_request;
+#[cfg(test)]
+mod test_repo;
 pub use advice::{
     AdviceAnswer, AdviceState, AdviceVerdict, CommentAdvice, PlanStanding, ReviewAdvice,
 };

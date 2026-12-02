@@ -168,22 +168,9 @@ pub fn blame_age(time: i64, now: i64) -> String {
 mod tests {
     use crate::ChangeSet;
     use std::fs;
-    use std::process::Command;
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(dir)
-            .args([
-                "-c",
-                "user.name=Scry Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .status();
-        assert!(status.unwrap().success(), "git {args:?}");
+        crate::test_repo::git(dir, args);
     }
 
     /// The window asks for the blame of a listed file, reads it, and

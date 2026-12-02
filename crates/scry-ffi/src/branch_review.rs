@@ -511,18 +511,9 @@ pub(crate) fn mark_reviewed(
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(dir)
-            .args(["-c", "commit.gpgsign=false", "-c", "user.name=Scry Test"])
-            .args(["-c", "user.email=test@example.com"])
-            .args(args)
-            .output()
-            .unwrap()
-            .status;
-        assert!(status.success(), "git {args:?}");
+        crate::test_repo::git(dir, args);
     }
 
     /// main, then feature with two commits on one file.
@@ -602,8 +593,13 @@ mod tests {
         assert_eq!(review.step(BranchRange::All, true), Some(0));
         assert_eq!(review.step(BranchRange::Commit { at: 1 }, true), None);
         assert_eq!(
-            review.normalized(BranchRange::Commits { first: 5, end: 0 }),
+            review.normalized(BranchRange::Commits { first: 1, end: 0 }),
             BranchRange::Commits { first: 0, end: 1 }
+        );
+        // A commit the review does not have is not another one.
+        assert_eq!(
+            review.normalized(BranchRange::Commits { first: 5, end: 0 }),
+            BranchRange::All
         );
     }
 

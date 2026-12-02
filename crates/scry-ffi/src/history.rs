@@ -528,22 +528,9 @@ mod tests {
     use super::*;
     use crate::changes::ChangeState;
     use std::fs;
-    use std::process::Command;
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(dir)
-            .args([
-                "-c",
-                "user.name=Scry Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .status();
-        assert!(status.unwrap().success(), "git {args:?}");
+        crate::test_repo::git(dir, args);
     }
 
     /// The inspector gets a point's commit with its message, its parent

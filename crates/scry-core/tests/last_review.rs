@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use scry_core::branch_review::Review;
-use scry_core::git::GitCli;
+use scry_core::git::{Git, GitCli, GitError, GitOutput};
 use scry_core::last_review::{self, Read, Since, Store};
 use tempfile::TempDir;
 
@@ -200,4 +200,78 @@ fn the_last_review_is_kept_per_review() {
     assert_eq!(store.get("main...topic"), None);
     assert!(store.get("main...other").is_some());
     store.forget("main...topic").unwrap();
+}
+
+/// A git whose `patch-id`, or whose `log` of patches, fails.
+struct NoPatchIds {
+    git: GitCli,
+    log_fails: bool,
+}
+
+impl Git for NoPatchIds {
+    fn output(&self, args: &[&str]) -> Result<GitOutput, GitError> {
+        if self.log_fails && args.contains(&"--patch") {
+            return Ok(GitOutput {
+                status: Some(128),
+                stdout: Vec::new(),
+                stderr: String::from("fatal: bad object"),
+            });
+        }
+        self.git.output(args)
+    }
+
+    fn output_with_input(&self, args: &[&str], input: &[u8]) -> Result<GitOutput, GitError> {
+        if args.first() == Some(&"patch-id") {
+            return Ok(GitOutput {
+                status: Some(128),
+                stdout: Vec::new(),
+                stderr: String::from("fatal: patch-id failed"),
+            });
+        }
+        self.git.output_with_input(args, input)
+    }
+
+    fn output_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Result<GitOutput, GitError> {
+        self.git.output_with_env(args, env)
+    }
+}
+
+/// When git cannot tell what the commits change, a rewritten branch is
+/// not "nothing new": nothing is known.
+#[test]
+fn a_rebased_branch_whose_patches_cannot_be_read_tells_nothing() {
+    let repo = Repo::branch();
+    let git = repo.cli();
+    let review = Review::open(&git, "topic", "main").unwrap();
+    let record = last_review::record(&git, &review, 5);
+    repo.git(&["switch", "--quiet", "main"]);
+    repo.commit("base.txt", "base\nmore\n", "more base");
+    repo.git(&["switch", "--quiet", "topic"]);
+    repo.git(&["rebase", "--quiet", "main"]);
+    let rebased = Review::open(&git, "topic", "main").unwrap();
+
+    for log_fails in [false, true] {
+        let failing = NoPatchIds {
+            git: repo.cli(),
+            log_fails,
+        };
+        assert_eq!(last_review::patch_ids(&failing, "main..topic"), None);
+        let standing = last_review::since(&failing, &rebased, &record.tip, &record.commits);
+        assert_eq!(standing.since, Since::Unknown, "log fails: {log_fails}");
+        assert_eq!(standing.read, [false, false, false]);
+        // Recorded without them, the commits are kept by id alone.
+        let kept = last_review::record(&failing, &rebased, 6);
+        assert_eq!(kept.commits.len(), 3);
+        assert!(kept.commits.iter().all(|read| read.patch.is_empty()));
+        assert_eq!(kept.tip, rebased.tip());
+    }
+    // A range with no commit has no patch, which is known.
+    assert_eq!(
+        last_review::patch_ids(&git, "topic..topic"),
+        Some(Default::default())
+    );
+    assert_eq!(
+        last_review::patch_ids(&git, "main..topic").unwrap().len(),
+        3
+    );
 }

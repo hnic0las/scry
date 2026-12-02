@@ -63,10 +63,11 @@ impl Comparison {
     /// The arguments of `git diff` that select the two sides.
     fn sides(&self) -> Vec<&str> {
         match self {
-            Comparison::WorkingCopy { base } => vec![base],
-            Comparison::Staged { base } => vec!["--cached", base],
+            // A revision is never read as an option, whatever its name.
+            Comparison::WorkingCopy { base } => vec!["--end-of-options", base],
+            Comparison::Staged { base } => vec!["--cached", "--end-of-options", base],
             Comparison::Unstaged => Vec::new(),
-            Comparison::Commits { old, new } => vec![old, new],
+            Comparison::Commits { old, new } => vec!["--end-of-options", old, new],
         }
     }
 
@@ -303,8 +304,13 @@ fn head(git: &dyn Git) -> Result<String, GitError> {
     if output.status == Some(0) {
         return Ok(String::from("HEAD"));
     }
-    // The empty tree's id depends on the repository's hash; nothing is
-    // written to compute it.
+    empty_tree(git)
+}
+
+/// The id of the tree that holds nothing: what a commit with no parent
+/// is compared with. It depends on the repository's hash; nothing is
+/// written to compute it.
+pub(crate) fn empty_tree(git: &dyn Git) -> Result<String, GitError> {
     let tree = git.run_with_input(&["hash-object", "-t", "tree", "--stdin"], b"")?;
     Ok(tree.trim().to_string())
 }

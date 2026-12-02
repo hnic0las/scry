@@ -1657,7 +1657,6 @@ fn file_diff(read: diff::FileDiff, path: &Path) -> FileDiffInfo {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     /// A repository with one commit, in a folder of its own.
     fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -1668,24 +1667,9 @@ mod tests {
         for args in [
             &["init", "--quiet", "--initial-branch=main"][..],
             &["add", "."],
-            &[
-                "-c",
-                "user.name=Scry Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "base",
-            ],
+            &["commit", "--quiet", "-m", "base"],
         ] {
-            let status = Command::new("git")
-                .current_dir(dir.path())
-                .args(args)
-                .status();
-            assert!(status.unwrap().success(), "git {args:?}");
+            crate::test_repo::git(dir.path(), args);
         }
         dir
     }
@@ -2017,22 +2001,7 @@ mod tests {
             RepositoryWaiting::NotCommitted { files: 2 }
         );
 
-        let git = |args: &[&str]| {
-            Command::new("git")
-                .current_dir(dir.path())
-                .args([
-                    "-c",
-                    "user.name=Scry Test",
-                    "-c",
-                    "user.email=test@example.com",
-                ])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        };
+        let git = |args: &[&str]| crate::test_repo::try_git(dir.path(), args);
         fs::remove_file(dir.path().join("new.txt")).unwrap();
         assert!(git(&["switch", "--quiet", "-c", "feature"]));
         assert!(git(&["commit", "--quiet", "-am", "feature"]));

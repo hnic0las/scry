@@ -97,49 +97,54 @@ impl Store {
 }
 
 /// The patch id of each commit of `range` (`a..b`) on its first-parent
-/// line, by commit id. A commit that changes nothing has none; empty
-/// when git cannot read the range.
-pub fn patch_ids(git: &dyn Git, range: &str) -> HashMap<String, String> {
-    let Ok(log) = git.output(&[
-        "log",
-        "--first-parent",
-        "--diff-merges=first-parent",
-        "--patch",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--format=commit %H",
-        "--end-of-options",
-        range,
-    ]) else {
-        return HashMap::new();
-    };
-    if log.status != Some(0) || log.stdout.is_empty() {
-        return HashMap::new();
+/// line, by commit id. A commit that changes nothing has none. `None`
+/// when git cannot read the range or tell the ids: nothing is known,
+/// which is not the same as nothing changing.
+pub fn patch_ids(git: &dyn Git, range: &str) -> Option<HashMap<String, String>> {
+    let log = git
+        .output(&[
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--patch",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=commit %H",
+            "--end-of-options",
+            range,
+        ])
+        .ok()?;
+    if log.status != Some(0) {
+        return None;
     }
-    let Ok(ids) = git.run_with_input(&["patch-id", "--stable"], &log.stdout) else {
-        return HashMap::new();
-    };
-    ids.lines()
-        .filter_map(|line| {
-            let (patch, commit) = line.split_once(' ')?;
-            Some((commit.trim().to_string(), patch.to_string()))
-        })
-        .collect()
+    if log.stdout.is_empty() {
+        return Some(HashMap::new());
+    }
+    let ids = git
+        .run_with_input(&["patch-id", "--stable"], &log.stdout)
+        .ok()?;
+    Some(
+        ids.lines()
+            .filter_map(|line| {
+                let (patch, commit) = line.split_once(' ')?;
+                Some((commit.trim().to_string(), patch.to_string()))
+            })
+            .collect(),
+    )
 }
 
 /// The branch's last commit, or its merge base when it has none.
 pub fn tip(review: &Review) -> &str {
-    review
-        .commits
-        .last()
-        .map_or(&review.merge_base, |commit| &commit.id)
+    review.tip()
 }
 
 /// What reviewing `review` now records.
 pub fn record(git: &dyn Git, review: &Review, now: u64) -> Record {
     let tip = tip(review).to_string();
-    let mut patches = patch_ids(git, &format!("{}..{tip}", review.merge_base));
+    // Without patch ids the commits are kept by id alone: a rewritten
+    // branch will then read as new, not as read.
+    let mut patches = patch_ids(git, &format!("{}..{tip}", review.merge_base)).unwrap_or_default();
     Record {
         commits: review
             .commits
@@ -217,16 +222,21 @@ pub fn since(git: &dyn Git, review: &Review, tip: &str, commits: &[Read]) -> Sta
             .collect()
     };
     let ids_then: HashSet<&str> = commits.iter().map(|read| read.id.as_str()).collect();
+    let unknown = Standing {
+        since: Since::Unknown,
+        read: vec![false; count],
+    };
     if read_then.is_empty() && ids_then.is_empty() {
-        return Standing {
-            since: Since::Unknown,
-            read: vec![false; count],
-        };
+        return unknown;
     }
-    let now = patch_ids(
+    // Without what the commits change now, nothing matches them: that
+    // is not known, and must not read as "nothing new".
+    let Some(now) = patch_ids(
         git,
         &format!("{}..{}", review.merge_base, self::tip(review)),
-    );
+    ) else {
+        return unknown;
+    };
     let read: Vec<bool> = review
         .commits
         .iter()
@@ -263,6 +273,7 @@ fn earlier_patches(git: &dyn Git, review: &Review, tip: &str) -> HashSet<String>
         return HashSet::new();
     };
     patch_ids(git, &format!("{}..{tip}", base.trim()))
+        .unwrap_or_default()
         .into_values()
         .collect()
 }

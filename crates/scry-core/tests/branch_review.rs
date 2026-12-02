@@ -11,7 +11,7 @@ use scry_core::branch_review::{
     self, CommitFiles, Later, Range, Review, Ring, changed_later, later_on_changed_lines,
 };
 use scry_core::diff::{self, Comparison, FileDiff, Marks};
-use scry_core::git::GitCli;
+use scry_core::git::{Git, GitCli};
 use scry_core::viewed::Viewed;
 use tempfile::TempDir;
 
@@ -212,7 +212,7 @@ fn each_range_compares_two_commits_and_says_which() {
         all.comparison,
         Comparison::Commits {
             old: review.merge_base.clone(),
-            new: String::from("feature")
+            new: third.id.clone()
         }
     );
     assert_eq!(all.key, "main...feature");
@@ -241,8 +241,8 @@ fn each_range_compares_two_commits_and_says_which() {
     assert_eq!(one.new_label, second.short_id);
     assert_eq!(one.new_note, "notes · commit 2 of 3");
 
-    // The ends in any order; past the last commit is the last commit.
-    let range = review.scope(Range::Commits(9, 1));
+    // The ends in any order.
+    let range = review.scope(Range::Commits(2, 1));
     assert_eq!(
         range.comparison,
         Comparison::Commits {
@@ -253,6 +253,20 @@ fn each_range_compares_two_commits_and_says_which() {
     assert_eq!(range.old_note, "before commit 2");
     assert_eq!(range.new_note, "commits 2 to 3 of 3");
     assert_eq!(Range::Commits(2, 2).within(3), Range::Commit(2));
+    assert_eq!(Range::Commits(2, 0).within(3), Range::Commits(0, 2));
+    assert_eq!(Range::Commit(2).within(3), Range::Commit(2));
+    // A commit that is not there is not another one: all changes.
+    assert_eq!(Range::Commit(3).within(3), Range::All);
+    assert_eq!(Range::Commits(1, 3).within(3), Range::All);
+    assert_eq!(Range::Commits(3, 1).within(3), Range::All);
+    assert_eq!(Range::Commits(3, 3).within(3), Range::All);
+    assert_eq!(Range::Commit(0).within(0), Range::All);
+    assert_eq!(Range::All.within(3), Range::All);
+    assert_eq!(
+        review.comparison(Range::Commit(9)),
+        review.comparison(Range::All)
+    );
+    assert_eq!(review.key(Range::Commits(9, 1)), "main...feature");
     assert_eq!(Range::Commits(0, 1).end(), Some(1));
     assert_eq!(Range::All.end(), None);
 }
@@ -420,5 +434,322 @@ fn only_lines_the_range_changed_are_marked_as_changed_again() {
             count: 2,
             commit: 1
         }]
+    );
+}
+
+/// A local default branch that was not pulled is not the base: the
+/// remote's commits would read as the branch's own. The local one is,
+/// when the branch left it last, or when both are as close.
+#[test]
+fn a_stale_local_default_branch_is_not_the_suggested_base() {
+    let repo = Repo::new();
+    repo.commit("f.txt", "1\n", "M1");
+    // The remote moved on by two commits; main was not pulled.
+    repo.git(&["checkout", "--quiet", "-b", "theirs"]);
+    repo.commit("g.txt", "2\n", "M2");
+    repo.commit("h.txt", "3\n", "M3");
+    repo.git(&["update-ref", "refs/remotes/origin/main", "theirs"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    repo.git(&["checkout", "--quiet", "-b", "feature", "origin/main"]);
+    repo.git(&["branch", "--quiet", "-D", "theirs"]);
+    repo.commit("x.txt", "x\n", "F1");
+    let git = repo.scry_git();
+
+    let base = branch_review::suggested_base(&git, "feature").unwrap();
+    assert_eq!(base, "origin/main");
+    let review = Review::open(&git, "feature", &base).unwrap();
+    let subjects: Vec<&str> = review
+        .commits
+        .iter()
+        .map(|commit| commit.subject.as_str())
+        .collect();
+    assert_eq!(subjects, ["F1"]);
+    let waiting = branch_review::waiting(&git).unwrap();
+    assert_eq!((waiting.base.as_str(), waiting.commits), ("origin/main", 1));
+
+    // A branch cut from the local main, which has a commit not pushed.
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.commit("local.txt", "mine\n", "L1");
+    repo.git(&["checkout", "--quiet", "-b", "mine"]);
+    repo.commit("y.txt", "y\n", "F2");
+    assert_eq!(
+        branch_review::suggested_base(&git, "mine").as_deref(),
+        Some("main")
+    );
+
+    // No remote HEAD: `main` and `origin/main` are still a pair.
+    repo.git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+    assert_eq!(
+        branch_review::suggested_base(&git, "feature").as_deref(),
+        Some("origin/main")
+    );
+    // Both at the same commit: the local one.
+    repo.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    assert_eq!(
+        branch_review::suggested_base(&git, "mine").as_deref(),
+        Some("main")
+    );
+    // Without a local one, the remote's.
+    repo.git(&["checkout", "--quiet", "--detach"]);
+    repo.git(&["branch", "--quiet", "-D", "main"]);
+    assert_eq!(
+        branch_review::suggested_base(&git, "mine").as_deref(),
+        Some("origin/main")
+    );
+}
+
+/// A merge is not read alone: a file it wrote itself, as a conflict
+/// resolved by hand is, is not viewed in all changes because the other
+/// commits were. What a merge only brought in changes nothing.
+#[test]
+fn a_file_a_merge_wrote_is_not_viewed_by_the_other_commits() {
+    let repo = Repo::with_feature();
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.commit("cart.txt", "ONE\ntwo\nthree\n", "shout one");
+    repo.git(&["checkout", "--quiet", "feature"]);
+    let git_dir = repo.path().join(".git");
+    let git = repo.scry_git();
+    let read = |review: &Review| {
+        branch_review::progress(
+            &git,
+            &repo.path(),
+            &git_dir,
+            review,
+            &mut CommitFiles::default(),
+        )
+    };
+
+    // A merge with no conflict: git wrote cart.txt from both sides, and
+    // other.txt came from main alone.
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let review = repo.review();
+    assert!(review.commits[3].merge);
+    for at in 0..3 {
+        view(&repo, &review, Range::Commit(at));
+    }
+    let progress = read(&review);
+    assert_eq!(
+        progress.commits,
+        [Ring::Full, Ring::Full, Ring::Full, Ring::Empty]
+    );
+    assert_eq!(progress.viewed_by_commits, ["notes.txt"]);
+
+    // Without the merge, both files are read.
+    repo.git(&["reset", "--quiet", "--hard", "HEAD~1"]);
+    let review = repo.review();
+    assert_eq!(read(&review).viewed_by_commits, ["cart.txt", "notes.txt"]);
+
+    // A conflict resolved with a third text, in a file whose commits
+    // were all viewed.
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.commit("notes.txt", "their note\n", "their note");
+    repo.git(&["checkout", "--quiet", "feature"]);
+    let merged = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["merge", "--quiet", "--no-edit", "main"])
+        .env("GIT_CONFIG_GLOBAL", repo.root.path().join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!merged.status.success());
+    fs::write(repo.path().join("notes.txt"), "a third note\n").unwrap();
+    fs::write(
+        repo.path().join("cart.txt"),
+        "ONE\ntwo\nthree\nFOUR\nfive\n",
+    )
+    .unwrap();
+    repo.git(&["add", "notes.txt", "cart.txt"]);
+    repo.git(&["commit", "--quiet", "--no-edit"]);
+    let review = repo.review();
+    assert!(review.commits[3].merge);
+    assert!(read(&review).viewed_by_commits.is_empty());
+}
+
+/// A commit with no parent on the branch's line (a history merged in
+/// from elsewhere) is compared with nothing, and can be read.
+#[test]
+fn a_commit_with_no_parent_is_read_against_nothing() {
+    let repo = Repo::new();
+    repo.commit("main.txt", "main\n", "start");
+    repo.git(&["checkout", "--quiet", "--orphan", "feature"]);
+    repo.git(&["rm", "--quiet", "-rf", "."]);
+    repo.commit("elsewhere.txt", "one\ntwo\n", "from elsewhere");
+    repo.git(&[
+        "merge",
+        "--quiet",
+        "--no-edit",
+        "--allow-unrelated-histories",
+        "main",
+    ]);
+    let git = repo.scry_git();
+    let review = repo.review();
+    assert_eq!(review.commits.len(), 2);
+    let root = &review.commits[0];
+    assert_eq!(root.subject, "from elsewhere");
+    assert_eq!(root.files, 1);
+    let nothing = git
+        .run(&["hash-object", "-t", "tree", "/dev/null"])
+        .unwrap();
+    assert_eq!(root.parent, nothing.trim());
+
+    let comparison = review.comparison(Range::Commit(0));
+    let files = diff::changed_files(&git, &repo.path(), &comparison, &[]).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].path.as_str(), files[0].added),
+        ("elsewhere.txt", Some(2))
+    );
+    let scope = review.scope(Range::Commit(0));
+    assert_eq!(scope.old_label, &nothing.trim()[..7]);
+    let progress = branch_review::progress(
+        &git,
+        &repo.path(),
+        &repo.path().join(".git"),
+        &review,
+        &mut CommitFiles::default(),
+    );
+    assert_eq!(progress.commits, [Ring::Empty, Ring::Empty]);
+}
+
+/// All changes end at the last commit the review read: a commit made
+/// since is in neither the list nor the files, until the review is
+/// opened again.
+#[test]
+fn all_changes_end_at_the_last_commit_read() {
+    let repo = Repo::with_feature();
+    let git = repo.scry_git();
+    let review = repo.review();
+    let tip = review.commits[2].id.clone();
+    assert_eq!(review.tip(), tip);
+    repo.commit("late.txt", "late\n", "late");
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.commit("more.txt", "more\n", "main moves again");
+
+    assert_eq!(
+        review.comparison(Range::All),
+        Comparison::Commits {
+            old: review.merge_base.clone(),
+            new: tip
+        }
+    );
+    let files = diff::changed_files(&git, &repo.path(), &review.comparison(Range::All), &[]);
+    let paths: Vec<String> = files.unwrap().into_iter().map(|file| file.path).collect();
+    assert_eq!(paths, ["cart.txt", "notes.txt"]);
+    // The marks are still kept by the branches' names.
+    assert_eq!(review.key(Range::All), "main...feature");
+    // What the base has that the branch had not, then.
+    let summary = review.summary(&git, &repo.path()).unwrap();
+    assert_eq!(
+        (summary.commits, summary.files, summary.base_ahead),
+        (3, 2, 2)
+    );
+
+    // A branch with nothing of its own ends where it left the base.
+    let empty = Review::open(&git, "main", "main").unwrap();
+    assert_eq!(empty.tip(), empty.merge_base);
+}
+
+/// A name that starts with a dash is a revision, not an option; and the
+/// user's `log.showSignature` does not reach what Scry reads.
+#[test]
+fn names_and_settings_do_not_change_what_git_is_asked() {
+    let repo = Repo::with_feature();
+    repo.git(&["update-ref", "refs/heads/-x", "feature"]);
+    repo.git(&["config", "log.showSignature", "true"]);
+    let git = repo.scry_git();
+    let comparison = Comparison::Commits {
+        old: String::from("main"),
+        new: String::from("-x"),
+    };
+    let files = diff::changed_files(&git, &repo.path(), &comparison, &[]).unwrap();
+    assert_eq!(files.len(), 3);
+    let cart = files.iter().find(|file| file.path == "cart.txt").unwrap();
+    assert!(matches!(
+        diff::file_diff(&git, &repo.path(), &comparison, cart, Marks::Auto),
+        Ok(FileDiff::Text(_))
+    ));
+    let review = Review::open(&git, "-x", "main").unwrap();
+    assert_eq!(review.commits.len(), 3);
+    assert_eq!(
+        git.run(&["config", "--get", "log.showSignature"])
+            .unwrap()
+            .trim(),
+        "false"
+    );
+}
+
+/// Names git would quote (a space, a quote, an accent, a tab) are one
+/// file each, under their own name, in the commit's count, its list and
+/// what was read.
+#[test]
+fn odd_file_names_are_counted_and_followed() {
+    let repo = Repo::new();
+    repo.commit("start.txt", "start\n", "start");
+    repo.git(&["checkout", "--quiet", "-b", "feature"]);
+    let names = [
+        "a b.txt",
+        "caf\u{e9}.txt",
+        "say \"hi\".txt",
+        "tab\there.txt",
+    ];
+    for name in names {
+        fs::write(repo.path().join(name), "text\n").unwrap();
+    }
+    repo.git(&["add", "--all"]);
+    repo.git(&["commit", "--quiet", "-m", "odd names"]);
+    let git = repo.scry_git();
+    let review = repo.review();
+    assert_eq!(review.commits[0].files, 4);
+
+    let comparison = review.comparison(Range::Commit(0));
+    let files = diff::changed_files(&git, &repo.path(), &comparison, &[]).unwrap();
+    let mut listed: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    listed.sort_unstable();
+    let mut expected = names;
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+
+    view(&repo, &review, Range::Commit(0));
+    let progress = branch_review::progress(
+        &git,
+        &repo.path(),
+        &repo.path().join(".git"),
+        &review,
+        &mut CommitFiles::default(),
+    );
+    assert_eq!(progress.commits, [Ring::Full]);
+    assert_eq!(progress.viewed_by_commits, expected);
+}
+
+/// The default branch is the one the remote's HEAD names, whatever its
+/// name: its local branch, or the remote's when that one is closer.
+#[test]
+fn the_remote_s_head_names_the_default_branch() {
+    let repo = Repo::new();
+    repo.commit("f.txt", "1\n", "T1");
+    repo.git(&["branch", "--quiet", "-m", "trunk"]);
+    repo.git(&["update-ref", "refs/remotes/origin/trunk", "trunk"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk",
+    ]);
+    repo.git(&["checkout", "--quiet", "-b", "feature"]);
+    repo.commit("x.txt", "x\n", "F1");
+    let git = repo.scry_git();
+    assert_eq!(
+        branch_review::suggested_base(&git, "feature").as_deref(),
+        Some("trunk")
+    );
+    repo.git(&["update-ref", "refs/remotes/origin/trunk", "feature"]);
+    repo.commit("y.txt", "y\n", "F2");
+    assert_eq!(
+        branch_review::suggested_base(&git, "feature").as_deref(),
+        Some("origin/trunk")
     );
 }

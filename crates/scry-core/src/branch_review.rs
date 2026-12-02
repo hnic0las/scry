@@ -62,10 +62,12 @@ pub fn branches(git: &dyn Git) -> Result<Vec<Branch>, GitError> {
 }
 
 /// The base git suggests for `branch`: the repository's default branch
-/// (what `origin/HEAD` names, else `main` or `master`), local when there
-/// is a local one. For the default branch itself, the branch it tracks:
-/// the review is then of what was not pushed. `None` when git knows
-/// neither.
+/// (what `origin/HEAD` names, else `main` or `master`). Between the
+/// local one and the remote's, the one `branch` left last: a local
+/// `main` that was not pulled would count the remote's commits as the
+/// branch's own. The local one when both are as close. For the default
+/// branch itself, the branch it tracks: the review is then of what was
+/// not pushed. `None` when git knows neither.
 pub fn suggested_base(git: &dyn Git, branch: &str) -> Option<String> {
     let exists = |name: &str| {
         git.output(&[
@@ -87,21 +89,37 @@ pub fn suggested_base(git: &dyn Git, branch: &str) -> Option<String> {
         .filter(|output| output.status == Some(0))
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|name| !name.is_empty());
-    let mut candidates: Vec<String> = Vec::new();
-    if let Some(remote) = &remote_default {
-        if let Some((_, local)) = remote.split_once('/') {
-            candidates.push(local.to_string());
-        }
-        candidates.push(remote.clone());
-    }
-    for name in ["main", "master", "origin/main", "origin/master"] {
-        candidates.push(name.to_string());
-    }
-    if let Some(base) = candidates
-        .iter()
-        .find(|name| name.as_str() != branch && exists(name))
+    // Each default branch as a pair: the local one, then the remote's.
+    let mut pairs: Vec<[String; 2]> = Vec::new();
+    if let Some(remote) = &remote_default
+        && let Some((_, local)) = remote.split_once('/')
     {
-        return Some(base.clone());
+        pairs.push([local.to_string(), remote.clone()]);
+    }
+    for name in ["main", "master"] {
+        pairs.push([name.to_string(), format!("origin/{name}")]);
+    }
+    // How many commits `branch` has that `base` has not.
+    let own = |base: &str| {
+        git.run(&[
+            "rev-list",
+            "--count",
+            "--end-of-options",
+            &format!("{base}..{branch}"),
+        ])
+        .ok()
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .unwrap_or(usize::MAX)
+    };
+    for pair in &pairs {
+        let there: Vec<&String> = pair
+            .iter()
+            .filter(|name| name.as_str() != branch && exists(name))
+            .collect();
+        // The first of the closest: the local one when both are as close.
+        if let Some(base) = there.iter().min_by_key(|name| own(name)) {
+            return Some((*base).clone());
+        }
     }
     // The default branch itself: against what it tracks.
     git.output(&[
@@ -183,24 +201,21 @@ pub enum Range {
 }
 
 impl Range {
-    /// The same range with its ends in order and inside `count` commits;
-    /// one commit when both ends are the same.
+    /// The same range with its ends in order; one commit when both ends
+    /// are the same. A range that names a commit past the `count` there
+    /// are is all changes: another commit is not shown in its place.
     pub fn within(self, count: usize) -> Range {
-        if count == 0 {
-            return Range::All;
-        }
-        let last = count - 1;
         match self {
-            Range::All => Range::All,
-            Range::Commit(at) => Range::Commit(at.min(last)),
-            Range::Commits(a, b) => {
-                let (first, end) = (a.min(b).min(last), a.max(b).min(last));
-                if first == end {
-                    Range::Commit(first)
+            Range::Commit(at) if at < count => Range::Commit(at),
+            Range::Commits(a, b) if a.max(b) < count => {
+                if a == b {
+                    Range::Commit(a)
                 } else {
-                    Range::Commits(first, end)
+                    Range::Commits(a.min(b), a.max(b))
                 }
             }
+            // All changes, or a commit that is not there.
+            _ => Range::All,
         }
     }
 
@@ -325,7 +340,18 @@ impl Review {
                     },
                 })
             })
-            .collect();
+            .collect::<Vec<Commit>>();
+        let mut commits = commits;
+        // A commit with no parent is compared with nothing: the empty
+        // tree, which git can read where it cannot read no name at all.
+        if commits.iter().any(|commit| commit.parent.is_empty()) {
+            let nothing = diff::empty_tree(git)?;
+            for commit in &mut commits {
+                if commit.parent.is_empty() {
+                    commit.parent = nothing.clone();
+                }
+            }
+        }
         Ok(Review {
             branch: branch.to_string(),
             base: base.to_string(),
@@ -340,6 +366,14 @@ impl Review {
     pub fn of_pull(mut self, pull: Pull) -> Review {
         self.pull = Some(Arc::new(pull));
         self
+    }
+
+    /// The branch's last commit as it was read, or its merge base when
+    /// it has none. The branch's name may have moved since.
+    pub fn tip(&self) -> &str {
+        self.commits
+            .last()
+            .map_or(&self.merge_base, |commit| &commit.id)
     }
 
     /// The branch's name as the window says it: the pull request's own
@@ -359,7 +393,7 @@ impl Review {
             "rev-list",
             "--count",
             "--end-of-options",
-            &format!("{}..{}", self.branch, self.base),
+            &format!("{}..{}", self.tip(), self.base),
         ])?;
         let files = diff::changed_files(git, root, &self.comparison(Range::All), &[])?;
         let mut authors: Vec<(String, usize)> = Vec::new();
@@ -382,7 +416,9 @@ impl Review {
         })
     }
 
-    /// The two commits `range` compares.
+    /// The two commits `range` compares. All changes end at the last
+    /// commit read, not at the branch's name: the list of commits and
+    /// what they change are of the same moment.
     pub fn comparison(&self, range: Range) -> Comparison {
         let ends = match range.within(self.commits.len()) {
             Range::All => None,
@@ -396,7 +432,7 @@ impl Review {
             },
             None => Comparison::Commits {
                 old: self.merge_base.clone(),
-                new: self.branch.clone(),
+                new: self.tip().to_string(),
             },
         }
     }
@@ -505,9 +541,38 @@ pub enum Ring {
 #[derive(Debug, Default)]
 pub struct CommitFiles {
     files: HashMap<String, Vec<(ChangedFile, ContentId)>>,
+    /// For a merge, the files it left unlike each of its parents.
+    merged: HashMap<String, Vec<String>>,
 }
 
 impl CommitFiles {
+    /// The files the merge `commit` wrote itself: those that are like
+    /// none of its parents, as a conflict resolved by hand is. Every
+    /// file, when git cannot tell.
+    fn merged(&mut self, git: &dyn Git, commit: &Commit) -> Option<&[String]> {
+        if !self.merged.contains_key(&commit.id) {
+            let listed = git
+                .run(&[
+                    "diff-tree",
+                    "-c",
+                    "-r",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-z",
+                    "--end-of-options",
+                    &commit.id,
+                ])
+                .ok()?;
+            let paths = listed
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect();
+            self.merged.insert(commit.id.clone(), paths);
+        }
+        self.merged.get(&commit.id).map(Vec::as_slice)
+    }
+
     fn of(&mut self, git: &dyn Git, root: &Path, commit: &Commit) -> &[(ChangedFile, ContentId)] {
         self.files.entry(commit.id.clone()).or_insert_with(|| {
             let comparison = Comparison::Commits {
@@ -534,7 +599,8 @@ pub struct Progress {
     pub commits: Vec<Ring>,
     /// The files of all changes, by their path at the branch's end, that
     /// were viewed in every commit that touched them: viewed in all
-    /// changes too, with nothing read twice.
+    /// changes too, with nothing read twice. A file a merge wrote itself
+    /// is not among them: a merge is not read alone.
     pub viewed_by_commits: Vec<String>,
 }
 
@@ -548,12 +614,22 @@ pub fn progress(
     cache: &mut CommitFiles,
 ) -> Progress {
     let mut rings = Vec::with_capacity(review.commits.len());
+    let mut unknown_merge = false;
     // A file's path now, with whether every commit that touched it so
     // far was viewed.
     let mut followed: HashMap<String, bool> = HashMap::new();
     for (at, commit) in review.commits.iter().enumerate() {
         if commit.merge {
             rings.push(Ring::Empty);
+            match cache.merged(git, commit) {
+                Some(written) => {
+                    for path in written {
+                        followed.insert(path.clone(), false);
+                    }
+                }
+                // Nothing tells what the merge wrote: no file is read.
+                None => unknown_merge = true,
+            }
             continue;
         }
         let marks = Viewed::load(git_dir, &review.key(Range::Commit(at)));
@@ -578,7 +654,7 @@ pub fn progress(
     }
     let mut viewed_by_commits: Vec<String> = followed
         .into_iter()
-        .filter(|(_, viewed)| *viewed)
+        .filter(|(_, viewed)| *viewed && !unknown_merge)
         .map(|(path, _)| path)
         .collect();
     viewed_by_commits.sort();

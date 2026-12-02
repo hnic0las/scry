@@ -1230,4 +1230,22 @@ mod tests {
         rules.remove("*.md").unwrap();
         assert_eq!(Rules::load(folder.path()).patterns(), ["docs/", "*.snap"]);
     }
+
+    /// A rules file that is not understood means no rule, and is not
+    /// written over: what it holds may be mended by hand.
+    #[test]
+    fn a_rules_file_not_understood_is_left_as_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("scry").join("noise.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{\"rules\": [\"*.md\", ").unwrap();
+        let mut rules = Rules::load(folder.path());
+        assert!(rules.patterns().is_empty());
+        assert!(rules.add("*.snap").is_err());
+        assert!(rules.remove("*.md").is_err());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "{\"rules\": [\"*.md\", "
+        );
+    }
 }

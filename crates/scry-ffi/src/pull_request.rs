@@ -782,18 +782,9 @@ mod tests {
     use crate::branch_review::BranchRange;
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(dir)
-            .args(["-c", "commit.gpgsign=false", "-c", "user.name=Scry Test"])
-            .args(["-c", "user.email=test@example.com"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        crate::test_repo::git(dir, args)
     }
 
     fn commit(dir: &Path, content: &str, message: &str) {

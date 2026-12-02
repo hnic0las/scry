@@ -314,14 +314,7 @@ mod tests {
         let repo = dir.path().join("offline-sync");
         std::fs::create_dir(&repo).unwrap();
         assert!(repository_watch(repo.display().to_string()).is_none());
-        assert!(
-            std::process::Command::new("git")
-                .args(["init", "--quiet"])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        crate::test_repo::git(&repo, &["init", "--quiet"]);
         let watch = repository_watch(repo.display().to_string()).unwrap();
         assert_eq!(watch.name, "offline-sync");
         assert!(watch.sessions.is_empty());

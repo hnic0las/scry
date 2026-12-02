@@ -33,9 +33,9 @@ final class FakeReview: BranchReviewSource, @unchecked Sendable {
     }
 
     func normalized(range: BranchRange) -> BranchRange {
-        guard let ends = range.ends else { return .all }
-        let last = commits.count - 1
-        let (first, end) = (min(ends.lowerBound, last), min(ends.upperBound, last))
+        // A commit that is not there is not another one: all changes.
+        guard let ends = range.ends, ends.upperBound < commits.count else { return .all }
+        let (first, end) = (ends.lowerBound, ends.upperBound)
         return first == end ? .commit(at: UInt32(first)) : .commits(first: UInt32(first), end: UInt32(end))
     }
 

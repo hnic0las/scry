@@ -170,6 +170,9 @@ impl GitCli {
             // A file-system monitor daemon would be started, or asked, for
             // every command Scry runs; reads stay correct without it.
             .args(["-c", "core.fsmonitor=false"])
+            // Scry reads `git log` by its own format: a signature's lines
+            // would land in the middle of it.
+            .args(["-c", "log.showSignature=false"])
             .args(args)
             // Scry reads while the user's own git commands may run: never take
             // the index lock just to refresh it.
