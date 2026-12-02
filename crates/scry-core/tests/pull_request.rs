@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use scry_core::branch_review::{Range, Review};
 use scry_core::git::GitCli;
@@ -511,7 +512,7 @@ fn the_remote_read_is_the_one_gh_would_choose() {
     let repos = Repos::new();
     let git = repos.cli("mine");
     assert!(matches!(
-        pull_request::remote(&git),
+        pull_request::remote(&git, &Played::new("")),
         Err(HostError::NoRemote)
     ));
 
@@ -520,13 +521,16 @@ fn the_remote_read_is_the_one_gh_would_choose() {
         "mine",
         &["remote", "add", "fork", "git@github.com:me/app.git"],
     );
-    assert_eq!(pull_request::remote(&git).unwrap().owner, "me");
+    assert_eq!(
+        pull_request::remote(&git, &Played::new("")).unwrap().owner,
+        "me"
+    );
 
     repos.git(
         "mine",
         &["remote", "add", "origin", "https://github.com/acme/app.git"],
     );
-    let remote = pull_request::remote(&git).unwrap();
+    let remote = pull_request::remote(&git, &Played::new("")).unwrap();
     assert_eq!(
         (
             remote.name.as_str(),
@@ -542,11 +546,17 @@ fn the_remote_read_is_the_one_gh_would_choose() {
         "mine",
         &["remote", "add", "upstream", "git@github.com:parent/app.git"],
     );
-    assert_eq!(pull_request::remote(&git).unwrap().owner, "parent");
+    assert_eq!(
+        pull_request::remote(&git, &Played::new("")).unwrap().owner,
+        "parent"
+    );
 
     // What `gh repo set-default` marked wins.
     repos.git("mine", &["config", "remote.fork.gh-resolved", "base"]);
-    assert_eq!(pull_request::remote(&git).unwrap().name, "fork");
+    assert_eq!(
+        pull_request::remote(&git, &Played::new("")).unwrap().name,
+        "fork"
+    );
 
     // A URL rewritten to something that names no repository is read as
     // written.
@@ -554,7 +564,10 @@ fn the_remote_read_is_the_one_gh_would_choose() {
         "mine",
         &["config", "url./srv/mirror/.insteadOf", "git@github.com:me/"],
     );
-    assert_eq!(pull_request::remote(&git).unwrap().owner, "me");
+    assert_eq!(
+        pull_request::remote(&git, &Played::new("")).unwrap().owner,
+        "me"
+    );
 }
 
 /// What `gh auth status --json hosts` says becomes the accounts, the
@@ -924,8 +937,7 @@ fn a_post_that_may_have_been_taken_says_so() {
         .to_string(),
         "GitHub did not take the review: HTTP 422: Line could not be resolved"
     );
-    let signed_out =
-        Failing(|| HostError::Failed(String::from("To get started, run: gh auth login")));
+    let signed_out = Failing(|| HostError::SignedOut(String::from("github.com")));
     assert_eq!(
         pull_request::reply(&signed_out, "github.com", "T1", "x")
             .unwrap_err()
@@ -1292,4 +1304,435 @@ fn a_token_s_request_that_times_out_is_told_apart() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A remote on a host nothing reaches is not GitHub's; an SSH alias is
+/// read as the host it stands for.
+#[test]
+fn only_a_remote_on_a_host_scry_reaches_is_read() {
+    let repos = Repos::new();
+    let git = repos.cli("mine");
+    let none = |_: &str| None;
+    repos.git(
+        "mine",
+        &["remote", "add", "origin", "https://gitlab.com/acme/app.git"],
+    );
+    assert!(matches!(
+        pull_request::remote_with(&git, &[], &none),
+        Err(HostError::NoRemote)
+    ));
+
+    // A GitHub fork beside it is read, though `origin` ranks first.
+    repos.git(
+        "mine",
+        &["remote", "add", "fork", "git@github-work:me/app.git"],
+    );
+    let work = |alias: &str| (alias == "github-work").then(|| String::from("github.com"));
+    let remote = pull_request::remote_with(&git, &[], &work).unwrap();
+    assert_eq!(
+        (
+            remote.name.as_str(),
+            remote.host.as_str(),
+            remote.owner.as_str()
+        ),
+        ("fork", "github.com", "me")
+    );
+    // Not without the alias.
+    assert!(pull_request::remote_with(&git, &[], &none).is_err());
+
+    // A host `gh` or a token reaches is GitHub's; an HTTPS URL is never
+    // an alias.
+    let anything = |_: &str| Some(String::from("github.com"));
+    assert_eq!(
+        pull_request::remote_with(&git, &[String::from("gitlab.com")], &none)
+            .unwrap()
+            .name,
+        "origin"
+    );
+    repos.git("mine", &["remote", "remove", "fork"]);
+    assert!(pull_request::remote_with(&git, &[], &anything).is_err());
+}
+
+#[test]
+fn gh_s_hosts_are_the_keys_of_its_hosts_file() {
+    use scry_core::pull_request::gh_hosts;
+    let file = "github.com:\n    user: me\n    users:\n        me:\n    git_protocol: ssh\n# kept\n\"GHE.acme.test\":\n    user: ann\n";
+    assert_eq!(gh_hosts(file), ["github.com", "ghe.acme.test"]);
+    assert!(gh_hosts("").is_empty());
+    assert_eq!(
+        pull_request::api_url("acme.ghe.com"),
+        "https://api.acme.ghe.com/graphql"
+    );
+}
+
+/// GitHub may answer with part of what was asked and an error for the
+/// rest: what came is read, and what did not is said.
+#[test]
+fn a_partial_answer_is_read_and_its_gaps_said() {
+    let mut answer: Value = serde_json::from_str(&small_page(json!({
+        "body": "Still here.",
+        "comments": { "totalCount": 240, "nodes": [] },
+        "reviews": { "totalCount": 101, "nodes": [] },
+        "reviewThreads": { "totalCount": 130, "nodes": [
+            { "id": "T1", "path": "a.txt", "line": 1, "originalLine": 1, "diffSide": "RIGHT",
+              "comments": { "totalCount": 51, "nodes": [{ "author": { "login": "x" }, "body": "…", "createdAt": "", "url": "", "diffHunk": "@@ -0,0 +1 @@\n+x" }] } },
+        ]},
+    })))
+    .unwrap();
+    answer["errors"] = json!([{ "message": "Resource not accessible by personal access token" }, { "message": " " }]);
+    let page = pull_request::page(&Played::new(&answer.to_string()), &acme(), 7).unwrap();
+    assert_eq!(page.body, "Still here.");
+    assert_eq!(
+        page.notices,
+        [
+            "GitHub left part of it out: Resource not accessible by personal access token",
+            "Only the latest 100 of 240 comments are shown.",
+            "Only the latest 100 of 101 reviews are shown.",
+            "Only the latest 100 of 130 threads are shown.",
+            "A thread shows only its first 50 comments: the rest are on GitHub.",
+        ]
+    );
+    let query = &Played::new(&answer.to_string());
+    pull_request::page(query, &acme(), 7).unwrap();
+    let asked = &query.asked.borrow()[0].1;
+    assert!(asked.contains("comments(last:100){totalCount "), "{asked}");
+    assert!(
+        asked.contains("reviewThreads(last:100){totalCount "),
+        "{asked}"
+    );
+    assert!(asked.contains("comments(first:50){totalCount "), "{asked}");
+
+    // Exactly at the limit, nothing is cut; two long threads are said
+    // together.
+    let long = |id: &str| {
+        json!({ "id": id, "path": "a.txt", "line": 1, "diffSide": "RIGHT",
+        "comments": { "totalCount": 51, "nodes": [{ "author": null, "body": "", "diffHunk": "" }] } })
+    };
+    let page = pull_request::page(
+        &Played::new(&small_page(json!({
+            "comments": { "totalCount": 100, "nodes": [] },
+            "reviews": { "totalCount": 100, "nodes": [] },
+            "reviewThreads": { "totalCount": 100, "nodes": [long("A"), long("B"),
+                { "id": "C", "path": "a.txt", "line": 1, "comments": { "totalCount": 50, "nodes": [] } }] },
+        }))),
+        &acme(),
+        7,
+    )
+    .unwrap();
+    assert_eq!(
+        page.notices,
+        ["2 threads show only their first 50 comments: the rest are on GitHub."]
+    );
+
+    // The queue too.
+    let mut queue: Value = serde_json::from_str(QUEUE).unwrap();
+    queue["errors"] = json!([{ "message": "Checks are hidden" }]);
+    let read = pull_request::queue(&Played::new(&queue.to_string()), &acme()).unwrap();
+    assert_eq!(
+        read.notices,
+        ["GitHub left part of it out: Checks are hidden"]
+    );
+    assert!(
+        pull_request::queue(&Played::new(QUEUE), &acme())
+            .unwrap()
+            .notices
+            .is_empty()
+    );
+}
+
+/// A program of the test's own standing for `gh`.
+fn fake_gh(folder: &std::path::Path, name: &str, body: &str) -> scry_core::pull_request::GhCli {
+    use std::os::unix::fs::PermissionsExt;
+    let path = folder.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    scry_core::pull_request::GhCli::with_program(path)
+}
+
+#[test]
+fn gh_s_answers_are_told_apart() {
+    let folder = tempfile::tempdir().unwrap();
+    // Data and errors: gh fails, and the data is read all the same.
+    let partial = fake_gh(
+        folder.path(),
+        "partial",
+        "cat > /dev/null\necho '{\"data\":{\"x\":1},\"errors\":[{\"message\":\"No\"}]}'\necho 'gh: No' >&2\nexit 1",
+    );
+    assert_eq!(
+        partial
+            .graphql("github.com", "query{x}", &json!({}))
+            .unwrap(),
+        "{\"data\":{\"x\":1},\"errors\":[{\"message\":\"No\"}]}\n"
+    );
+    // Data null: a refusal.
+    let refused = fake_gh(
+        folder.path(),
+        "refused",
+        "cat > /dev/null\necho '{\"data\":null,\"errors\":[{\"message\":\"No\"}]}'\nexit 1",
+    );
+    assert!(matches!(
+        refused.graphql("github.com", "query{x}", &json!({})),
+        Err(HostError::Failed(_))
+    ));
+    // Not signed in, said for its host.
+    let signed_out = fake_gh(
+        folder.path(),
+        "signed-out",
+        "cat > /dev/null\necho 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 4",
+    );
+    let error = signed_out
+        .graphql("GHE.acme.test", "query{x}", &json!({}))
+        .unwrap_err();
+    assert!(matches!(&error, HostError::SignedOut(host) if host == "ghe.acme.test"));
+    assert_eq!(
+        error.to_string(),
+        "gh is not signed in to ghe.acme.test. Run gh auth login --hostname ghe.acme.test in a terminal, then try again."
+    );
+    assert_eq!(
+        HostError::SignedOut(String::from("github.com")).to_string(),
+        "gh is not signed in to GitHub. Run gh auth login in a terminal, then try again."
+    );
+    // Past its time, it is stopped and said as no answer.
+    let slow = fake_gh(folder.path(), "slow", "sleep 30").with_limit(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        slow.graphql("github.com", "query{x}", &json!({})),
+        Err(HostError::NoAnswer(host)) if host == "github.com"
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let connection = slow.connection();
+    assert_eq!(
+        connection.problem.as_deref(),
+        Some("gh did not answer in time when asked for its accounts.")
+    );
+}
+
+/// curl is told first to leave the user's `~/.curlrc` alone.
+#[test]
+fn curl_reads_no_configuration_of_the_user_s() {
+    use scry_core::pull_request::TokenHost;
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let curl = folder.path().join("curl");
+    let seen = folder.path().join("seen");
+    fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\ncat > /dev/null\nprintf '{{}}\\n401'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = TokenHost::new([(String::from("github.com"), String::from("t"))]).with_curl(curl);
+    assert!(matches!(
+        host.graphql("github.com", "query{x}", &json!({})),
+        Err(HostError::TokenRefused(name)) if name == "github.com"
+    ));
+    assert!(fs::read_to_string(&seen).unwrap().starts_with("-q "));
+    assert_eq!(host.hosts(), ["github.com"]);
+}
+
+/// A merged pull request's commits are its own, though its base holds
+/// them now; the base branch may even be gone.
+#[test]
+fn a_merged_pull_request_is_fetched_at_the_base_github_names() {
+    let repos = Repos::new();
+    repos.commit("github", "greet.txt", "hello\nworld\n", "start");
+    let base = repos.git("github", &["rev-parse", "HEAD"]);
+    repos.git("github", &["switch", "--quiet", "-c", "feature/greet"]);
+    repos.commit("github", "greet.txt", "hello\ndear\nworld\n", "dear");
+    let head = repos.git("github", &["rev-parse", "HEAD"]);
+    repos.git("github", &["update-ref", "refs/pull/7/head", &head]);
+    repos.git("github", &["switch", "--quiet", "main"]);
+    repos.git(
+        "github",
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge #7",
+            "feature/greet",
+        ],
+    );
+    repos.git("github", &["branch", "--quiet", "-D", "feature/greet"]);
+    // The base branch renamed away.
+    repos.git("github", &["branch", "--quiet", "-m", "main", "trunk"]);
+    let github = repos.path("github").display().to_string();
+    repos.git("mine", &["remote", "add", "origin", &github]);
+
+    let git = repos.cli("mine");
+    let page = pull_request::page(&Played::new(&page_answer(&head, &base)), &acme(), 7).unwrap();
+    assert_eq!(page.listed.base, "main");
+    let fetched = pull_request::fetch(&git, &acme(), &page).unwrap();
+    assert_eq!(repos.git("mine", &["rev-parse", &fetched.base]), base);
+    let review = Review::open(&git, &fetched.head, &fetched.base).unwrap();
+    assert_eq!(review.commits.len(), 1);
+}
+
+/// A git that never ends a fetch.
+struct Hanging(GitCli);
+
+impl scry_core::git::Git for Hanging {
+    fn output(&self, args: &[&str]) -> Result<scry_core::git::GitOutput, scry_core::git::GitError> {
+        self.0.output(args)
+    }
+    fn output_with_input(
+        &self,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<scry_core::git::GitOutput, scry_core::git::GitError> {
+        self.0.output_with_input(args, input)
+    }
+    fn output_with_env(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<scry_core::git::GitOutput, scry_core::git::GitError> {
+        self.0.output_with_env(args, env)
+    }
+    fn output_within(
+        &self,
+        args: &[&str],
+        _: &[(&str, &str)],
+        limit: Duration,
+    ) -> Result<Option<scry_core::git::GitOutput>, scry_core::git::GitError> {
+        assert_eq!((args[0], limit), ("fetch", pull_request::FETCH_LIMIT));
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_fetch_that_hangs_is_stopped_and_said() {
+    let repos = Repos::new();
+    repos.git(
+        "mine",
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    );
+    let page = pull_request::page(&Played::new(&page_answer("aaa", "bbb")), &acme(), 7).unwrap();
+    let error = pull_request::fetch(&Hanging(repos.cli("mine")), &acme(), &page).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "GitHub could not be read: git took more than 2 minutes to fetch pull request #7 from origin and was stopped. Try again, or run git fetch in a terminal to see why."
+    );
+
+    // GitCli stops a git that takes too long.
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let slow = folder.path().join("git");
+    fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
+    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    let git = GitCli::with_program(slow, folder.path().to_path_buf());
+    use scry_core::git::Git;
+    assert!(
+        git.output_within(&["fetch"], &[], Duration::from_millis(300))
+            .unwrap()
+            .is_none()
+    );
+    let quick = repos.cli("mine");
+    let ended = quick
+        .output_within(
+            &["remote"],
+            &[("GIT_TERMINAL_PROMPT", "0")],
+            Duration::from_secs(30),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (ended.status, ended.stdout),
+        (Some(0), b"origin\n".to_vec())
+    );
+}
+
+/// `gh`'s hosts are read from its own configuration, and a remote on
+/// none of them, nor on github.com, is no GitHub remote.
+#[test]
+fn the_hosts_gh_reaches_are_read_from_its_configuration() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(
+        folder.path().join("hosts.yml"),
+        "ghe.acme.test:\n    user: ann\n",
+    )
+    .unwrap();
+    let gh = scry_core::pull_request::GhCli::with_program(folder.path().join("gh"))
+        .with_config(folder.path().to_path_buf());
+    assert_eq!(gh.hosts(), ["ghe.acme.test"]);
+    assert_eq!(Host::hosts(&gh), ["ghe.acme.test"]);
+    let empty = tempfile::tempdir().unwrap();
+    let none = scry_core::pull_request::GhCli::with_program(folder.path().join("gh"))
+        .with_config(empty.path().to_path_buf());
+    assert!(none.hosts().is_empty());
+
+    let repos = Repos::new();
+    repos.git(
+        "mine",
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://ghe.acme.test/acme/app.git",
+        ],
+    );
+    let git = repos.cli("mine");
+    assert_eq!(
+        pull_request::remote(&git, &gh).unwrap().host,
+        "ghe.acme.test"
+    );
+    // A played host reaches github.com alone.
+    assert!(matches!(
+        pull_request::remote(&git, &Played::new("")),
+        Err(HostError::NoRemote)
+    ));
+    assert!(Played::new("").hosts().is_empty());
+}
+
+/// A git with no time limit of its own runs the command all the same.
+#[test]
+fn a_git_without_limits_runs_within_any() {
+    struct Plain(GitCli);
+    impl scry_core::git::Git for Plain {
+        fn output(
+            &self,
+            args: &[&str],
+        ) -> Result<scry_core::git::GitOutput, scry_core::git::GitError> {
+            self.0.output(args)
+        }
+        fn output_with_input(
+            &self,
+            args: &[&str],
+            input: &[u8],
+        ) -> Result<scry_core::git::GitOutput, scry_core::git::GitError> {
+            self.0.output_with_input(args, input)
+        }
+        fn output_with_env(
+            &self,
+            args: &[&str],
+            env: &[(&str, &str)],
+        ) -> Result<scry_core::git::GitOutput, scry_core::git::GitError> {
+            self.0.output_with_env(args, env)
+        }
+    }
+    let repos = Repos::new();
+    repos.git(
+        "mine",
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    );
+    use scry_core::git::Git;
+    let ended = Plain(repos.cli("mine"))
+        .output_within(&["remote"], &[], Duration::from_millis(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.stdout, b"origin\n");
+}
+
+/// An SSH alias is read as SSH reads it; a name that would be an option
+/// of `ssh` is none.
+#[test]
+fn an_ssh_alias_is_read_through_ssh() {
+    assert_eq!(
+        pull_request::ssh_hostname("Scry-Test-Alias.invalid").as_deref(),
+        Some("scry-test-alias.invalid")
+    );
+    assert_eq!(pull_request::ssh_hostname("-oProxyCommand=true"), None);
 }

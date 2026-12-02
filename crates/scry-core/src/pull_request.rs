@@ -17,11 +17,13 @@ use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::Deserialize;
 pub use serde_json::Value;
 use serde_json::json;
 
+use crate::bounded;
 use crate::comments::{self, Comment, Place};
 use crate::diff::{ChangedFile, TextDiff};
 use crate::git::{Git, GitError};
@@ -38,6 +40,10 @@ pub enum HostError {
     Unreadable(String),
     /// No remote of the repository is on GitHub.
     NoRemote,
+    /// `gh` is not signed in to this host.
+    SignedOut(String),
+    /// This host refused the token Scry was given for it.
+    TokenRefused(String),
     /// The host did not answer in time: what was asked may have been
     /// done all the same.
     NoAnswer(String),
@@ -54,9 +60,17 @@ impl fmt::Display for HostError {
                 f,
                 "Scry reads pull requests through GitHub’s command, gh, and did not find it. Install it (brew install gh), then sign in with gh auth login; or give a token in Settings › GitHub."
             ),
-            HostError::Failed(said) if said.contains("gh auth login") => write!(
+            HostError::SignedOut(host) if host == "github.com" => write!(
                 f,
                 "gh is not signed in to GitHub. Run gh auth login in a terminal, then try again."
+            ),
+            HostError::SignedOut(host) => write!(
+                f,
+                "gh is not signed in to {host}. Run gh auth login --hostname {host} in a terminal, then try again."
+            ),
+            HostError::TokenRefused(host) => write!(
+                f,
+                "{host} refused the token: it is wrong, expired or revoked. Give another one in Settings › GitHub."
             ),
             HostError::Failed(said) => write!(f, "GitHub could not be read: {}", said.trim()),
             HostError::Unreadable(why) => {
@@ -83,13 +97,30 @@ pub trait Host {
     /// Runs a GraphQL query or mutation on `host` with these variables,
     /// a JSON object, and gives the answer's JSON.
     fn graphql(&self, host: &str, query: &str, variables: &Value) -> Result<String, HostError>;
+
+    /// The hosts it can reach besides github.com: those `gh` is signed
+    /// in to, or those a token is kept for. A remote elsewhere is not
+    /// read as GitHub's.
+    fn hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Asks through the `gh` executable.
 #[derive(Clone)]
 pub struct GhCli {
     program: Option<PathBuf>,
+    /// How long one request may take.
+    limit: Duration,
+    /// Where `gh` keeps its configuration; `None` for where `gh` looks.
+    config: Option<PathBuf>,
 }
+
+/// How long `gh` or curl may take to answer one request.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long `git fetch` may take to bring a pull request's commits.
+pub const FETCH_LIMIT: Duration = Duration::from_secs(120);
 
 impl GhCli {
     /// The `gh` the user runs: the one on the `PATH`, or else
@@ -100,13 +131,30 @@ impl GhCli {
             program: choose_program(std::env::split_paths(&path).collect(), |candidate| {
                 candidate.is_file()
             }),
+            limit: ANSWER_LIMIT,
+            config: None,
         }
     }
 
     pub fn with_program(program: PathBuf) -> GhCli {
         GhCli {
             program: Some(program),
+            limit: ANSWER_LIMIT,
+            config: None,
         }
+    }
+
+    /// The same, with its configuration in `folder`, as `GH_CONFIG_DIR`
+    /// would say.
+    pub fn with_config(mut self, folder: PathBuf) -> GhCli {
+        self.config = Some(folder);
+        self
+    }
+
+    /// The same, giving up on a request after `limit`.
+    pub fn with_limit(mut self, limit: Duration) -> GhCli {
+        self.limit = limit;
+        self
     }
 
     /// How `gh` stands on this machine: where it is, its version, and
@@ -117,16 +165,19 @@ impl GhCli {
             return Connection::default();
         };
         let run = |arguments: &[&str]| {
-            Command::new(program)
-                .args(arguments)
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GH_NO_UPDATE_NOTIFIER", "1")
-                .env("NO_COLOR", "1")
-                .stdin(Stdio::null())
-                .output()
+            bounded::run(
+                Command::new(program)
+                    .args(arguments)
+                    .env("GH_PROMPT_DISABLED", "1")
+                    .env("GH_NO_UPDATE_NOTIFIER", "1")
+                    .env("NO_COLOR", "1"),
+                b"",
+                self.limit,
+            )
+            .ok()
+            .flatten()
         };
         let version = run(&["--version"])
-            .ok()
             .map(|output| version(&String::from_utf8_lossy(&output.stdout)))
             .unwrap_or_default();
         let mut connection = Connection {
@@ -138,7 +189,7 @@ impl GhCli {
         // It leaves with an error when an account is signed out, and
         // still lists them.
         match run(&["auth", "status", "--json", "hosts"]) {
-            Ok(output) => match accounts(&String::from_utf8_lossy(&output.stdout)) {
+            Some(output) => match accounts(&String::from_utf8_lossy(&output.stdout)) {
                 Some(accounts) => connection.accounts = accounts,
                 None => {
                     let said = String::from_utf8_lossy(&output.stderr);
@@ -151,10 +202,43 @@ impl GhCli {
                     });
                 }
             },
-            Err(error) => connection.problem = Some(error.to_string()),
+            None => {
+                connection.problem = Some(String::from(
+                    "gh did not answer in time when asked for its accounts.",
+                ));
+            }
         }
         connection
     }
+
+    /// The hosts `gh` keeps an account for, from its own configuration
+    /// (`hosts.yml`); nothing is run.
+    pub fn hosts(&self) -> Vec<String> {
+        let folder = self
+            .config
+            .clone()
+            .or_else(|| std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("XDG_CONFIG_HOME").map(|home| PathBuf::from(home).join("gh"))
+            })
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/gh"))
+            });
+        folder
+            .and_then(|folder| std::fs::read_to_string(folder.join("hosts.yml")).ok())
+            .map(|text| gh_hosts(&text))
+            .unwrap_or_default()
+    }
+}
+
+/// The hosts of `gh`'s `hosts.yml`: its keys that are not indented.
+pub fn gh_hosts(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.starts_with([' ', '\t', '#', '-']))
+        .filter_map(|line| line.strip_suffix(':'))
+        .map(|host| host.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .collect()
 }
 
 /// Asks GitHub's API itself, with a personal access token per host,
@@ -201,6 +285,8 @@ impl TokenHost {
 pub fn api_url(host: &str) -> String {
     match host {
         "github.com" => String::from("https://api.github.com/graphql"),
+        // GitHub Enterprise Cloud with data residency.
+        host if host.ends_with(".ghe.com") => format!("https://api.{host}/graphql"),
         host => format!("https://{host}/api/graphql"),
     }
 }
@@ -252,9 +338,7 @@ pub fn http_answer(host: &str, output: &str) -> Result<String, HostError> {
     };
     match status.trim() {
         "200" => Ok(body.to_string()),
-        "401" => Err(HostError::Failed(format!(
-            "{host} refused the token: it is wrong, expired or revoked. Give another one in Settings › GitHub."
-        ))),
+        "401" => Err(HostError::TokenRefused(host.to_string())),
         "403" => Err(HostError::Failed(format!(
             "{host} did not let the token do this: {}",
             said()
@@ -280,6 +364,10 @@ impl Host for TokenHost {
         let body = json!({ "query": query, "variables": variables }).to_string();
         let mut child = Command::new(&self.curl)
             .args([
+                // First, or curl reads the user's `~/.curlrc`: a proxy,
+                // `insecure`, `verbose` would change where the token goes
+                // or show it.
+                "-q",
                 "--silent",
                 "--show-error",
                 "--max-time",
@@ -311,6 +399,10 @@ impl Host for TokenHost {
             )));
         }
         http_answer(&host, &String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        self.tokens.keys().cloned().collect()
     }
 }
 
@@ -412,39 +504,46 @@ impl Host for GhCli {
         // The request on the standard input, as GitHub's API takes it:
         // a review's comments are a list no flag of `gh` can carry.
         let request = json!({ "query": query, "variables": variables }).to_string();
-        let mut child = Command::new(program)
-            .args(["api", "graphql", "--hostname", host, "--input", "-"])
-            // Never a question in a terminal that is not there, nor a
-            // notice of a newer version in the answer.
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => HostError::Missing,
-                _ => HostError::Failed(error.to_string()),
-            })?;
-        if let Some(mut input) = child.stdin.take() {
-            // `gh` leaving early says why on its standard error.
-            let _ = input.write_all(request.as_bytes());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| HostError::Failed(error.to_string()))?;
+        let output = bounded::run(
+            Command::new(program)
+                .args(["api", "graphql", "--hostname", host, "--input", "-"])
+                // Never a question in a terminal that is not there, nor a
+                // notice of a newer version in the answer.
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env("NO_COLOR", "1"),
+            request.as_bytes(),
+            self.limit,
+        )
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => HostError::Missing,
+            _ => HostError::Failed(error.to_string()),
+        })?
+        .ok_or_else(|| HostError::NoAnswer(host.to_string()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {
-            let said = String::from_utf8_lossy(&output.stderr);
+            // An answer with data and errors is part of what was asked:
+            // `gh` fails on it, and what it holds is still read.
+            if serde_json::from_str::<Value>(&stdout).is_ok_and(|answer| !answer["data"].is_null())
+            {
+                return Ok(stdout);
+            }
+            let said = String::from_utf8_lossy(&output.stderr).into_owned();
+            if said.contains("gh auth login") {
+                return Err(HostError::SignedOut(host.to_ascii_lowercase()));
+            }
             // A GraphQL error comes on the standard output, as JSON.
-            let said = if said.trim().is_empty() {
-                String::from_utf8_lossy(&output.stdout).into_owned()
+            return Err(HostError::Failed(if said.trim().is_empty() {
+                stdout
             } else {
-                said.into_owned()
-            };
-            return Err(HostError::Failed(said));
+                said
+            }));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(stdout)
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        GhCli::hosts(self)
     }
 }
 
@@ -503,11 +602,41 @@ pub fn parse_remote(url: &str) -> Option<(String, String, String)> {
     ))
 }
 
-/// The remote whose pull requests are read, chosen as `gh` chooses: the
-/// one `gh repo set-default` marked, else `upstream` (a fork's pull
-/// requests are its parent's), else `origin`, else the first that names
-/// a repository.
-pub fn remote(git: &dyn Git) -> Result<Remote, HostError> {
+/// The remote whose pull requests are read, chosen as `gh` chooses
+/// among those on a host `host` reaches: the one `gh repo set-default`
+/// marked, else `upstream` (a fork's pull requests are its parent's),
+/// else `origin`, else the first that names a repository. An SSH alias
+/// (`git@github-work:acme/app.git`) is read through `ssh -G`.
+pub fn remote(git: &dyn Git, host: &dyn Host) -> Result<Remote, HostError> {
+    remote_with(git, &host.hosts(), &ssh_hostname)
+}
+
+/// The host SSH connects to for `alias`, as the user's SSH
+/// configuration says; `None` when it cannot tell.
+pub fn ssh_hostname(alias: &str) -> Option<String> {
+    if alias.starts_with('-') {
+        return None;
+    }
+    let ended = bounded::run(
+        Command::new("ssh").args(["-G", "--", alias]),
+        b"",
+        Duration::from_secs(5),
+    )
+    .ok()??;
+    String::from_utf8_lossy(&ended.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .map(|host| host.trim().to_ascii_lowercase())
+}
+
+/// [`remote`], with the hosts reached besides github.com, `known`, and
+/// what an SSH alias stands for, `alias`.
+pub fn remote_with(
+    git: &dyn Git,
+    known: &[String],
+    alias: &dyn Fn(&str) -> Option<String>,
+) -> Result<Remote, HostError> {
+    let reached = |host: &str| host == "github.com" || known.iter().any(|known| known == host);
     let names = git.run(&["remote"])?;
     let marked = git
         .output(&["config", "--get-regexp", r"^remote\..*\.gh-resolved$"])
@@ -534,10 +663,17 @@ pub fn remote(git: &dyn Git) -> Result<Remote, HostError> {
             let written = git
                 .run(&["config", "--get", &format!("remote.{name}.url")])
                 .ok();
-            let (host, owner, repository) = [rewritten, written]
-                .into_iter()
-                .flatten()
-                .find_map(|url| parse_remote(&url))?;
+            let (host, owner, repository) =
+                [rewritten, written].into_iter().flatten().find_map(|url| {
+                    let (host, owner, repository) = parse_remote(&url)?;
+                    if reached(&host) {
+                        return Some((host, owner, repository));
+                    }
+                    // Over SSH, a name of the user's own for a host.
+                    let ssh = !url.trim_start().starts_with("http");
+                    let host = alias(&host).filter(|host| ssh && reached(host))?;
+                    Some((host, owner, repository))
+                })?;
             Some(Remote {
                 name: name.to_string(),
                 host,
@@ -628,6 +764,8 @@ pub struct Queue {
     pub pulls: Vec<Listed>,
     /// How many are open, when more than are listed.
     pub total: usize,
+    /// What GitHub left out of its answer, said to the user.
+    pub notices: Vec<String>,
 }
 
 /// Whether a pull request is still open.
@@ -764,6 +902,9 @@ pub struct Page {
     /// Comments and reviews with a text, oldest first.
     pub remarks: Vec<Remark>,
     pub threads: Vec<Thread>,
+    /// What GitHub left out of its answer, or Scry did not ask for:
+    /// said to the user.
+    pub notices: Vec<String>,
 }
 
 const REVIEWERS: &str = "reviewRequests(first:30){nodes{requestedReviewer{__typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Team{name}}}}";
@@ -778,8 +919,54 @@ fn queue_query() -> String {
 
 fn page_query() -> String {
     format!(
-        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid waiting:reviews(states:PENDING,first:5){{nodes{{author{{login}} url comments{{totalCount}}}}}} labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(first:100){{nodes{{author{{login}} body createdAt url}}}} reviews(last:100){{nodes{{id author{{login}} state body submittedAt url commit{{oid}}}}}} reviewThreads(first:100){{nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:50){{nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{id state}}}}}}}}}}}}}}}}"
+        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid waiting:reviews(states:PENDING,first:5){{nodes{{author{{login}} url comments{{totalCount}}}}}} labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(last:{AT_MOST}){{totalCount nodes{{author{{login}} body createdAt url}}}} reviews(last:{AT_MOST}){{totalCount nodes{{id author{{login}} state body submittedAt url commit{{oid}}}}}} reviewThreads(last:{AT_MOST}){{totalCount nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:{REPLIES_AT_MOST}){{totalCount nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{id state}}}}}}}}}}}}}}}}"
     )
+}
+
+/// How many comments, reviews and threads a page asks for: the latest.
+const AT_MOST: usize = 100;
+
+/// How many comments of a thread a page asks for: the first, which
+/// holds the lines it is on.
+const REPLIES_AT_MOST: usize = 50;
+
+/// What the page leaves out: GitHub gives `AT_MOST` of each list at
+/// once, and Scry asks for no more.
+fn cut(pull: &Pull) -> Vec<String> {
+    let mut cut = Vec::new();
+    for (nodes, what) in [
+        (pull.comments.total, "comments"),
+        (pull.reviews.total, "reviews"),
+    ] {
+        if nodes > AT_MOST {
+            cut.push(format!(
+                "Only the latest {AT_MOST} of {nodes} {what} are shown."
+            ));
+        }
+    }
+    if pull.review_threads.total > AT_MOST {
+        cut.push(format!(
+            "Only the latest {AT_MOST} of {} threads are shown.",
+            pull.review_threads.total
+        ));
+    }
+    let long = pull
+        .review_threads
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|thread| thread.comments.total > REPLIES_AT_MOST)
+        .count();
+    match long {
+        0 => {}
+        1 => cut.push(format!(
+            "A thread shows only its first {REPLIES_AT_MOST} comments: the rest are on GitHub."
+        )),
+        long => cut.push(format!(
+            "{long} threads show only their first {REPLIES_AT_MOST} comments: the rest are on GitHub."
+        )),
+    }
+    cut
 }
 
 /// How many pull requests the queue asks for.
@@ -1042,10 +1229,26 @@ struct ThreadNode {
 }
 
 fn read<T: for<'a> Deserialize<'a>>(answer: &str) -> Result<T, HostError> {
+    read_partly(answer).map(|(data, _)| data)
+}
+
+/// The data of `answer`, and what GitHub could not give of it: a
+/// field it refused (checks the token may not read, for one) leaves
+/// the rest readable, said apart.
+fn read_partly<T: for<'a> Deserialize<'a>>(answer: &str) -> Result<(T, Vec<String>), HostError> {
     let answer: Answer<T> =
         serde_json::from_str(answer).map_err(|error| HostError::Unreadable(error.to_string()))?;
     match answer.data {
-        Some(data) => Ok(data),
+        Some(data) => Ok((
+            data,
+            answer
+                .errors
+                .into_iter()
+                .map(|problem| problem.message.trim().to_string())
+                .filter(|message| !message.is_empty())
+                .map(|message| format!("GitHub left part of it out: {message}"))
+                .collect(),
+        )),
         None => Err(HostError::Failed(
             answer
                 .errors
@@ -1169,7 +1372,7 @@ pub fn queue(host: &dyn Host, remote: &Remote) -> Result<Queue, HostError> {
         &queue_query(),
         &json!({ "owner": remote.owner, "name": remote.repository }),
     )?;
-    let data: QueueData = read(&answer)?;
+    let (data, notices): (QueueData, _) = read_partly(&answer)?;
     let repository = data.repository.ok_or_else(|| {
         HostError::Failed(format!(
             "{}/{} was not found on {}.",
@@ -1194,6 +1397,7 @@ pub fn queue(host: &dyn Host, remote: &Remote) -> Result<Queue, HostError> {
         viewer,
         total: total.max(pulls.len()),
         pulls,
+        notices,
     })
 }
 
@@ -1332,7 +1536,7 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         &page_query(),
         &json!({ "owner": remote.owner, "name": remote.repository, "number": number }),
     )?;
-    let data: PageData = read(&answer)?;
+    let (data, mut notices): (PageData, _) = read_partly(&answer)?;
     let mut pull = data
         .repository
         .and_then(|repository| repository.pull_request)
@@ -1388,6 +1592,7 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
                 .collect()
         })
         .unwrap_or_default();
+    notices.extend(cut(&pull));
     let reviewed = last_review(&data.viewer.login, &pull.reviews, &pull.review_threads);
     let pending = std::mem::take(&mut pull.waiting)
         .all()
@@ -1455,6 +1660,7 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         checks,
         remarks,
         threads: pull.review_threads.all().filter_map(thread).collect(),
+        notices,
     })
 }
 
@@ -1497,11 +1703,17 @@ pub fn fetch(git: &dyn Git, remote: &Remote, page: &Page) -> Result<Fetched, Hos
         return Ok(fetched);
     }
     let head = format!("+refs/pull/{number}/head:{}", fetched.head);
-    let base = format!("+refs/heads/{}:{}", page.listed.base, fetched.base);
+    // The base by the commit GitHub names: a merged pull request's
+    // branch is in its base by now, and the base branch may be gone.
+    let base = if page.base_id.is_empty() {
+        format!("+refs/heads/{}:{}", page.listed.base, fetched.base)
+    } else {
+        format!("+{}:{}", page.base_id, fetched.base)
+    };
     // By its URL, not its name: fetched by name, git would also move
     // the remote-tracking branch (`origin/main`) under the user.
     let url = git.run(&["remote", "get-url", &remote.name])?;
-    let output = git.output_with_env(
+    let output = git.output_within(
         &[
             "fetch",
             "--quiet",
@@ -1514,7 +1726,15 @@ pub fn fetch(git: &dyn Git, remote: &Remote, page: &Page) -> Result<Fetched, Hos
         ],
         // Never a question in a terminal that is not there.
         &[("GIT_TERMINAL_PROMPT", "0")],
+        FETCH_LIMIT,
     )?;
+    let Some(output) = output else {
+        return Err(HostError::Failed(format!(
+            "git took more than {} minutes to fetch pull request #{number} from {} and was stopped. Try again, or run git fetch in a terminal to see why.",
+            FETCH_LIMIT.as_secs() / 60,
+            remote.name
+        )));
+    };
     if output.status != Some(0) {
         return Err(HostError::Failed(format!(
             "git could not fetch pull request #{number} from {}: {}",
@@ -1588,10 +1808,6 @@ fn sent(answer: Result<String, HostError>, what: &str) -> Result<Value, HostErro
 fn refused(said: &str, what: &str) -> HostError {
     if said.contains(ONE_PENDING) {
         return HostError::Unsent(String::from(PENDING_REVIEW));
-    }
-    // Not signed in: said as for a read.
-    if said.contains("gh auth login") {
-        return HostError::Failed(said.to_string());
     }
     HostError::Unsent(format!("GitHub did not take {what}: {}", said.trim()))
 }

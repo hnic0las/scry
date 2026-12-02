@@ -23,7 +23,8 @@ protocol GithubTokenStore: Sendable {
 extension GithubTokenStore {
     /// Every token kept, by host.
     func all() -> [String: String] {
-        Dictionary(uniqueKeysWithValues: hosts().compactMap { host in token(for: host).map { (host, $0) } })
+        // The Keychain may keep a host twice: the first token counts.
+        Dictionary(hosts().compactMap { host in token(for: host).map { (host, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 }
 

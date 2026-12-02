@@ -65,6 +65,12 @@ final class RootViewModel {
     }
     /// The name of the file being opened, while it is.
     private(set) var opening: String?
+    /// What is opening is a pull request, which Cancel may leave: its
+    /// fetch can take long on a slow network.
+    private(set) var openingPull = false
+    /// Counts the pull requests opened, so one cancelled is not shown
+    /// when its fetch ends.
+    @ObservationIgnored private var pullOpenings = 0
     /// Launched by `git mergetool` (through `git-scry resolve --app`): the
     /// app answers with its exit code, and quits once the file is written.
     private(set) var isMergetool = false
@@ -382,7 +388,18 @@ final class RootViewModel {
     }
 
     func closePullRequests() {
+        cancelOpening()
         pullRequests = nil
+    }
+
+    /// Cancel, while a pull request opens: the window goes back to what
+    /// it showed. What `gh` or git is doing ends by itself, bounded in
+    /// time, and is not shown.
+    func cancelOpening() {
+        guard openingPull else { return }
+        pullOpenings += 1
+        opening = nil
+        openingPull = false
     }
 
     /// Fetches the commits of the pull request `number` and shows all
@@ -395,16 +412,25 @@ final class RootViewModel {
         }
     ) async -> String? {
         guard opening == nil else { return "Another review is opening." }
+        pullOpenings += 1
+        let this = pullOpenings
         opening = "#\(number)"
-        defer { opening = nil }
+        openingPull = true
+        defer {
+            if pullOpenings == this {
+                opening = nil
+                openingPull = false
+            }
+        }
         do {
             let source = try await Task.detached { try read(root, number) }.value
+            guard pullOpenings == this else { return "Cancelled." }
             open(review: source, file: file)
             openError = nil
             recents.add(source.info().root)
             return nil
         } catch {
-            return error.message
+            return pullOpenings == this ? error.message : "Cancelled."
         }
     }
 

@@ -10,8 +10,10 @@ struct ScryApp: App {
         // opens itself (`RootViewModel.launchPath`). AppKit would take it
         // for a document to open instead, and SwiftUI then opens no window.
         UserDefaults.standard.register(defaults: ["NSTreatUnknownArgumentsAsOpen": "NO"])
-        // gh or the user's tokens, as chosen in Settings › GitHub.
-        GithubAccess.apply()
+        // gh or the user's tokens, as chosen in Settings › GitHub. The
+        // Keychain is read away from the main thread: it may be slow,
+        // or ask.
+        Task.detached(priority: .userInitiated) { GithubAccess.apply() }
     }
 
     /// One window per merge: a second window on the same file would be a
@@ -282,7 +284,7 @@ struct RootView: View {
                     // A new file starts a new view: its scroll state and opening on a conflict.
                     .id(ObjectIdentifier(editor))
             } else if let opening = viewModel.opening {
-                OpeningView(fileName: opening)
+                OpeningView(fileName: opening, cancel: viewModel.openingPull ? { viewModel.cancelOpening() } : nil)
             } else if let changes = viewModel.changes {
                 ChangesView(viewModel: changes)
                     // Another place is another view: its own task and scroll.
@@ -436,6 +438,8 @@ struct RootView: View {
 /// the lens commits, which takes a moment on a large file.
 struct OpeningView: View {
     let fileName: String
+    /// Leaves what is opening, when it can be left.
+    var cancel: (() -> Void)?
 
     var body: some View {
         VStack(spacing: 12) {
@@ -443,6 +447,10 @@ struct OpeningView: View {
                 .controlSize(.large)
             Text("Opening \(fileName)…")
                 .foregroundStyle(Theme.Surfaces.textSecondary)
+            if let cancel {
+                Button("Cancel", action: cancel)
+                    .keyboardShortcut(.cancelAction)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.Surfaces.window)

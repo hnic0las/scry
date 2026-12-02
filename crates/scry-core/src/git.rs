@@ -30,6 +30,18 @@ pub trait Git {
     /// its exit code: the editor git runs for a commit message, for one.
     fn output_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Result<GitOutput, GitError>;
 
+    /// Like `output_with_env`, stopped once `limit` has passed: `None`
+    /// then. A fake that answers at once needs nothing more.
+    fn output_within(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        limit: std::time::Duration,
+    ) -> Result<Option<GitOutput>, GitError> {
+        let _ = limit;
+        self.output_with_env(args, env).map(Some)
+    }
+
     /// Runs git with these arguments and returns its standard output, or an
     /// error when git reports a failure.
     fn run(&self, args: &[&str]) -> Result<String, GitError> {
@@ -233,6 +245,21 @@ impl Git for GitCli {
             .output()
             .map_err(GitError::Spawn)?;
         Ok(git_output(output))
+    }
+
+    fn output_within(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        limit: std::time::Duration,
+    ) -> Result<Option<GitOutput>, GitError> {
+        let ended = crate::bounded::run(self.command(args).envs(env.iter().copied()), b"", limit)
+            .map_err(GitError::Spawn)?;
+        Ok(ended.map(|ended| GitOutput {
+            status: ended.status.code(),
+            stdout: ended.stdout,
+            stderr: String::from_utf8_lossy(&ended.stderr).trim().to_string(),
+        }))
     }
 
     fn output_with_input(&self, args: &[&str], input: &[u8]) -> Result<GitOutput, GitError> {

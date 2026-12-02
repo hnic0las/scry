@@ -100,10 +100,15 @@ final class PullRequestsViewModel: Identifiable {
         return number
     }
 
-    /// "Showing the 50 changed last of 73 open."
+    /// "Showing the 50 changed last of 73 open.", and what GitHub left
+    /// out of its answer.
     var moreText: String? {
-        guard let queue, queue.total > queue.pulls.count else { return nil }
-        return "Showing the \(queue.pulls.count) changed last of \(queue.total) open."
+        guard let queue else { return nil }
+        var said = queue.notices
+        if queue.total > queue.pulls.count {
+            said.insert("Showing the \(queue.pulls.count) changed last of \(queue.total) open.", at: 0)
+        }
+        return said.isEmpty ? nil : said.joined(separator: "\n")
     }
 
     /// Reads the queue, again when called again, and shows the selected

@@ -799,6 +799,54 @@ struct PullRequestsTests {
         #expect(root.pullRequests == nil)
     }
 
+    /// Cancel while a pull request opens: the window goes back, and the
+    /// review is not shown when its fetch ends.
+    @Test func aPullRequestOpeningCanBeCancelled() async {
+        let root = RootViewModel(defaults: .isolated)
+        let source = FakeReview()
+        source.pull = ReviewedPull(
+            number: 431, title: "Retry failed uploads", url: "https://github.com/acme/app/pull/431", threads: 0,
+            openThreads: 0
+        )
+        let held = DispatchSemaphore(value: 0)
+        let opening = Task { await root.openPull(root: "/r", number: 431) { _, _ in
+            held.wait()
+            return source
+        } }
+        while !root.openingPull { await Task.yield() }
+        #expect(root.opening == "#431")
+
+        root.cancelOpening()
+        #expect(root.opening == nil && !root.openingPull)
+        // Another may open meanwhile.
+        let other = await root.openPull(root: "/r", number: 9) { _, number in
+            throw ScryError.Refused(message: "Pull request #\(number) was not found in acme/app.")
+        }
+        #expect(other == "Pull request #9 was not found in acme/app.")
+        held.signal()
+        #expect(await opening.value == "Cancelled.")
+        #expect(root.changes == nil && root.opening == nil)
+
+        // Closing the sheet leaves it too; opening a file cannot be.
+        root.cancelOpening()
+        #expect(root.opening == nil)
+    }
+
+    /// What GitHub left out of the queue is said under it.
+    @Test func whatGitHubLeftOutOfTheQueueIsSaid() async {
+        let pulls = FakePulls(rows: [FakePulls.row(1, "One", by: "sam", why: .other)], total: 73)
+        pulls.queue.notices = ["GitHub left part of it out: Checks are hidden"]
+        let viewModel = PullRequestsViewModel(root: "/r", reader: pulls.reader) { _ in nil }
+        await viewModel.load()
+        #expect(viewModel.moreText == "Showing the 1 changed last of 73 open.\nGitHub left part of it out: Checks are hidden")
+        pulls.queue.total = 1
+        await viewModel.load()
+        #expect(viewModel.moreText == "GitHub left part of it out: Checks are hidden")
+        pulls.queue.notices = []
+        await viewModel.load()
+        #expect(viewModel.moreText == nil)
+    }
+
     /// What stops a pull request from opening is given back, and the
     /// window stays as it was.
     @Test func aPullRequestThatCannotBeFetchedSaysWhy() async {

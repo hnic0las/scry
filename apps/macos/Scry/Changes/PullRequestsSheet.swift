@@ -377,6 +377,17 @@ struct PullPageBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if !page.notices.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(page.notices, id: \.self) { notice in
+                        Text(notice)
+                    }
+                }
+                .font(Metrics.caption)
+                .foregroundStyle(Theme.States.needsReview)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
             section("Description") {
                 if page.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text("No description.")

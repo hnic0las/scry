@@ -9,6 +9,7 @@ pub mod agent_review;
 pub mod agent_setup;
 pub mod asks;
 pub mod blame;
+pub mod bounded;
 pub mod branch_review;
 pub mod catalog;
 pub mod cli_link;

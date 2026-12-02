@@ -1,6 +1,7 @@
 //! A repository's pull requests on GitHub, for the app: the queue, one
 //! pull request's page, its review, and its threads where they show in
-//! the code. Read only.
+//! the code; and what the user posts on it: a review, a reply, a
+//! resolution, each on an explicit action of theirs.
 
 use std::sync::Arc;
 
@@ -87,6 +88,9 @@ pub struct PullQueue {
     pub pulls: Vec<PullRow>,
     /// How many are open: more than `pulls` when not all are listed.
     pub total: u32,
+    /// What GitHub left out of its answer.
+    #[uniffi(default = [])]
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -146,6 +150,9 @@ pub struct PullPage {
     /// Threads on lines of the code, and those not resolved.
     pub threads: u32,
     pub open_threads: u32,
+    /// What GitHub left out of its answer, or Scry did not ask for.
+    #[uniffi(default = [])]
+    pub notices: Vec<String>,
 }
 
 fn check_state(state: CheckState) -> PullCheckState {
@@ -198,7 +205,7 @@ fn row(listed: &Listed, now: i64) -> PullRow {
 
 pub(crate) fn queue_with(host: &dyn Host, path: &str) -> Result<PullQueue, ScryError> {
     let (git, _) = repository(path)?;
-    let remote = pull_request::remote(&git)?;
+    let remote = pull_request::remote(&git, host)?;
     let queue = pull_request::queue(host, &remote)?;
     let now = now();
     Ok(PullQueue {
@@ -206,12 +213,13 @@ pub(crate) fn queue_with(host: &dyn Host, path: &str) -> Result<PullQueue, ScryE
         viewer: queue.viewer,
         pulls: queue.pulls.iter().map(|listed| row(listed, now)).collect(),
         total: queue.total as u32,
+        notices: queue.notices,
     })
 }
 
 pub(crate) fn page_with(host: &dyn Host, path: &str, number: u32) -> Result<PullPage, ScryError> {
     let (git, _) = repository(path)?;
-    let remote = pull_request::remote(&git)?;
+    let remote = pull_request::remote(&git, host)?;
     let page = pull_request::page(host, &remote, number)?;
     let now = now();
     Ok(PullPage {
@@ -258,6 +266,7 @@ pub(crate) fn page_with(host: &dyn Host, path: &str, number: u32) -> Result<Pull
             .iter()
             .filter(|thread| !thread.resolved)
             .count() as u32,
+        notices: page.notices,
     })
 }
 
@@ -269,7 +278,7 @@ pub(crate) fn open_with(
     number: u32,
 ) -> Result<Arc<BranchReview>, ScryError> {
     let (git, root) = repository(path)?;
-    let remote = pull_request::remote(&git)?;
+    let remote = pull_request::remote(&git, host)?;
     let page = pull_request::page(host, &remote, number)?;
     let fetched = pull_request::fetch(&git, &remote, &page)?;
     let review = Review::open(&git, &fetched.head, &fetched.base)?.of_pull(Pull {
@@ -617,6 +626,13 @@ impl ChangeSet {
     ) -> Result<PostedReview, ScryError> {
         let pull = self.pull().ok_or_else(not_a_pull)?;
         pull.takes_posts()?;
+        if pull.mine && verdict != ReviewVerdict::Comment {
+            return Err(ScryError::Refused {
+                message: String::from(
+                    "It is your own pull request: you comment on it, and neither approve it nor request changes.",
+                ),
+            });
+        }
         let review = pull_request::compose(body, &self.landings(), ids, in_text);
         if verdict != ReviewVerdict::Approve && review.is_empty() {
             return Err(ScryError::Refused {
@@ -1273,6 +1289,50 @@ mod tests {
         assert_eq!(input["threads"], pull_request::Value::Array(Vec::new()));
         assert_eq!(input["body"], "**`greet.txt`, line 3**\n\nWhose name?");
         assert!(all.review_drafts().is_empty());
+    }
+
+    /// On their own pull request the user only comments: the FFI says
+    /// so, whatever the app shows.
+    #[test]
+    fn nobody_approves_their_own_pull_request() {
+        let (dir, Played(answer)) = repositories();
+        let host =
+            Played(answer.replace(r#""author":{"login":"sam"}"#, r#""author":{"login":"me"}"#));
+        let mine = dir.path().join("mine").display().to_string();
+        let all = open_with(&host, &mine, 7)
+            .unwrap()
+            .changes(BranchRange::All);
+        assert!(all.pull().unwrap().mine);
+        let taking = Taking::default();
+        for verdict in [ReviewVerdict::Approve, ReviewVerdict::RequestChanges] {
+            match all.submit_with(&taking, verdict, "Fine.", &[], false) {
+                Err(ScryError::Refused { message }) => {
+                    assert!(
+                        message.starts_with("It is your own pull request"),
+                        "{message}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(taking.0.borrow().is_empty());
+        all.submit_with(&taking, ReviewVerdict::Comment, "Fine.", &[], false)
+            .unwrap();
+        assert_eq!(taking.0.borrow().len(), 1);
+    }
+
+    /// What GitHub left out reaches the app.
+    #[test]
+    fn what_github_left_out_is_given_to_the_app() {
+        let (dir, Played(answer)) = repositories();
+        let mut answer: pull_request::Value = answer.parse().unwrap();
+        answer["errors"] = r#"[{"message":"Checks are hidden"}]"#.parse().unwrap();
+        let mine = dir.path().join("mine").display().to_string();
+        let page = page_with(&Played(answer.to_string()), &mine, 7).unwrap();
+        assert_eq!(
+            page.notices,
+            ["GitHub left part of it out: Checks are hidden"]
+        );
     }
 
     #[test]

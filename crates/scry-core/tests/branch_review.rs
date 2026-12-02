@@ -554,6 +554,12 @@ fn a_file_a_merge_wrote_is_not_viewed_by_the_other_commits() {
         .args(["merge", "--quiet", "--no-edit", "main"])
         .env("GIT_CONFIG_GLOBAL", repo.root.path().join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Without it, git stops before merging on a machine whose name
+        // gives it no email to guess, and leaves no merge to commit.
+        .env("GIT_AUTHOR_NAME", "Scry Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Scry Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
         .output()
         .unwrap();
     assert!(!merged.status.success());
