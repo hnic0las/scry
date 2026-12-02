@@ -1974,11 +1974,12 @@ final class ChangesViewModel {
 
     // MARK: The agent on a comment
 
-    /// How long an opinion waits, with a session watching, before Scry
-    /// says no answer came; a plan waits longer, since the session
-    /// writes it when what it was doing can be paused.
-    static let opinionPatience: TimeInterval = 600
-    static let planPatience: TimeInterval = 1800
+    /// How long an opinion waits before Scry says no answer came; a plan
+    /// waits longer, since the session writes it when what it was doing
+    /// can be paused. The core's own numbers: after that long, an ask is
+    /// no longer told to a session.
+    static let opinionPatience = TimeInterval(advicePatienceSeconds(plan: false))
+    static let planPatience = TimeInterval(advicePatienceSeconds(plan: true))
 
     /// What shows under a comment for its opinion, or its plan.
     enum AdviceShown: Equatable {
@@ -1986,7 +1987,8 @@ final class ChangesViewModel {
         case waiting(seconds: Int)
         /// Asked, nobody watching: the ask waits for a session.
         case noSession
-        /// Asked long ago, a session watching, and nothing came.
+        /// Asked long ago and nothing came: a session opened now would
+        /// not be told of it.
         case noAnswer
         case answered(AdviceAnswer)
         /// Claude Code could not answer: the problem it met.
@@ -2002,10 +2004,10 @@ final class ChangesViewModel {
     func adviceShown(_ subject: String, plan: Bool) -> AdviceShown? {
         guard let item = advice[subject], let state = plan ? item.plan : item.opinion else { return nil }
         if let asked = state.askedAt {
-            guard adviceWatching else { return .noSession }
             let waited = max(adviceNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
             let patience = plan ? Self.planPatience : Self.opinionPatience
-            return waited >= patience ? .noAnswer : .waiting(seconds: Int(waited))
+            if waited >= patience { return .noAnswer }
+            return adviceWatching ? .waiting(seconds: Int(waited)) : .noSession
         }
         guard let answer = state.answer else { return nil }
         return answer.failed ? .failed(answer) : .answered(answer)
@@ -2095,12 +2097,13 @@ final class ChangesViewModel {
 
     // MARK: The agent's review
 
-    /// How long a review waits, with a session watching, before Scry
-    /// says no answer came.
+    /// How long a review waits before Scry says no answer came.
     ///
     /// Half an hour: the agent reads every file whole and follows its
     /// callers, which takes ten minutes on a branch of seventy files.
-    static let reviewPatience: TimeInterval = 1800
+    /// The core's own number: after that long, the ask is no longer told
+    /// to a session.
+    static let reviewPatience = TimeInterval(reviewPatienceSeconds())
 
     /// What the "Agent review" block shows.
     enum ReviewState: Equatable {
@@ -2109,7 +2112,8 @@ final class ChangesViewModel {
         case waiting(seconds: Int, range: String)
         /// Asked, nobody watching: the ask waits for a session.
         case noSession(range: String)
-        /// Asked half an hour ago, a session watching, and nothing came.
+        /// Asked half an hour ago and nothing came: a session opened now
+        /// would not be told of it.
         case noAnswer
         case answered(AgentReviewAnswer)
         /// Claude Code could not review: the problem it met.
@@ -2128,9 +2132,9 @@ final class ChangesViewModel {
         guard canReviewWithAgent, let agentReview, agentReview.available else { return nil }
         if let asked = agentReview.askedAt {
             let range = agentReview.askedRange ?? ""
-            guard agentReview.watching else { return .noSession(range: range) }
             let waited = max(reviewNow.timeIntervalSince1970 - Double(asked) / 1000, 0)
-            return waited >= Self.reviewPatience ? .noAnswer : .waiting(seconds: Int(waited), range: range)
+            if waited >= Self.reviewPatience { return .noAnswer }
+            return agentReview.watching ? .waiting(seconds: Int(waited), range: range) : .noSession(range: range)
         }
         guard let answer = agentReview.answer else { return .notAsked(watching: agentReview.watching) }
         if answer.failed { return .failed(answer) }
@@ -2201,18 +2205,22 @@ final class ChangesViewModel {
     var dismissedFindingCount: Int { agentReview?.findings.count { $0.state == .dismissed } ?? 0 }
 
     /// "6 findings on All changes: 1 high, 3 medium, 2 low." What the
-    /// agent found, whatever was done with it since.
+    /// agent found in its last answer, whatever was done with it since,
+    /// then how many findings of earlier answers are still shown: those
+    /// the user had not decided on when the last answer came.
     var findingsSummary: String {
         guard let agentReview, let answer = agentReview.answer else { return "" }
-        let findings = agentReview.findings
-        guard !findings.isEmpty else { return "No finding on \(answer.range)." }
+        let findings = agentReview.findings.filter { !$0.earlier }
+        let kept = agentReview.findings.count - findings.count
+        let earlier = kept == 0 ? "" : " \(kept) from an earlier review still \(kept == 1 ? "waits" : "wait")."
+        guard !findings.isEmpty else { return "No finding on \(answer.range).\(earlier)" }
         let count = findings.count == 1 ? "1 finding" : "\(findings.count) findings"
         let severities: [(FindingSeverity, String)] = [(.high, "high"), (.medium, "medium"), (.low, "low")]
         let parts = severities.compactMap { severity, word -> String? in
             let found = findings.count { $0.severity == severity }
             return found == 0 ? nil : "\(found) \(word)"
         }
-        return "\(count) on \(answer.range): \(parts.joined(separator: ", "))."
+        return "\(count) on \(answer.range): \(parts.joined(separator: ", ")).\(earlier)"
     }
 
     /// ⌃⌘P and Review with Claude: asks the agent to review the range on

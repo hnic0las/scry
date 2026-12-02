@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +31,18 @@ pub const MAX_FINDINGS: usize = 40;
 pub const CONTEXT: usize = 8;
 /// The most lines of one file's change the agent is shown.
 pub const MAX_LISTED: usize = 1500;
-/// The most lines of a file shown whole.
+/// The most lines of a file shown whole in one call: the rest is asked
+/// for from the row the listing names.
 pub const MAX_WHOLE: usize = 4000;
+/// The most one listing holds, in bytes: what an agent's client takes in
+/// one answer.
+pub const MAX_LISTED_LENGTH: usize = 60_000;
+/// The most characters of one line the agent is shown.
+pub const MAX_LINE: usize = 500;
+/// How long an ask for a review is printed to a watching session: as
+/// long as the app waits for its answer. A session opened later does not
+/// start the review of a range asked about long ago.
+pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
 /// The most lines of one commit's message the agent is shown.
 pub const MAX_MESSAGE_LINES: usize = 30;
 
@@ -88,6 +99,12 @@ impl ReviewAsk {
     pub fn id(review: &str, old: &str, new: &str, now: u64) -> String {
         let seed = format!("{review}\n{old}\n{new}\n{now}");
         format!("R{:08x}", fnv(seed.as_bytes()) as u32)
+    }
+
+    /// Asked [`PATIENCE`] before `now` (milliseconds since 1970) or
+    /// earlier: no session is told of it any more.
+    pub fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.at) >= PATIENCE.as_millis() as u64
     }
 }
 
@@ -156,6 +173,18 @@ pub struct ReviewAnswer {
     /// In reading order: file, then line.
     #[serde(default)]
     pub findings: Vec<Finding>,
+    /// The findings of earlier answers the user had neither kept nor
+    /// dismissed when this one came: a new answer does not take them
+    /// away. Filled by [`ReviewStore::give`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Finding>,
+}
+
+impl ReviewAnswer {
+    /// Its findings, then those of earlier answers still shown.
+    pub fn all(&self) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().chain(&self.earlier)
+    }
 }
 
 /// What the app keeps of one branch review: the ask, and what the user
@@ -253,7 +282,7 @@ impl ReviewStore {
                 asked.dismissed.insert(id.clone());
                 let said = answer
                     .iter()
-                    .flat_map(|answer| &answer.findings)
+                    .flat_map(ReviewAnswer::all)
                     .find(|finding| &finding.id == id);
                 if let Some(said) = said {
                     asked.declined.insert(id.clone(), said.clone());
@@ -287,9 +316,30 @@ impl ReviewStore {
         })
     }
 
-    /// Keeps the agent's answer, replacing an earlier one.
+    /// Keeps the agent's answer in place of an earlier one, whose
+    /// findings the user has neither kept nor dismissed stay with it:
+    /// a new answer, or one saying the review failed, loses nothing the
+    /// user has not read.
     pub fn give(&self, review: &str, answer: &ReviewAnswer) -> io::Result<()> {
-        self.write(&self.file("answers", review), answer)
+        let mut answer = answer.clone();
+        answer.earlier = self
+            .pending(review)
+            .into_iter()
+            .filter(|earlier| answer.findings.iter().all(|new| new.id != earlier.id))
+            .collect();
+        self.write(&self.file("answers", review), &answer)
+    }
+
+    /// The findings of the last answer, and of those before it, that the
+    /// user has neither kept nor dismissed.
+    pub fn pending(&self, review: &str) -> Vec<Finding> {
+        let asked = self.asked(review);
+        self.answer(review)
+            .iter()
+            .flat_map(ReviewAnswer::all)
+            .filter(|finding| asked.state(&finding.id) == State::Pending)
+            .cloned()
+            .collect()
     }
 
     /// Every ask still waiting for its answer, with its review, oldest
@@ -360,55 +410,105 @@ pub(crate) fn read_stored<T: Default + for<'de> Deserialize<'de>>(file: &Path) -
     })
 }
 
-/// The change of one file for the agent: each changed line with
-/// [`CONTEXT`] unchanged lines around it, one line per row: the line's
-/// number, then `+` for an added line, `-` for a removed one (numbered
-/// as before the change), and the text. `...` stands for unchanged lines
-/// left out. With `whole`, every line of the file is listed, up to
-/// [`MAX_WHOLE`]. The second value is how many rows were cut off after
-/// [`MAX_LISTED`].
-pub fn listing(diff: &TextDiff, whole: bool) -> (String, usize) {
+/// What of a file's change a listing shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// Every line of the file, not only the changes with [`CONTEXT`]
+    /// lines around each.
+    pub whole: bool,
+    /// The side whose line numbers are shown: the one findings and
+    /// comments name lines on.
+    pub side: Side,
+    /// The first row listed, from 1, as an earlier listing named it; 0
+    /// is the start.
+    pub from: usize,
+}
+
+/// One file's change, listed for the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub text: String,
+    /// The rows not listed after the last one.
+    pub left: usize,
+    /// The row to ask for to read on, when some are left.
+    pub next: Option<usize>,
+}
+
+/// The change of one file for the agent, one line per row: the line's
+/// number on `shown.side`, then `+` for an added line, `-` for a removed
+/// one, and the text. A line the side does not have (a removed line of
+/// the new side) has no number: it cannot be named in its place by the
+/// number of another line. `...` stands for unchanged lines left out.
+///
+/// One listing holds at most [`MAX_LISTED`] rows ([`MAX_WHOLE`] with
+/// `whole`) and [`MAX_LISTED_LENGTH`] bytes, and each line at most
+/// [`MAX_LINE`] characters; the rows after that are read with `from`.
+pub fn listing(diff: &TextDiff, shown: Shown) -> Listing {
     let unified = diff.unified();
-    let most = if whole { MAX_WHOLE } else { MAX_LISTED };
-    let mut shown = vec![whole; unified.len()];
+    let most = if shown.whole { MAX_WHOLE } else { MAX_LISTED };
+    let mut listed = vec![shown.whole; unified.len()];
     for (at, line) in unified.iter().enumerate() {
         if line.kind != LineKind::Unchanged {
             let from = at.saturating_sub(CONTEXT);
             let to = (at + CONTEXT).min(unified.len() - 1);
-            shown[from..=to].fill(true);
+            listed[from..=to].fill(true);
         }
     }
     let text = |lines: &[String], number: Option<usize>| -> String {
-        number
+        let line = number
             .and_then(|number| lines.get(number.checked_sub(1)?))
-            .cloned()
-            .unwrap_or_default()
+            .map(String::as_str)
+            .unwrap_or_default();
+        match line.char_indices().nth(MAX_LINE) {
+            None => line.to_string(),
+            Some((cut, _)) => format!(
+                "{}… ({} more characters)",
+                &line[..cut],
+                line[cut..].chars().count()
+            ),
+        }
     };
-    let mut listing = String::new();
-    let (mut rows, mut cut, mut gap) = (0, 0, false);
+    let mut listing = Listing {
+        text: String::new(),
+        left: 0,
+        next: None,
+    };
+    let (mut row, mut rows, mut gap) = (0, 0, false);
     for (at, line) in unified.iter().enumerate() {
-        if !shown[at] {
+        if !listed[at] {
             gap = true;
             continue;
         }
-        if rows >= most {
-            cut += 1;
+        row += 1;
+        if row < shown.from {
+            gap = false;
+            continue;
+        }
+        if rows >= most || listing.text.len() >= MAX_LISTED_LENGTH {
+            listing.left += 1;
+            listing.next.get_or_insert(row);
             continue;
         }
         if gap && rows > 0 {
-            listing.push_str("   ...\n");
+            listing.text.push_str("   ...\n");
         }
         gap = false;
-        let (sign, number, text) = match line.kind {
-            LineKind::Added => ('+', line.new, text(&diff.new_lines, line.new)),
-            LineKind::Removed => ('-', line.old, text(&diff.old_lines, line.old)),
-            LineKind::Unchanged => (' ', line.new, text(&diff.new_lines, line.new)),
+        let (sign, text) = match line.kind {
+            LineKind::Added => ('+', text(&diff.new_lines, line.new)),
+            LineKind::Removed => ('-', text(&diff.old_lines, line.old)),
+            LineKind::Unchanged => (' ', text(&diff.new_lines, line.new)),
+        };
+        let number = match shown.side {
+            Side::Old => line.old,
+            Side::New => line.new,
         };
         let number = number.map(|number| number.to_string()).unwrap_or_default();
-        listing.push_str(&format!("{number:>6} {sign} {text}\n"));
+        listing
+            .text
+            .push_str(&format!("{number:>6} {sign} {text}\n"));
         rows += 1;
     }
-    (listing, cut)
+    listing
 }
 
 /// A file of instructions the project gives its agents.
@@ -648,6 +748,7 @@ mod tests {
             text: String::new(),
             failed: false,
             findings,
+            earlier: Vec::new(),
         }
     }
 
@@ -783,6 +884,7 @@ mod tests {
             text: String::new(),
             failed: false,
             findings: vec![one.clone(), two.clone()],
+            earlier: Vec::new(),
         };
         store.give(review, &answer).unwrap();
         store
@@ -840,10 +942,18 @@ mod tests {
             }
         }
         let diff = TextDiff::from_patch(parse_patch(&patch), Marks::Auto);
-        let (text, cut) = listing(&diff, false);
-        assert_eq!(cut, 0);
+        let changes = Shown {
+            whole: false,
+            side: Side::New,
+            from: 0,
+        };
+        let listed = listing(&diff, changes);
+        let text = &listed.text;
+        assert_eq!((listed.left, listed.next), (0, None));
+        // A removed line has no number on the new side: it cannot be
+        // named by the number of the line that replaces it.
         assert!(
-            text.starts_with("     1   line 1\n     2 - two\n     2 + TWO\n"),
+            text.starts_with("     1   line 1\n       - two\n     2 + TWO\n"),
             "{text}"
         );
         assert!(
@@ -851,14 +961,248 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("    30 - thirty\n    30 + THIRTY\n"),
+            text.contains("       - thirty\n    30 + THIRTY\n"),
             "{text}"
         );
         assert!(text.ends_with("    38   line 38\n"), "{text}");
         // Whole: every line, no gap.
-        let (whole, cut) = listing(&diff, true);
-        assert_eq!(cut, 0);
-        assert!(!whole.contains("..."), "{whole}");
-        assert!(whole.contains("    15   line 15\n") && whole.ends_with("    40   line 40\n"));
+        let whole = listing(
+            &diff,
+            Shown {
+                whole: true,
+                ..changes
+            },
+        );
+        assert_eq!((whole.left, whole.next), (0, None));
+        assert!(!whole.text.contains("..."), "{}", whole.text);
+        assert!(
+            whole.text.contains("    15   line 15\n") && whole.text.ends_with("    40   line 40\n")
+        );
+        // On the old side, the lines the change adds have no number.
+        let old = listing(
+            &diff,
+            Shown {
+                side: Side::Old,
+                ..changes
+            },
+        );
+        assert!(
+            old.text
+                .starts_with("     1   line 1\n     2 - two\n       + TWO\n"),
+            "{}",
+            old.text
+        );
+
+        // From a row: the rows before it are left out, and a gap is not
+        // shown before the first row listed.
+        let later = listing(
+            &diff,
+            Shown {
+                from: 11,
+                ..changes
+            },
+        );
+        assert!(
+            later
+                .text
+                .starts_with("    10   line 10\n   ...\n    22   line 22\n"),
+            "{}",
+            later.text
+        );
+        let after_gap = listing(
+            &diff,
+            Shown {
+                from: 12,
+                ..changes
+            },
+        );
+        assert!(
+            after_gap.text.starts_with("    22   line 22\n"),
+            "{}",
+            after_gap.text
+        );
+    }
+
+    /// A listing stops at its most rows and says where to read on; read
+    /// from there, the rest follows with nothing lost or twice.
+    #[test]
+    fn a_long_listing_is_read_in_several_calls() {
+        let count = MAX_WHOLE + 3;
+        let mut patch = format!(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,{count} +1,{count} @@\n"
+        );
+        for number in 1..=count {
+            match number {
+                2 => patch += "-two\n+TWO\n",
+                // Short lines: the most rows come before the most bytes.
+                _ => patch += " x\n",
+            }
+        }
+        let diff = TextDiff::from_patch(parse_patch(&patch), Marks::Auto);
+        let whole = Shown {
+            whole: true,
+            side: Side::New,
+            from: 0,
+        };
+        // One row more than lines: the removed one.
+        let first = listing(&diff, whole);
+        assert_eq!(first.text.lines().count(), MAX_WHOLE);
+        assert_eq!((first.left, first.next), (4, Some(MAX_WHOLE + 1)));
+        assert!(
+            first.text.ends_with(&format!("  {}   x\n", MAX_WHOLE - 1)),
+            "{}",
+            &first.text[first.text.len() - 60..]
+        );
+        let rest = listing(
+            &diff,
+            Shown {
+                from: MAX_WHOLE + 1,
+                ..whole
+            },
+        );
+        assert_eq!((rest.left, rest.next), (0, None));
+        assert_eq!(
+            rest.text,
+            format!(
+                "  {}   x\n  {}   x\n  {}   x\n  {}   x\n",
+                MAX_WHOLE,
+                MAX_WHOLE + 1,
+                MAX_WHOLE + 2,
+                MAX_WHOLE + 3
+            )
+        );
+        // The changes alone stop at their own, smaller, most.
+        let mut patch = format!(
+            "diff --git a/f.txt b/f.txt\n--- /dev/null\n+++ b/f.txt\n@@ -0,0 +1,{} @@\n",
+            MAX_LISTED + 1
+        );
+        for number in 1..=MAX_LISTED + 1 {
+            patch += &format!("+line {number}\n");
+        }
+        let added = TextDiff::from_patch(parse_patch(&patch), Marks::Auto);
+        let changes = listing(
+            &added,
+            Shown {
+                whole: false,
+                ..whole
+            },
+        );
+        assert_eq!(changes.text.lines().count(), MAX_LISTED);
+        assert_eq!((changes.left, changes.next), (1, Some(MAX_LISTED + 1)));
+    }
+
+    /// Lines are cut at their most characters, and a listing at its most
+    /// bytes: one call never answers more than a client takes.
+    #[test]
+    fn a_listing_is_bounded_in_characters() {
+        let long = "é".repeat(MAX_LINE + 7);
+        let exact = "é".repeat(MAX_LINE);
+        let rows = 400;
+        let mut patch = format!(
+            "diff --git a/f.txt b/f.txt\n--- /dev/null\n+++ b/f.txt\n@@ -0,0 +1,{} @@\n",
+            rows + 1
+        );
+        patch += &format!("+{exact}\n");
+        for _ in 0..rows {
+            patch += &format!("+{long}\n");
+        }
+        let diff = TextDiff::from_patch(parse_patch(&patch), Marks::Auto);
+        let listed = listing(
+            &diff,
+            Shown {
+                whole: false,
+                side: Side::New,
+                from: 0,
+            },
+        );
+        let lines: Vec<&str> = listed.text.lines().collect();
+        assert_eq!(lines[0], format!("     1 + {exact}"));
+        assert_eq!(lines[1], format!("     2 + {exact}… (7 more characters)"));
+        // It stops with the row that passes the most, not before.
+        let before_last = listed.text.len() - lines[lines.len() - 1].len() - 1;
+        assert!(before_last < MAX_LISTED_LENGTH && listed.text.len() >= MAX_LISTED_LENGTH);
+        assert_eq!(listed.left, rows + 1 - lines.len());
+        assert_eq!(listed.next, Some(lines.len() + 1));
+    }
+
+    /// A new answer, or one saying the review failed, keeps the findings
+    /// of the answer before it that the user has neither kept nor
+    /// dismissed; a finding made again is there once.
+    #[test]
+    fn a_new_answer_keeps_what_the_user_has_not_decided() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = ReviewStore::new(folder.path());
+        let review = "main...topic";
+        let finding = |text: &str| finding(text);
+        let (kept, dismissed, waiting, again) = (
+            finding("Kept."),
+            finding("Dismissed."),
+            finding("Waiting."),
+            finding("Again."),
+        );
+        store.ask(review, ask("R00000001", 10)).unwrap();
+        let first = answer(
+            "R00000001",
+            vec![
+                kept.clone(),
+                dismissed.clone(),
+                waiting.clone(),
+                again.clone(),
+            ],
+        );
+        store.give(review, &first).unwrap();
+        assert!(store.answer(review).unwrap().earlier.is_empty());
+        store.keep(review, &kept.id, "c1").unwrap();
+        store
+            .dismiss(review, std::slice::from_ref(&dismissed.id))
+            .unwrap();
+        let ids = |findings: &[Finding]| -> Vec<String> {
+            findings.iter().map(|one| one.id.clone()).collect()
+        };
+        assert_eq!(
+            ids(&store.pending(review)),
+            [waiting.id.clone(), again.id.clone()]
+        );
+
+        let new = finding("New.");
+        store
+            .give(
+                review,
+                &answer("R00000002", vec![new.clone(), again.clone()]),
+            )
+            .unwrap();
+        let second = store.answer(review).unwrap();
+        assert_eq!(ids(&second.findings), [new.id.clone(), again.id.clone()]);
+        assert_eq!(ids(&second.earlier), [waiting.id.as_str()]);
+        assert_eq!(second.all().count(), 3);
+
+        // A failed answer has no finding of its own, and loses none.
+        let mut failed = answer("R00000003", Vec::new());
+        failed.failed = true;
+        // What the answer says it carries is not taken from it.
+        failed.earlier = vec![kept.clone()];
+        store.give(review, &failed).unwrap();
+        let third = store.answer(review).unwrap();
+        assert!(third.failed && third.findings.is_empty());
+        assert_eq!(
+            ids(&third.earlier),
+            [new.id.clone(), again.id.clone(), waiting.id.clone()]
+        );
+        // Dismissed from there, it is remembered with what it said.
+        store
+            .dismiss(review, std::slice::from_ref(&waiting.id))
+            .unwrap();
+        assert_eq!(store.asked(review).declined[&waiting.id].text, "Waiting.");
+        assert_eq!(ids(&store.pending(review)), [new.id, again.id]);
+    }
+
+    /// A review is waited for half an hour.
+    #[test]
+    fn a_review_s_ask_expires_when_the_app_stops_waiting() {
+        let asked = ask("R00000001", 5_000);
+        let patience = 30 * 60 * 1000;
+        assert!(!asked.expired(0));
+        assert!(!asked.expired(5_000 + patience - 1));
+        assert!(asked.expired(5_000 + patience));
     }
 }

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -57,13 +58,26 @@ impl Kind {
         }
     }
 
-    /// The kind the ask `id` is of, by its first letter.
+    /// The kind the ask `id` is of, by its first letter. The id comes
+    /// from the agent: any text.
     pub fn of(id: &str) -> Option<Kind> {
-        let hexadecimal = id.len() == 9 && id[1..].bytes().all(|byte| byte.is_ascii_hexdigit());
-        match id.chars().next() {
-            Some('O') if hexadecimal => Some(Kind::Opinion),
-            Some('P') if hexadecimal => Some(Kind::Plan),
-            _ => None,
+        let mut characters = id.chars();
+        let kind = match characters.next()? {
+            'O' => Kind::Opinion,
+            'P' => Kind::Plan,
+            _ => return None,
+        };
+        let digits = characters.as_str();
+        (digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(kind)
+    }
+
+    /// How long an ask of this kind is printed to a watching session: as
+    /// long as the app waits for its answer. A plan waits longer, since
+    /// the session writes it when what it was doing can be paused.
+    pub fn patience(self) -> Duration {
+        match self {
+            Kind::Opinion => Duration::from_secs(10 * 60),
+            Kind::Plan => Duration::from_secs(30 * 60),
         }
     }
 }
@@ -135,6 +149,12 @@ impl AdviceAsk {
         let seed = format!("{}\n{review}\n{subject}\n{now}", kind.word());
         format!("{}{:08x}", kind.letter(), fnv(seed.as_bytes()) as u32)
     }
+
+    /// Asked its kind's [`Kind::patience`] before `now` (milliseconds
+    /// since 1970) or earlier: no session is told of it any more.
+    pub fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.at) >= self.kind.patience().as_millis() as u64
+    }
 }
 
 /// What the agent thinks of the remark.
@@ -199,6 +219,24 @@ impl PlanState {
             PlanState::Approved => "approved",
             PlanState::Done => "done",
             PlanState::Dropped => "dropped",
+        }
+    }
+
+    /// Whether a plan standing at `earlier` (`None`: no plan is kept
+    /// yet) may be said to stand here next. A plan starts proposed; the
+    /// user approves or drops what was proposed; only an approved plan
+    /// is done, and a plan done stays so. Proposed again, an approved or
+    /// dropped plan waits for the user once more. The same state twice
+    /// changes nothing.
+    pub fn follows(self, earlier: Option<PlanState>) -> bool {
+        use PlanState::{Approved, Done, Dropped, Proposed};
+        match (earlier, self) {
+            (None, next) => next == Proposed,
+            (Some(earlier), next) if earlier == next => true,
+            (Some(Proposed), Approved | Dropped) => true,
+            (Some(Approved), Done | Dropped | Proposed) => true,
+            (Some(Dropped), Proposed) => true,
+            _ => false,
         }
     }
 }
@@ -490,9 +528,54 @@ mod tests {
         assert_eq!(Kind::of(&plan), Some(Kind::Plan));
         assert_ne!(opinion[1..], plan[1..]);
         // Not a conflict's, lines' or a review's id.
-        for other in ["c12", "L0000abcd", "R1a2b3c4d", "Pzzzzzzzz", "P1234", ""] {
+        for other in [
+            "c12",
+            "L0000abcd",
+            "R1a2b3c4d",
+            "Pzzzzzzzz",
+            "P1234",
+            "",
+            "P1a2b3c4d5",
+            // Nine bytes that do not start on a letter of one byte: the
+            // id is the agent's, any text.
+            "é1234567",
+            "P123456é",
+            "Pé123456",
+        ] {
             assert_eq!(Kind::of(other), None, "{other}");
         }
+    }
+
+    /// An opinion is waited for ten minutes and a plan thirty: after
+    /// that the ask is no longer told to a session.
+    #[test]
+    fn an_ask_expires_when_the_app_stops_waiting() {
+        let minutes = |count: u64| count * 60 * 1000;
+        let opinion = ask(Kind::Opinion, "T1", 5_000);
+        assert!(!opinion.expired(0));
+        assert!(!opinion.expired(5_000 + minutes(10) - 1));
+        assert!(opinion.expired(5_000 + minutes(10)));
+        let plan = ask(Kind::Plan, "T1", 5_000);
+        assert!(!plan.expired(5_000 + minutes(30) - 1));
+        assert!(plan.expired(5_000 + minutes(30)));
+    }
+
+    /// A plan starts proposed, is approved or dropped by the user, and
+    /// is done only once approved.
+    #[test]
+    fn a_plan_moves_from_one_state_to_those_that_follow_it() {
+        use PlanState::{Approved, Done, Dropped, Proposed};
+        let all = [Proposed, Approved, Done, Dropped];
+        let allowed = |earlier: Option<PlanState>| -> Vec<PlanState> {
+            all.into_iter()
+                .filter(|next| next.follows(earlier))
+                .collect()
+        };
+        assert_eq!(allowed(None), [Proposed]);
+        assert_eq!(allowed(Some(Proposed)), [Proposed, Approved, Dropped]);
+        assert_eq!(allowed(Some(Approved)), [Proposed, Approved, Done, Dropped]);
+        assert_eq!(allowed(Some(Done)), [Done]);
+        assert_eq!(allowed(Some(Dropped)), [Proposed, Dropped]);
     }
 
     #[test]

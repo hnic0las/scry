@@ -123,6 +123,18 @@ struct Subject {
     said: Vec<Said>,
 }
 
+/// How long the app waits for an opinion, or with `plan` for a plan,
+/// before it says no answer came, in seconds: as long as the ask is told
+/// to a session.
+#[uniffi::export]
+pub fn advice_patience_seconds(plan: bool) -> u64 {
+    let kind = match plan {
+        true => scry_core::advice::Kind::Plan,
+        false => scry_core::advice::Kind::Opinion,
+    };
+    kind.patience().as_secs()
+}
+
 #[uniffi::export]
 impl ChangeSet {
     /// Where the opinions and plans of the review stand: read from the

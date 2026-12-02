@@ -55,7 +55,7 @@ struct AgentReviewBlock: View {
                     } icon: {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(Theme.Severity.warning)
                     }
-                    detail("Nothing came back after half an hour. Look at your Claude Code session: it may be busy or waiting for you.")
+                    detail("Nothing came back after half an hour. Look at your Claude Code session: it may be busy or waiting for you. A session opened now would not pick this ask up: cancel it and ask again.")
                     Button("Cancel") { Task { await viewModel.cancelReview() } }
                 }
                 earlier

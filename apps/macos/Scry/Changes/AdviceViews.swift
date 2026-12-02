@@ -101,8 +101,8 @@ struct AdviceBlock: View {
                     cancel
                 }
                 detail(plan
-                    ? "Look at your Claude Code session: it writes the plan when what it was doing can be paused."
-                    : "Nothing came back after ten minutes. Look at your Claude Code session: it may be busy or waiting for you.")
+                    ? "Nothing came back after half an hour. Look at your Claude Code session: it writes the plan when what it was doing can be paused. A session opened now would not pick this ask up: cancel it and ask again."
+                    : "Nothing came back after ten minutes. Look at your Claude Code session: it may be busy or waiting for you. A session opened now would not pick this ask up: cancel it and ask again.")
                 earlier
             }
         case .failed(let answer):

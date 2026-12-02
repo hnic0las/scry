@@ -73,8 +73,16 @@ struct AgentReviewTests {
         #expect(viewModel.reviewState == .noSession(range: "All changes"))
         #expect(viewModel.reviewingNote == nil)
 
-        source.review.watching = true
+        // Half an hour, as long as the ask is told to a session: after
+        // that no answer comes, with a session watching or not.
+        #expect(ChangesViewModel.reviewPatience == 1_800)
+        clock.seconds = 1_000 + ChangesViewModel.reviewPatience - 1
+        await viewModel.refreshAgentReview()
+        #expect(viewModel.reviewState == .noSession(range: "All changes"))
         clock.seconds = 1_000 + ChangesViewModel.reviewPatience
+        await viewModel.refreshAgentReview()
+        #expect(viewModel.reviewState == .noAnswer)
+        source.review.watching = true
         await viewModel.refreshAgentReview()
         #expect(viewModel.reviewState == .noAnswer)
 
@@ -115,6 +123,24 @@ struct AgentReviewTests {
         await viewModel.refreshAgentReview()
         #expect(viewModel.findingsSummary == "No finding on All changes.")
         #expect(viewModel.cards(underRow: row(viewModel, newLine: 3)) == nil)
+
+        // A new answer leaves what the user had not decided on: counted
+        // apart, and shown under its lines like the others.
+        source.answerReview([
+            FakeChanges.finding("F4", "Sources/Sync/SyncQueue.swift", 1, severity: .high),
+            FakeChanges.finding("F2", "Sources/Sync/SyncEngine.swift", 2, 3, severity: .low, earlier: true),
+        ])
+        await viewModel.refreshAgentReview()
+        #expect(viewModel.findingsSummary
+            == "1 finding on All changes: 1 high. 1 from an earlier review still waits.")
+        #expect(viewModel.pendingFindingCount == 2)
+        #expect(viewModel.cards(underRow: row(viewModel, newLine: 3))?.findings.map(\.finding.id) == ["F2"])
+        source.answerReview([
+            FakeChanges.finding("F1", "Sources/Sync/SyncEngine.swift", 4, earlier: true),
+            FakeChanges.finding("F2", "Sources/Sync/SyncEngine.swift", 2, 3, earlier: true),
+        ], failed: "The range could not be read.")
+        await viewModel.refreshAgentReview()
+        #expect(viewModel.findingsSummary == "No finding on All changes. 2 from an earlier review still wait.")
     }
 
     /// Keep makes a finding a private draft of the user's, which says

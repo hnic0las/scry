@@ -717,6 +717,7 @@ mod tests {
                     text: String::new(),
                     failed: false,
                     findings: found.to_vec(),
+                    earlier: Vec::new(),
                 },
             )
             .unwrap();
@@ -754,6 +755,14 @@ mod tests {
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].text, "Why shout?");
         assert_eq!(comments[0].from.as_deref(), Some("claude-code 2.1.330"));
+        // The comment written and the finding not marked as kept, as
+        // when the second write failed: kept again, it is the same
+        // comment, not another.
+        store.unkeep("main...feature", &comment).unwrap();
+        assert_eq!(all.agent_review().findings[0].state, FindingState::Pending);
+        assert_eq!(first.keep_finding(found[0].id.clone()).unwrap(), comment);
+        assert_eq!(all.review_comments().len(), 1);
+        assert_eq!(all.agent_review().findings[0].state, FindingState::Kept);
         all.dismiss_findings(vec![found[1].id.clone()]).unwrap();
         let states: Vec<FindingState> = all
             .agent_review()
@@ -773,6 +782,54 @@ mod tests {
         let anew = first.keep_finding(found[0].id.clone()).unwrap();
         assert_eq!(all.review_comments().len(), 1);
         assert_eq!(all.review_comments()[0].id, anew);
+
+        // A new answer: what the user had not decided on stays, marked
+        // as from an earlier review, where it was in its file.
+        let again = all.ask_review("All changes".into()).unwrap();
+        let new = Finding::new(
+            "a.txt",
+            Side::New,
+            2,
+            vec!["two".into()],
+            Severity::Medium,
+            "Two of what?",
+        );
+        store
+            .give(
+                "main...feature",
+                &ReviewAnswer {
+                    id: again,
+                    by: String::from("claude-code 2.1.330"),
+                    at: 60,
+                    range: ask.range.clone(),
+                    tip: ask.tip.clone(),
+                    merge_base: ask.merge_base.clone(),
+                    text: String::new(),
+                    failed: false,
+                    findings: vec![new.clone()],
+                    earlier: Vec::new(),
+                },
+            )
+            .unwrap();
+        let shown: Vec<(String, bool)> = all
+            .agent_review()
+            .findings
+            .into_iter()
+            .map(|one| (one.id, one.earlier))
+            .collect();
+        assert_eq!(
+            shown,
+            [(new.id.clone(), false), (found[1].id.clone(), true)]
+        );
+        let placed: Vec<(u32, bool)> = all
+            .file_findings(0)
+            .into_iter()
+            .map(|one| (one.first, one.finding.earlier))
+            .collect();
+        assert_eq!(placed, [(2, false), (1, true)]);
+        // An earlier finding is kept like the others.
+        let late = all.keep_finding(found[1].id.clone()).unwrap();
+        assert!(all.review_comments().iter().any(|one| one.id == late));
 
         // Asked again and taken back: the answer stays.
         all.ask_review("All changes".into()).unwrap();

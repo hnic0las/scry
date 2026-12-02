@@ -117,6 +117,16 @@ impl Watch {
     /// The asks of the stop `git` is at that this watch has not returned
     /// yet, oldest first; the first call returns the ones already waiting.
     pub fn poll(&mut self, git: &dyn Git) -> Result<Vec<OpenAsk>, GitError> {
+        self.poll_at(git, SystemTime::now())
+    }
+
+    /// The same at `now`. A review, an opinion or a plan asked longer ago
+    /// than the app waits for it is not returned: a session opened the
+    /// next day does not start on what was asked the day before.
+    pub fn poll_at(&mut self, git: &dyn Git, now: SystemTime) -> Result<Vec<OpenAsk>, GitError> {
+        let now = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
         let signature = self.signature();
         // An ask left to a watcher that is gone since is read again.
         let orphaned = self
@@ -165,6 +175,7 @@ impl Watch {
                 self.reviews_asked
                     .open_asks()
                     .into_iter()
+                    .filter(|(_, ask)| !ask.expired(now))
                     .map(|(review, ask)| {
                         let ask = Ask {
                             conflict: ask.id,
@@ -180,18 +191,23 @@ impl Watch {
             // An opinion or a plan on a comment: its file is the
             // review's two branches, its id starts with O or P.
             let folder = self.advice.folder().to_path_buf();
-            open.extend(self.advice.open_asks().into_iter().map(|(review, ask)| {
-                let ask = Ask {
-                    conflict: ask.id,
-                    kind: match ask.kind {
-                        advice::Kind::Opinion => AskKind::Opinion,
-                        advice::Kind::Plan => AskKind::Plan,
-                    },
-                    at: ask.at,
-                    edited: None,
-                };
-                (folder.clone(), OpenAsk { path: review, ask })
-            }));
+            let waiting = self.advice.open_asks().into_iter();
+            open.extend(
+                waiting
+                    .filter(|(_, ask)| !ask.expired(now))
+                    .map(|(review, ask)| {
+                        let ask = Ask {
+                            conflict: ask.id,
+                            kind: match ask.kind {
+                                advice::Kind::Opinion => AskKind::Opinion,
+                                advice::Kind::Plan => AskKind::Plan,
+                            },
+                            at: ask.at,
+                            edited: None,
+                        };
+                        (folder.clone(), OpenAsk { path: review, ask })
+                    }),
+            );
         }
         if any_ask(Some(self.lines.folder())) {
             // Lines of the Changes window: an Explain like the others,
@@ -678,7 +694,8 @@ mod tests {
         let git_dir = git_dir(&git).unwrap();
         let store = ReviewStore::new(&git_dir);
         let mut watch = Watch::new(&git_dir);
-        assert!(watch.poll(&git).unwrap().is_empty());
+        let soon = SystemTime::UNIX_EPOCH + Duration::from_millis(40);
+        assert!(watch.poll_at(&git, soon).unwrap().is_empty());
 
         let ask = ReviewAsk {
             id: String::from("R1a2b3c4d"),
@@ -692,13 +709,13 @@ mod tests {
             at: 10,
         };
         store.ask("main...feature/topic", ask.clone()).unwrap();
-        let open = watch.poll(&git).unwrap();
+        let open = watch.poll_at(&git, soon).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(
             line(&open[0]),
             "Scry asks: review main...feature/topic R1a2b3c4d"
         );
-        assert!(watch.poll(&git).unwrap().is_empty());
+        assert!(watch.poll_at(&git, soon).unwrap().is_empty());
 
         store
             .give(
@@ -713,10 +730,11 @@ mod tests {
                     text: String::new(),
                     failed: false,
                     findings: Vec::new(),
+                    earlier: Vec::new(),
                 },
             )
             .unwrap();
-        assert!(Watch::new(&git_dir).poll(&git).unwrap().is_empty());
+        assert!(Watch::new(&git_dir).poll_at(&git, soon).unwrap().is_empty());
     }
 
     /// An opinion and a plan asked about a comment are printed with the
@@ -730,7 +748,8 @@ mod tests {
         let git_dir = git_dir(&git).unwrap();
         let store = AdviceStore::new(&git_dir);
         let mut watch = Watch::new(&git_dir);
-        assert!(watch.poll(&git).unwrap().is_empty());
+        let soon = SystemTime::UNIX_EPOCH + Duration::from_millis(40);
+        assert!(watch.poll_at(&git, soon).unwrap().is_empty());
 
         let ask = |kind: Kind, id: &str, at: u64| AdviceAsk {
             id: id.to_string(),
@@ -760,7 +779,12 @@ mod tests {
         store
             .ask("main...feature/topic", ask(Kind::Plan, "P1a2b3c4d", 20))
             .unwrap();
-        let lines: Vec<String> = watch.poll(&git).unwrap().iter().map(line).collect();
+        let lines: Vec<String> = watch
+            .poll_at(&git, soon)
+            .unwrap()
+            .iter()
+            .map(line)
+            .collect();
         assert_eq!(
             lines,
             [
@@ -768,7 +792,7 @@ mod tests {
                 "Scry asks: plan main...feature/topic P1a2b3c4d"
             ]
         );
-        assert!(watch.poll(&git).unwrap().is_empty());
+        assert!(watch.poll_at(&git, soon).unwrap().is_empty());
 
         store
             .give(
@@ -787,12 +811,94 @@ mod tests {
             )
             .unwrap();
         let lines: Vec<String> = Watch::new(&git_dir)
-            .poll(&git)
+            .poll_at(&git, soon)
             .unwrap()
             .iter()
             .map(line)
             .collect();
         assert_eq!(lines, ["Scry asks: plan main...feature/topic P1a2b3c4d"]);
+    }
+
+    /// An ask is printed as long as the app waits for it: a review or a
+    /// plan for half an hour, an opinion for ten minutes. A session
+    /// opened later is not told of it, and one made now is, by the clock.
+    #[test]
+    fn an_ask_nobody_waits_for_any_more_is_not_printed() {
+        use crate::advice::{AdviceAsk, AdviceStore, Kind};
+        use crate::agent_review::{PATIENCE, ReviewAsk, ReviewStore};
+        let repo = tempfile::tempdir().unwrap();
+        let git = crate::git::GitCli::new(repo.path().to_path_buf());
+        git.run(&["init", "--quiet"]).unwrap();
+        let git_dir = git_dir(&git).unwrap();
+        let review = |id: &str, at: u64| ReviewAsk {
+            id: id.to_string(),
+            branch: String::from("topic"),
+            base: String::from("main"),
+            range: String::from("All changes"),
+            old: String::from("aaa"),
+            new: String::from("bbb"),
+            tip: String::from("bbb"),
+            merge_base: String::from("aaa"),
+            at,
+        };
+        let advice = |kind: Kind, id: &str, subject: &str| AdviceAsk {
+            id: id.to_string(),
+            kind,
+            subject: subject.to_string(),
+            path: String::from("src/a.rs"),
+            side: crate::comments::Side::New,
+            first: 1,
+            last: 1,
+            on: Vec::new(),
+            outdated: false,
+            said: Vec::new(),
+            excerpt: String::new(),
+            branch: String::from("topic"),
+            base: String::from("main"),
+            old: String::from("aaa"),
+            new: String::from("bbb"),
+            pull: None,
+            at: 1_000,
+        };
+        let reviews = ReviewStore::new(&git_dir);
+        reviews
+            .ask("main...topic", review("R00000001", 1_000))
+            .unwrap();
+        let advices = AdviceStore::new(&git_dir);
+        advices
+            .ask("main...topic", advice(Kind::Opinion, "O00000001", "T1"))
+            .unwrap();
+        advices
+            .ask("main...topic", advice(Kind::Plan, "P00000001", "T1"))
+            .unwrap();
+        let ids = |after: Duration| -> Vec<String> {
+            let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000) + after;
+            let open = Watch::new(&git_dir).poll_at(&git, now).unwrap();
+            open.into_iter().map(|open| open.ask.conflict).collect()
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(ids(Duration::ZERO), ["R00000001", "O00000001", "P00000001"]);
+        assert_eq!(
+            ids(Kind::Opinion.patience() - second),
+            ["R00000001", "O00000001", "P00000001"]
+        );
+        assert_eq!(ids(Kind::Opinion.patience()), ["R00000001", "P00000001"]);
+        assert_eq!(ids(PATIENCE - second), ["R00000001", "P00000001"]);
+        assert!(ids(PATIENCE).is_empty());
+
+        // By the clock: what was asked in 1970 is gone, what is asked now
+        // is printed.
+        assert!(Watch::new(&git_dir).poll(&git).unwrap().is_empty());
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        reviews
+            .ask("main...topic", review("R00000002", now))
+            .unwrap();
+        let open = Watch::new(&git_dir).poll(&git).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].ask.conflict, "R00000002");
     }
 
     /// With two sessions watching, an ask is returned to one of them;

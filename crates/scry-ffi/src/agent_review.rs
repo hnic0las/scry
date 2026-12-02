@@ -49,6 +49,9 @@ pub struct ReviewFinding {
     /// Markdown.
     pub text: String,
     pub state: FindingState,
+    /// From an answer before the last one: the user had not decided on
+    /// it when the last answer came, so it stays.
+    pub earlier: bool,
 }
 
 /// A finding where it shows in the file as a range has it.
@@ -97,8 +100,16 @@ pub struct AgentReview {
     /// The last answer, kept while a new ask waits.
     pub answer: Option<AgentReviewAnswer>,
     /// The last answer's findings, in reading order, whatever the user
-    /// did with them.
+    /// did with them, then those of earlier answers the user has not
+    /// decided on.
     pub findings: Vec<ReviewFinding>,
+}
+
+/// How long the app waits for a review before it says no answer came,
+/// in seconds: as long as the ask is told to a session.
+#[uniffi::export]
+pub fn review_patience_seconds() -> u64 {
+    core::PATIENCE.as_secs()
 }
 
 /// What the agent's review needs of the change.
@@ -133,7 +144,7 @@ fn refused() -> ScryError {
     }
 }
 
-fn finding(found: &core::Finding, asked: &core::Asked) -> ReviewFinding {
+fn finding(found: &core::Finding, asked: &core::Asked, earlier: bool) -> ReviewFinding {
     ReviewFinding {
         id: found.id.clone(),
         path: found.path.clone(),
@@ -152,7 +163,14 @@ fn finding(found: &core::Finding, asked: &core::Asked) -> ReviewFinding {
             core::State::Dismissed => FindingState::Dismissed,
             core::State::Kept => FindingState::Kept,
         },
+        earlier,
     }
+}
+
+/// Each finding of `answer`, with whether it is from an earlier answer.
+fn each(answer: &core::ReviewAnswer) -> impl Iterator<Item = (&core::Finding, bool)> {
+    let last = answer.findings.iter().map(|found| (found, false));
+    last.chain(answer.earlier.iter().map(|found| (found, true)))
 }
 
 #[uniffi::export]
@@ -181,8 +199,8 @@ impl ChangeSet {
             asked_range: waiting.map(|ask| ask.range.clone()),
             findings: answer
                 .iter()
-                .flat_map(|answer| &answer.findings)
-                .map(|found| finding(found, &asked))
+                .flat_map(each)
+                .map(|(found, earlier)| finding(found, &asked, earlier))
                 .collect(),
             answer: answer.map(|answer| AgentReviewAnswer {
                 by_name: records::agent_name(&answer.by),
@@ -210,10 +228,8 @@ impl ChangeSet {
         let Some(answer) = store.answer(&reviewed.key()) else {
             return Vec::new();
         };
-        let on_file: Vec<&core::Finding> = answer
-            .findings
-            .iter()
-            .filter(|found| found.path == file.path)
+        let on_file: Vec<(&core::Finding, bool)> = each(&answer)
+            .filter(|(found, _)| found.path == file.path)
             .collect();
         if on_file.is_empty() {
             return Vec::new();
@@ -224,7 +240,7 @@ impl ChangeSet {
         let asked = store.asked(&reviewed.key());
         on_file
             .into_iter()
-            .map(|found| {
+            .map(|(found, earlier)| {
                 let lines = match found.side {
                     comments::Side::Old => &text.old_lines,
                     comments::Side::New => &text.new_lines,
@@ -235,7 +251,7 @@ impl ChangeSet {
                         Place::Outdated { first, last } => (first, last, true),
                     };
                 PlacedFinding {
-                    finding: finding(found, &asked),
+                    finding: finding(found, &asked, earlier),
                     first: first as u32,
                     last: last as u32,
                     outdated,
@@ -303,7 +319,7 @@ impl ChangeSet {
         let answer = store.answer(&key);
         let found = answer
             .iter()
-            .flat_map(|answer| &answer.findings)
+            .flat_map(core::ReviewAnswer::all)
             .find(|found| found.id == id)
             .ok_or_else(|| ScryError::Refused {
                 message: String::from("This finding is no longer in the review."),
@@ -320,6 +336,30 @@ impl ChangeSet {
             return Ok(comment.clone());
         }
         let by = answer.as_ref().map(|answer| answer.by.clone());
+        // The comment is written, then the finding marked as kept. When
+        // the second failed, the call made again finds the comment and
+        // does not write it twice.
+        let kept = store.asked(&key).kept;
+        let written = self
+            .changed_comments()?
+            .all()
+            .iter()
+            .find(|comment| {
+                comment.from.is_some()
+                    && comment.path == found.path
+                    && comment.side == found.side
+                    && comment.first == found.first
+                    && comment.on == found.on
+                    && comment.text == found.text
+                    && !kept.values().any(|kept| kept == &comment.id)
+            })
+            .map(|comment| comment.id.clone());
+        if let Some(comment) = written {
+            store
+                .keep(&key, &id, &comment)
+                .map_err(|error| failed(format!("The finding could not be kept: {error}")))?;
+            return Ok(comment);
+        }
         let comment = self
             .changed_comments()?
             .add_from(

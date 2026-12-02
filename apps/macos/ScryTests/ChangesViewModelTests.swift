@@ -288,11 +288,12 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
 
     static func finding(
         _ id: String, _ path: String, _ first: UInt32, _ last: UInt32? = nil,
-        severity: FindingSeverity = .medium, text: String = "Is this right?"
+        severity: FindingSeverity = .medium, text: String = "Is this right?", earlier: Bool = false
     ) -> ReviewFinding {
         ReviewFinding(
             id: id, path: path, oldSide: false, first: first, last: last ?? first,
-            on: (first...(last ?? first)).map { "line \($0)" }, severity: severity, text: text, state: .pending
+            on: (first...(last ?? first)).map { "line \($0)" }, severity: severity, text: text, state: .pending,
+            earlier: earlier
         )
     }
 

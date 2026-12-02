@@ -366,8 +366,17 @@ struct PullRequestsTests {
         source.advised.watching = false
         await viewModel.refreshAdvice()
         #expect(viewModel.adviceShown("T1", plan: false) == .noSession)
+        // Ten minutes for an opinion and thirty for a plan, as long as
+        // the ask is told to a session: after that no answer comes, with
+        // a session watching or not.
+        #expect(ChangesViewModel.opinionPatience == 600 && ChangesViewModel.planPatience == 1_800)
+        clock.seconds += ChangesViewModel.opinionPatience - 43
+        await viewModel.refreshAdvice()
+        #expect(viewModel.adviceShown("T1", plan: false) == .noSession)
+        clock.seconds += 1
+        await viewModel.refreshAdvice()
+        #expect(viewModel.adviceShown("T1", plan: false) == .noAnswer)
         source.advised.watching = true
-        clock.seconds += ChangesViewModel.opinionPatience
         await viewModel.refreshAdvice()
         #expect(viewModel.adviceShown("T1", plan: false) == .noAnswer)
 
