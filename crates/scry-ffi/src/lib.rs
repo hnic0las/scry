@@ -43,6 +43,7 @@ mod cli_command;
 mod file_blame;
 mod history;
 mod line_explain;
+mod markdown;
 mod pull_request;
 #[cfg(test)]
 mod test_repo;
@@ -2453,7 +2454,7 @@ fn cell(cell: layout::Cell) -> Cell {
     }
 }
 
-fn span(span: highlight::Span) -> Span {
+pub(crate) fn span(span: highlight::Span) -> Span {
     Span {
         start: span.start as u32,
         end: span.end as u32,

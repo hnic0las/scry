@@ -163,11 +163,17 @@ struct AdviceBlock: View {
     @ViewBuilder
     private func text(_ answer: AdviceAnswer) -> some View {
         let long = plan && answer.text.split(separator: "\n", omittingEmptySubsequences: false).count > Self.foldedLines
-        Text(CommentCard.rendered(answer.text))
-            .font(.system(size: 13))
-            .textSelection(.enabled)
-            .lineLimit(long && !expanded ? Self.foldedLines : nil)
-            .fixedSize(horizontal: false, vertical: true)
+        Group {
+            if long && !expanded {
+                Text(MarkdownText.flat(answer.text))
+                    .lineLimit(Self.foldedLines)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                MarkdownText(text: answer.text)
+            }
+        }
+        .font(.system(size: 13))
+        .textSelection(.enabled)
         if long {
             Button(expanded ? "Show Less" : "Show All") { expanded.toggle() }
                 .buttonStyle(.link)
@@ -179,7 +185,7 @@ struct AdviceBlock: View {
     @ViewBuilder
     private var earlier: some View {
         if let answer = session.adviceEarlier(subject, plan: plan) {
-            Text(CommentCard.rendered(answer.text))
+            Text(MarkdownText.flat(answer.text))
                 .font(Metrics.callout)
                 .foregroundStyle(Theme.Surfaces.textSecondary)
                 .lineLimit(4)

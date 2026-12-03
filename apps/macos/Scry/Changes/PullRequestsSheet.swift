@@ -393,9 +393,8 @@ struct PullPageBody: View {
                     Text("No description.")
                         .foregroundStyle(Theme.Surfaces.textTertiary)
                 } else {
-                    Text(CommentCard.rendered(PullRequestsViewModel.readable(page.body)))
+                    MarkdownText(text: page.body, page: page.url)
                         .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if !page.reviewers.isEmpty {
@@ -447,9 +446,8 @@ struct PullPageBody: View {
                                         .monospacedDigit()
                                 }
                                 if !remark.text.isEmpty {
-                                    Text(CommentCard.rendered(PullRequestsViewModel.readable(remark.text)))
+                                    MarkdownText(text: remark.text, page: remark.url)
                                         .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }

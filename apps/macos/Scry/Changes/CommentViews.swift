@@ -271,10 +271,9 @@ struct CommentCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 5).fill(Theme.Surfaces.sidebar))
             }
-            Text(CommentCard.rendered(comment.text))
+            MarkdownText(text: comment.text, replaced: comment.on)
                 .font(.system(size: 13))
                 .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
             AdviceBlocks(session: session, subject: comment.id)
             HStack(spacing: 12) {
                 Text(placed.outdated
@@ -329,19 +328,6 @@ struct CommentCard: View {
         .frame(height: 28)
     }
 
-    /// The comment's Markdown as it reads: emphasis, code and links;
-    /// line breaks kept. A text that is not Markdown shows as typed.
-    static func rendered(_ text: String) -> AttributedString {
-        if let done = renderedCache[text] { return done }
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        let done = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-        // Read once per text, not at each drawing of the card.
-        if renderedCache.count > 500 { renderedCache.removeAll() }
-        renderedCache[text] = done
-        return done
-    }
-
-    @MainActor private static var renderedCache: [String: AttributedString] = [:]
 }
 
 /// A thread of the pull request under its lines, as GitHub has it: the
@@ -442,10 +428,9 @@ struct ThreadCard: View {
                         }
                     }
                     .lineLimit(1)
-                    Text(CommentCard.rendered(comment.text))
+                    MarkdownText(text: comment.text, page: comment.url, replaced: thread.on)
                         .font(.system(size: 13))
                         .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.leading, index == 0 ? 0 : 12)
                 .overlay(alignment: .leading) {
@@ -525,9 +510,8 @@ struct ThreadCard: View {
                     .foregroundStyle(Theme.Surfaces.textSecondary)
             }
             .lineLimit(1)
-            Text(CommentCard.rendered(text))
+            MarkdownText(text: text, replaced: thread.on)
                 .font(.system(size: 13))
-                .fixedSize(horizontal: false, vertical: true)
         }
         .opacity(0.55)
         .padding(.leading, 12)
@@ -762,7 +746,7 @@ struct CommentsSection: View {
                     Text(item.state).font(Metrics.caption).lineLimit(1).fixedSize()
                 }
                 .foregroundStyle(Theme.Surfaces.textSecondary)
-                Text(CommentCard.rendered(item.text))
+                Text(MarkdownText.flat(item.text))
                     .font(Metrics.callout)
                     .foregroundStyle(Theme.Surfaces.text)
                     .lineLimit(2)

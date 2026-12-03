@@ -67,10 +67,9 @@ struct AgentReviewBlock: View {
                         .font(Metrics.callout)
                         .fixedSize(horizontal: false, vertical: true)
                     if !answer.text.isEmpty {
-                        Text(CommentCard.rendered(answer.text))
+                        MarkdownText(text: answer.text)
                             .font(Metrics.callout)
                             .foregroundStyle(Theme.Surfaces.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
                     footer(answer)
@@ -350,10 +349,9 @@ struct FindingCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 5).fill(Theme.Surfaces.sidebar))
             }
-            Text(CommentCard.rendered(finding.text))
+            MarkdownText(text: finding.text, replaced: finding.on)
                 .font(.system(size: 13))
                 .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
             // A narrow column drops the note, then the keys, before a
             // button is cut.
             ViewThatFits(in: .horizontal) {

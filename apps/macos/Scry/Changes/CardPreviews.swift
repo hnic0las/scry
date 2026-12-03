@@ -22,6 +22,44 @@ enum PreviewCards {
         ]
     )
 
+    static let markdownThread = ReviewThread(
+        id: "T2", path: "Sources/Sync/SyncEngine.swift", oldSide: false, first: 20, last: 20,
+        on: ["        outbox.removeAll()"], resolved: false, canReply: true, canResolve: true,
+        comments: [
+            ThreadComment(author: "priya", text: """
+            ### Dropped items
+            This drops what was **not sent** yet, see #42 and @sam's note at https://example.com/notes.
+
+            > [!WARNING]
+            > A crash here loses the *whole* outbox.
+
+            - [x] keep the batch
+            - [ ] retry on a timeout
+              1. once
+              2. then ~~never~~ give up
+
+            ```swift
+            // Keep what failed for the next flush.
+            let failed = outbox.filter { !$0.sent }
+            ```
+
+            ```suggestion
+                    outbox.removeAll { $0.sent }
+            ```
+
+            | Case | Kept |
+            |:--|--:|
+            | sent | `0` |
+            | failed | **all** |
+
+            <details><summary>Logs</summary>
+
+            ![the crash](https://example.com/crash.png)
+            </details>
+            """, age: "2 h", url: "https://github.com/octo/sync/pull/7#discussion_r1"),
+        ]
+    )
+
     static let finding = ReviewFinding(
         id: "F1", path: "Sources/Sync/SyncEngine.swift", oldSide: false, first: 8, last: 9,
         on: [], severity: .medium, text: "`flush` stops at the first item that fails: the rest of the batch waits for the next flush.",
@@ -97,6 +135,31 @@ enum PreviewCards {
         placed: PlacedThread(thread: PreviewCards.thread, first: 20, last: 20, outdated: false),
         folded: false, replying: false, reply: .constant(""), canSendReply: false,
         canReply: true, canStartReply: false, resolving: true, canResolve: false, error: nil,
+        session: ReviewSessionModel(), toggleFold: {}, startReply: {}, cancelReply: {}, sendReply: {},
+        setResolved: { _ in }
+    )
+    .padding(12)
+    .background(Theme.Surfaces.sidebar)
+    .preferredColorScheme(.dark)
+}
+
+#Preview("A thread in Markdown", traits: .fixedLayout(width: 640, height: 720)) {
+    ThreadCard(
+        placed: PlacedThread(thread: PreviewCards.markdownThread, first: 20, last: 20, outdated: false),
+        folded: false, replying: false, reply: .constant(""), canSendReply: false,
+        canReply: true, canStartReply: true, canResolve: true, error: nil,
+        session: ReviewSessionModel(), toggleFold: {}, startReply: {}, cancelReply: {}, sendReply: {},
+        setResolved: { _ in }
+    )
+    .padding(12)
+    .background(Theme.Surfaces.sidebar)
+}
+
+#Preview("A thread in Markdown, dark", traits: .fixedLayout(width: 640, height: 720)) {
+    ThreadCard(
+        placed: PlacedThread(thread: PreviewCards.markdownThread, first: 20, last: 20, outdated: false),
+        folded: false, replying: false, reply: .constant(""), canSendReply: false,
+        canReply: true, canStartReply: true, canResolve: true, error: nil,
         session: ReviewSessionModel(), toggleFold: {}, startReply: {}, cancelReply: {}, sendReply: {},
         setResolved: { _ in }
     )

@@ -150,7 +150,7 @@ struct ReviewSubmitSheet: View {
                         .foregroundStyle(draft.onLines ? Theme.Surfaces.textSecondary : Theme.States.needsReview)
                 }
                 .lineLimit(1)
-                Text(CommentCard.rendered(draft.comment.text))
+                Text(MarkdownText.flat(draft.comment.text))
                     .font(Metrics.callout)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)

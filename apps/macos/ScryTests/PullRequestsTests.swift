@@ -210,7 +210,7 @@ struct PullRequestsTests {
     }
 
     /// What bots write in HTML reads as text; Markdown and code stay.
-    @Test func aDescriptionReadsWithoutItsHTML() {
+    @Test @MainActor func aDescriptionReadsWithoutItsHTML() {
         let body = """
         <!-- template -->
         Bumps [go-tuf](https://github.com/x/go-tuf) from 2.4.2 to 2.5.0.\r
@@ -227,16 +227,19 @@ struct PullRequestsTests {
         Uses `Array<Int>` still.
         [//]: # (dependabot-automerge-start)
         """
-        #expect(PullRequestsViewModel.readable(body) == """
-        Bumps [go-tuf](https://github.com/x/go-tuf) from 2.4.2 to 2.5.0.
-
+        let read = MarkdownText.flat(body)
+        #expect(String(read.characters) == """
+        Bumps go-tuf from 2.4.2 to 2.5.0.
         Release notes
-
-        - Go 1.27 minimum (up from Go 1.25).
-        - Sign rejects a <nil> key & more
-
-        Uses `Array<Int>` still.
+        • Go 1.27 minimum (up from Go 1.25).
+        • Sign rejects a <nil> key & more
+        Uses Array<Int> still.
         """)
+        // The link and the code keep what they are.
+        let link = read.runs.first { $0.link != nil }
+        #expect(link.map { String(read[$0.range].characters) } == "go-tuf")
+        #expect(link?.link == URL(string: "https://github.com/x/go-tuf"))
+        #expect(read.runs.contains { $0.inlinePresentationIntent == .code && String(read[$0.range].characters) == "Array<Int>" })
     }
 
     /// GitHub lists the fifty changed last: the sheet says how many

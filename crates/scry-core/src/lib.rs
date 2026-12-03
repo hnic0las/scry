@@ -29,6 +29,7 @@ pub mod last_review;
 pub mod layout;
 pub mod line_asks;
 pub mod lockfile;
+pub mod markdown;
 pub mod merge_graph;
 pub mod mergetool;
 pub mod noise;

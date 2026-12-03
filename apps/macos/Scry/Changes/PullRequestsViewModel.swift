@@ -199,30 +199,6 @@ final class PullRequestsViewModel: Identifiable {
         }.joined(separator: ", ")
     }
 
-    /// A description or a comment as it reads without a browser: the
-    /// HTML that bots and templates write is taken out (comments, tags;
-    /// a list item becomes a dash), the Markdown stays.
-    static func readable(_ text: String) -> String {
-        var text = text.replacingOccurrences(of: "\r\n", with: "\n")
-        let rules: [(String, String)] = [
-            ("<!--[\\s\\S]*?-->", ""),
-            ("<li[^>]*>", "- "),
-            ("<br\\s*/?>", "\n"),
-            ("</?(details|summary|p|em|strong|b|i|a|blockquote|h[1-6]|ul|ol|li|code|pre|hr|img|div|span|sub|sup|table|thead|tbody|tr|td|th|kbd|picture|source)(\\s[^>]*)?/?>", ""),
-            ("\\[//\\]: # \\([^)]*\\)", ""),
-            ("\n{3,}", "\n\n"),
-        ]
-        for (pattern, with) in rules {
-            text = text.replacingOccurrences(
-                of: pattern, with: with, options: [.regularExpression, .caseInsensitive]
-            )
-        }
-        for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] {
-            text = text.replacingOccurrences(of: entity, with: character)
-        }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     static func verdict(_ verdict: PullVerdict) -> String {
         switch verdict {
         case .asked: "review asked"
