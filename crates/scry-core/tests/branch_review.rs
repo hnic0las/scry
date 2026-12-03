@@ -3,6 +3,7 @@
 //! what each range compares, what was read, and the lines a later commit
 //! changes again.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,7 +12,7 @@ use scry_core::branch_review::{
     self, CommitFiles, Later, Range, Review, Ring, changed_later, later_on_changed_lines,
 };
 use scry_core::diff::{self, Comparison, FileDiff, Marks};
-use scry_core::git::{Git, GitCli};
+use scry_core::git::{Git, GitCli, GitError, GitOutput};
 use scry_core::viewed::Viewed;
 use tempfile::TempDir;
 
@@ -314,9 +315,7 @@ fn a_commit_is_read_when_its_files_are_viewed() {
     let git = repo.scry_git();
     let git_dir = repo.path().join(".git");
     let mut cache = CommitFiles::default();
-    let read = |cache: &mut CommitFiles| {
-        branch_review::progress(&git, &repo.path(), &git_dir, &review, cache)
-    };
+    let read = |cache: &mut CommitFiles| branch_review::progress(&git, &git_dir, &review, cache);
 
     let nothing = read(&mut cache);
     assert_eq!(nothing.commits, [Ring::Empty, Ring::Empty, Ring::Empty]);
@@ -335,6 +334,89 @@ fn a_commit_is_read_when_its_files_are_viewed() {
     let all = read(&mut cache);
     assert_eq!(all.commits, [Ring::Full, Ring::Full, Ring::Full]);
     assert_eq!(all.viewed_by_commits, ["cart.txt", "notes.txt"]);
+}
+
+/// A git that counts the runs that list a commit's files, and fails
+/// them when told to.
+struct Listing {
+    git: GitCli,
+    runs: Cell<usize>,
+    fails: Cell<bool>,
+}
+
+impl Listing {
+    fn lists(args: &[&str]) -> bool {
+        matches!(args.first(), Some(&"diff") | Some(&"diff-tree")) && !args.contains(&"-c")
+    }
+
+    fn answer(&self, args: &[&str]) -> Option<GitOutput> {
+        if !Listing::lists(args) {
+            return None;
+        }
+        self.runs.set(self.runs.get() + 1);
+        self.fails.get().then(|| GitOutput {
+            status: Some(128),
+            stdout: Vec::new(),
+            stderr: String::from("fatal: out of memory"),
+        })
+    }
+}
+
+impl Git for Listing {
+    fn output(&self, args: &[&str]) -> Result<GitOutput, GitError> {
+        match self.answer(args) {
+            Some(failed) => Ok(failed),
+            None => self.git.output(args),
+        }
+    }
+
+    fn output_with_input(&self, args: &[&str], input: &[u8]) -> Result<GitOutput, GitError> {
+        match self.answer(args) {
+            Some(failed) => Ok(failed),
+            None => self.git.output_with_input(args, input),
+        }
+    }
+
+    fn output_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Result<GitOutput, GitError> {
+        self.git.output_with_env(args, env)
+    }
+}
+
+/// The files of every commit are listed by one run of git, once; a
+/// listing that failed is asked again, not kept as "no files".
+#[test]
+fn the_commits_files_are_listed_at_once_and_a_failure_is_not_kept() {
+    let repo = Repo::with_feature();
+    repo.git(&["commit", "--quiet", "--allow-empty", "-m", "nothing"]);
+    let review = repo.review();
+    for at in 0..3 {
+        view(&repo, &review, Range::Commit(at));
+    }
+    let git = Listing {
+        git: repo.scry_git(),
+        runs: Cell::new(0),
+        fails: Cell::new(true),
+    };
+    let git_dir = repo.path().join(".git");
+    let mut cache = CommitFiles::default();
+
+    let failed = branch_review::progress(&git, &git_dir, &review, &mut cache);
+    assert_eq!(failed.commits, [Ring::Empty; 4]);
+    assert!(failed.viewed_by_commits.is_empty());
+    assert_eq!(git.runs.get(), 1);
+
+    git.fails.set(false);
+    let read = branch_review::progress(&git, &git_dir, &review, &mut cache);
+    assert_eq!(
+        read.commits,
+        [Ring::Full, Ring::Full, Ring::Full, Ring::Empty]
+    );
+    assert_eq!(read.viewed_by_commits, ["cart.txt", "notes.txt"]);
+    assert_eq!(git.runs.get(), 2);
+
+    // A commit does not change: nothing is listed again.
+    branch_review::progress(&git, &git_dir, &review, &mut cache);
+    assert_eq!(git.runs.get(), 2);
 }
 
 #[test]
@@ -363,13 +445,7 @@ fn a_commit_with_some_files_viewed_is_partly_read_and_a_rename_is_followed() {
         .unwrap();
     view(&repo, &review, Range::Commit(1));
 
-    let progress = branch_review::progress(
-        &git,
-        &repo.path(),
-        &git_dir,
-        &review,
-        &mut CommitFiles::default(),
-    );
+    let progress = branch_review::progress(&git, &git_dir, &review, &mut CommitFiles::default());
     assert_eq!(progress.commits, [Ring::Part, Ring::Full]);
     // Under its new name; side.txt was never viewed.
     assert_eq!(progress.viewed_by_commits, ["new.txt"]);
@@ -514,13 +590,7 @@ fn a_file_a_merge_wrote_is_not_viewed_by_the_other_commits() {
     let git_dir = repo.path().join(".git");
     let git = repo.scry_git();
     let read = |review: &Review| {
-        branch_review::progress(
-            &git,
-            &repo.path(),
-            &git_dir,
-            review,
-            &mut CommitFiles::default(),
-        )
+        branch_review::progress(&git, &git_dir, review, &mut CommitFiles::default())
     };
 
     // A merge with no conflict: git wrote cart.txt from both sides, and
@@ -614,7 +684,6 @@ fn a_commit_with_no_parent_is_read_against_nothing() {
     assert_eq!(scope.old_label, &nothing.trim()[..7]);
     let progress = branch_review::progress(
         &git,
-        &repo.path(),
         &repo.path().join(".git"),
         &review,
         &mut CommitFiles::default(),
@@ -723,7 +792,6 @@ fn odd_file_names_are_counted_and_followed() {
     view(&repo, &review, Range::Commit(0));
     let progress = branch_review::progress(
         &git,
-        &repo.path(),
         &repo.path().join(".git"),
         &review,
         &mut CommitFiles::default(),

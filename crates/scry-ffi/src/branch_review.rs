@@ -410,13 +410,7 @@ impl BranchReview {
             .files
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let progress = branch_review::progress(
-            &self.git,
-            &self.root,
-            &self.git_dir,
-            &self.review,
-            &mut files,
-        );
+        let progress = branch_review::progress(&self.git, &self.git_dir, &self.review, &mut files);
         BranchProgress {
             commits: progress
                 .commits
@@ -445,23 +439,11 @@ impl BranchReview {
             on_github: false,
             read: vec![false; commits],
         };
-        let kept = (!self.git_dir.as_os_str().is_empty())
-            .then(|| last_review::Store::new(&self.git_dir).get(&self.review.key(Range::All)))
-            .flatten();
-        let given = self
-            .review
-            .pull
-            .as_ref()
-            .and_then(|pull| pull.reviewed.clone());
-        let (tip, read_then, seconds, on_github) = match (kept, given) {
-            (Some(kept), Some((_, time))) if (kept.at / 1000) as i64 >= time => {
-                (kept.tip, kept.commits, (kept.at / 1000) as i64, false)
-            }
-            (_, Some((commit, time))) => (commit, Vec::new(), time, true),
-            (Some(kept), None) => (kept.tip, kept.commits, (kept.at / 1000) as i64, false),
-            (None, None) => return never,
+        let git_dir = (!self.git_dir.as_os_str().is_empty()).then_some(self.git_dir.as_path());
+        let Some(last) = last_review::last(&self.git, git_dir, &self.review) else {
+            return never;
         };
-        let standing = last_review::since(&self.git, &self.review, &tip, &read_then);
+        let standing = last.standing;
         let (state, first, rebased) = match standing.since {
             last_review::Since::Nothing { rebased } => (SinceReview::Nothing, 0, rebased),
             last_review::Since::From { first, rebased } => (SinceReview::New, first, rebased),
@@ -472,8 +454,8 @@ impl BranchReview {
             first: first as u32,
             new_commits: standing.read.iter().filter(|read| !**read).count() as u32,
             rebased,
-            age: file_blame::short_age(seconds, now()),
-            on_github,
+            age: file_blame::short_age(last.at, now()),
+            on_github: last.on_github,
             read: standing.read,
         }
     }

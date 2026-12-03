@@ -255,6 +255,41 @@ pub fn since(git: &dyn Git, review: &Review, tip: &str, commits: &[Read]) -> Sta
     Standing { since, read }
 }
 
+/// The user's last review of a branch, against the branch as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Last {
+    pub standing: Standing,
+    /// When it was, in seconds since 1970.
+    pub at: i64,
+    /// Given on GitHub rather than marked in Scry.
+    pub on_github: bool,
+}
+
+/// The user's last review of `review`: the later of the one marked in
+/// Scry, kept under the git folder `git_dir` (`None` when git could not
+/// tell it), and, for a pull request, the one given on GitHub. `None`
+/// when there was none.
+pub fn last(git: &dyn Git, git_dir: Option<&Path>, review: &Review) -> Option<Last> {
+    let kept = git_dir
+        .and_then(|git_dir| Store::new(git_dir).get(&review.key(crate::branch_review::Range::All)));
+    let given = review.pull.as_ref().and_then(|pull| pull.reviewed.clone());
+    let (tip, read_then, at, on_github) = match (kept, given) {
+        // Both: the later one counts; a tie is Scry's, which knows the
+        // commits read then.
+        (Some(kept), Some((_, time))) if (kept.at / 1000) as i64 >= time => {
+            (kept.tip, kept.commits, (kept.at / 1000) as i64, false)
+        }
+        (_, Some((commit, time))) => (commit, Vec::new(), time, true),
+        (Some(kept), None) => (kept.tip, kept.commits, (kept.at / 1000) as i64, false),
+        (None, None) => return None,
+    };
+    Some(Last {
+        standing: since(git, review, &tip, &read_then),
+        at,
+        on_github,
+    })
+}
+
 /// The patch ids of the branch as it was at `tip`, when the repository
 /// still has that commit: from where it left the base to it.
 fn earlier_patches(git: &dyn Git, review: &Review, tip: &str) -> HashSet<String> {

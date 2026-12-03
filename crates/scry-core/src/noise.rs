@@ -504,45 +504,134 @@ fn heads(git: &dyn Git, files: &[ChangedFile], at: &[usize]) -> Vec<Option<Vec<u
         return heads;
     }
     let input: String = asked.iter().map(|(_, id)| format!("{id}\n")).collect();
-    let Ok(output) = git.output_with_input(&["cat-file", "--batch"], input.as_bytes()) else {
-        return heads;
-    };
-    // "<id> <type> <size>\n<content>\n" for each, or "<id> missing\n".
-    let bytes = output.stdout;
-    let mut from = 0;
-    for (place, id) in asked {
-        // Output cut short ends the reading.
-        let Some(line_end) = bytes
-            .get(from..)
-            .and_then(|rest| rest.iter().position(|byte| *byte == b'\n'))
-        else {
-            break;
-        };
-        let line = String::from_utf8_lossy(&bytes[from..from + line_end]).into_owned();
-        from += line_end + 1;
-        let mut words = line.split(' ');
-        let (Some(_), Some(kind), Some(length)) = (words.next(), words.next(), words.next()) else {
-            // Missing: no content follows.
-            continue;
-        };
-        let Ok(length) = length.parse::<usize>() else {
-            break;
-        };
-        if from + length > bytes.len() {
-            break;
-        }
-        if kind == "blob" {
-            let head = bytes[from..from + length.min(HEAD)].to_vec();
-            let mut read = read_heads();
-            if read.len() >= MAX_HEADS_KEPT {
-                read.clear();
-            }
-            read.insert(id.to_string(), head.clone());
-            heads[place] = Some(head);
-        }
-        from += length + 1;
+    let mut batch = BatchHeads::new(&asked);
+    // A failure keeps what was read before it.
+    let _ = git.chunks(&["cat-file", "--batch"], input.as_bytes(), &mut |piece| {
+        batch.feed(piece)
+    });
+    for (place, head) in batch.read {
+        heads[place] = Some(head);
     }
     heads
+}
+
+/// Reads `git cat-file --batch` as it comes: "<id> <type> <size>\n",
+/// the content and "\n" for each id asked, or "<id> missing\n". Only
+/// the first `HEAD` bytes of a blob are kept: a large file is never held
+/// whole. A blob counts once all its content came: output cut short
+/// leaves the rest to read.
+struct BatchHeads<'a> {
+    asked: std::slice::Iter<'a, (usize, &'a str)>,
+    reading: Reading,
+    /// The header line read so far.
+    line: Vec<u8>,
+    /// The heads read, by their place in what was asked.
+    read: Vec<(usize, Vec<u8>)>,
+}
+
+enum Reading {
+    Header,
+    Content {
+        place: usize,
+        id: String,
+        blob: bool,
+        left: usize,
+        head: Vec<u8>,
+    },
+    /// The line feed after a content.
+    End,
+}
+
+impl<'a> BatchHeads<'a> {
+    fn new(asked: &'a [(usize, &'a str)]) -> BatchHeads<'a> {
+        BatchHeads {
+            asked: asked.iter(),
+            reading: Reading::Header,
+            line: Vec::new(),
+            read: Vec::new(),
+        }
+    }
+
+    /// Reads one more piece; `false` when nothing more is to be read.
+    fn feed(&mut self, mut piece: &[u8]) -> bool {
+        while !piece.is_empty() {
+            match &mut self.reading {
+                Reading::Header => {
+                    let Some(end) = piece.iter().position(|byte| *byte == b'\n') else {
+                        self.line.extend_from_slice(piece);
+                        return true;
+                    };
+                    self.line.extend_from_slice(&piece[..end]);
+                    piece = &piece[end + 1..];
+                    let line = String::from_utf8_lossy(&self.line).into_owned();
+                    self.line.clear();
+                    let Some(&(place, id)) = self.asked.next() else {
+                        return false;
+                    };
+                    let mut words = line.split(' ');
+                    let (Some(_), Some(kind), Some(length)) =
+                        (words.next(), words.next(), words.next())
+                    else {
+                        // Missing: no content follows.
+                        continue;
+                    };
+                    let Ok(left) = length.parse::<usize>() else {
+                        return false;
+                    };
+                    self.reading = Reading::Content {
+                        place,
+                        id: id.to_string(),
+                        blob: kind == "blob",
+                        left,
+                        head: Vec::new(),
+                    };
+                    self.ended();
+                }
+                Reading::Content {
+                    blob, left, head, ..
+                } => {
+                    let taken = (*left).min(piece.len());
+                    if *blob {
+                        let kept = HEAD.saturating_sub(head.len()).min(taken);
+                        head.extend_from_slice(&piece[..kept]);
+                    }
+                    *left -= taken;
+                    piece = &piece[taken..];
+                    self.ended();
+                }
+                Reading::End => {
+                    piece = &piece[1..];
+                    self.reading = Reading::Header;
+                }
+            }
+        }
+        true
+    }
+
+    /// A content all read is kept, and its line feed is next.
+    fn ended(&mut self) {
+        if !matches!(self.reading, Reading::Content { left: 0, .. }) {
+            return;
+        }
+        let Reading::Content {
+            place,
+            id,
+            blob,
+            head,
+            ..
+        } = std::mem::replace(&mut self.reading, Reading::End)
+        else {
+            return;
+        };
+        if blob {
+            let mut kept = read_heads();
+            if kept.len() >= MAX_HEADS_KEPT {
+                kept.clear();
+            }
+            kept.insert(id, head.clone());
+            self.read.push((place, head));
+        }
+    }
 }
 
 /// The most heads kept: about 5 MB.
@@ -1057,6 +1146,23 @@ mod tests {
         ) -> Result<crate::git::GitOutput, crate::git::GitError> {
             unreachable!("no environment is set")
         }
+
+        /// In pieces of a few bytes, as a pipe may give them: a header
+        /// or a content is split anywhere.
+        fn chunks(
+            &self,
+            args: &[&str],
+            input: &[u8],
+            each: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<(), crate::git::GitError> {
+            let output = self.output_with_input(args, input)?;
+            for piece in output.stdout.chunks(7) {
+                if !each(piece) {
+                    break;
+                }
+            }
+            Ok(())
+        }
     }
 
     fn with_old_id(path: &str, id: &str) -> ChangedFile {
@@ -1105,6 +1211,28 @@ mod tests {
                 None
             ]
         );
+    }
+
+    /// Every head read is kept for the next reading, not only the last
+    /// one.
+    #[test]
+    fn heads_read_are_kept_for_the_next_reading() {
+        let ids = ["kept-head-1", "kept-head-2"];
+        let files: Vec<ChangedFile> = ids
+            .iter()
+            .map(|id| with_old_id(&format!("src/{id}.rs"), id))
+            .collect();
+        let git = Blobs {
+            generated: Vec::new(),
+            cut: 0,
+        };
+        classified(&git, &files);
+        let kept: Vec<bool> = ids
+            .iter()
+            .map(|id| read_heads().contains_key(*id))
+            .collect();
+        read_heads().retain(|id, _| !id.starts_with("kept-head"));
+        assert_eq!(kept, [true, true]);
     }
 
     /// Output cut short by git stops the reading: what was read counts,

@@ -85,6 +85,30 @@ pub trait Git {
         }
         Ok(())
     }
+
+    /// Runs git with `input` on its standard input and gives `each` its
+    /// output in pieces as it comes, when the implementation can: what
+    /// keeps a little of a large output never holds all of it. `each`
+    /// answering `false` stops git, which is not a failure; a failure
+    /// is said after the output was given.
+    fn chunks(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        each: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), GitError> {
+        let output = self.output_with_input(args, input)?;
+        if !each(&output.stdout) {
+            return Ok(());
+        }
+        if output.status != Some(0) {
+            return Err(GitError::Failed {
+                command: args.join(" "),
+                stderr: output.stderr,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Runs the `git` executable, the one found on the `PATH` unless another is
@@ -346,6 +370,67 @@ impl Git for GitCli {
         }
         Ok(())
     }
+
+    fn chunks(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        each: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), GitError> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(GitError::Spawn)?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let (stopped, errors) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if let Some(stdin) = stdin.as_mut() {
+                    let _ = stdin.write_all(input);
+                }
+            });
+            // Read apart, so git never waits on a full pipe of errors.
+            let errors = scope.spawn(move || {
+                let mut text = Vec::new();
+                if let Some(stderr) = stderr.as_mut() {
+                    let _ = stderr.read_to_end(&mut text);
+                }
+                text
+            });
+            let mut stopped = false;
+            if let Some(mut stdout) = stdout {
+                let mut piece = vec![0; 64 * 1024];
+                loop {
+                    let read = match stdout.read(&mut piece) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if !each(&piece[..read]) {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                let _ = child.kill();
+            }
+            (stopped, errors.join().unwrap_or_default())
+        });
+        let status = child.wait().map_err(GitError::Spawn)?;
+        if !stopped && status.code() != Some(0) {
+            return Err(GitError::Failed {
+                command: args.join(" "),
+                stderr: String::from_utf8_lossy(&errors).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn git_output(output: std::process::Output) -> GitOutput {
@@ -417,6 +502,114 @@ mod tests {
         init.run(&["init", "--quiet"]).unwrap();
         let git = isolated(GitCli::beside(&dir.path().join("sub").join("a.txt")));
         assert_eq!(git.run(&["rev-parse", "--show-prefix"]).unwrap(), "sub/\n");
+    }
+
+    /// A git that answers every command at once with `stdout`, and
+    /// `status`: what the trait's own `chunks` reads.
+    struct Answers {
+        status: i32,
+        stdout: &'static [u8],
+    }
+
+    impl Git for Answers {
+        fn output(&self, _: &[&str]) -> Result<GitOutput, GitError> {
+            unreachable!("asked with input")
+        }
+
+        fn output_with_input(&self, _: &[&str], _: &[u8]) -> Result<GitOutput, GitError> {
+            Ok(GitOutput {
+                status: Some(self.status),
+                stdout: self.stdout.to_vec(),
+                stderr: String::from("fatal: broken"),
+            })
+        }
+
+        fn output_with_env(&self, _: &[&str], _: &[(&str, &str)]) -> Result<GitOutput, GitError> {
+            unreachable!("no environment is set")
+        }
+    }
+
+    /// Without pieces of its own, a git gives its whole output at once;
+    /// a failure is said after it, unless reading was stopped.
+    #[test]
+    fn output_comes_whole_when_git_cannot_give_pieces() {
+        let read = |git: &Answers, more: bool| {
+            let mut given = Vec::new();
+            let result = git.chunks(&["cat-file"], b"", &mut |piece| {
+                given.extend_from_slice(piece);
+                more
+            });
+            (given, result)
+        };
+        let fine = Answers {
+            status: 0,
+            stdout: b"all of it",
+        };
+        let (given, result) = read(&fine, true);
+        assert_eq!(given, b"all of it");
+        assert!(result.is_ok());
+
+        let broken = Answers {
+            status: 128,
+            stdout: b"some",
+        };
+        let (given, result) = read(&broken, true);
+        assert_eq!(given, b"some");
+        match result {
+            Err(GitError::Failed { command, stderr }) => {
+                assert_eq!(
+                    (command.as_str(), stderr.as_str()),
+                    ("cat-file", "fatal: broken")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let (_, stopped) = read(&broken, false);
+        assert!(stopped.is_ok());
+    }
+
+    /// A large output comes in pieces, and stopping early is no failure;
+    /// a failure is said once the output was given.
+    #[test]
+    fn output_comes_in_pieces_and_can_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path().to_path_buf())
+            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        git.run(&["init", "--quiet"]).unwrap();
+        let content = "a line\n".repeat(100_000);
+        let id = git
+            .run_with_input(&["hash-object", "-w", "--stdin"], content.as_bytes())
+            .unwrap();
+        let ask = format!("{}\n", id.trim());
+
+        let mut pieces = 0;
+        let mut length = 0;
+        git.chunks(&["cat-file", "--batch"], ask.as_bytes(), &mut |piece| {
+            pieces += 1;
+            length += piece.len();
+            true
+        })
+        .unwrap();
+        assert!(pieces > 1, "{pieces} pieces");
+        let header = format!("{} blob {}\n", id.trim(), content.len()).len();
+        assert_eq!(length, header + content.len() + 1);
+
+        let mut first = 0;
+        git.chunks(&["cat-file", "--batch"], ask.as_bytes(), &mut |piece| {
+            first += piece.len();
+            false
+        })
+        .unwrap();
+        assert!(first < length);
+
+        let mut given = 0;
+        let failed = git.chunks(&["cat-file", "-p", "no-such-thing"], b"", &mut |piece| {
+            given += piece.len();
+            true
+        });
+        assert!(matches!(failed, Err(GitError::Failed { .. })));
+        assert_eq!(given, 0);
     }
 
     /// A relative `GIT_DIR` set by whoever ran Scry is made absolute from

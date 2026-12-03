@@ -16,7 +16,7 @@ use crate::diff::{self, ChangedFile, Comparison, ContentId, Scope, TextDiff};
 use crate::file_blame;
 use crate::git::{Git, GitError};
 use crate::pull_request::{self, HostError, Pending, Thread};
-use crate::viewed::{self, Viewed};
+use crate::viewed::{self, AllViewed};
 
 /// A branch a review can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,22 +589,86 @@ impl CommitFiles {
         self.merged.get(&commit.id).map(Vec::as_slice)
     }
 
-    fn of(&mut self, git: &dyn Git, root: &Path, commit: &Commit) -> &[(ChangedFile, ContentId)] {
-        self.files.entry(commit.id.clone()).or_insert_with(|| {
-            let comparison = Comparison::Commits {
-                old: commit.parent.clone(),
-                new: commit.id.clone(),
-            };
-            diff::changed_files(git, root, &comparison, &[])
-                .unwrap_or_default()
-                .into_iter()
-                .map(|file| {
-                    let id = diff::content_id(git, root, &comparison, &file);
-                    (file, id)
-                })
-                .collect()
-        })
+    /// Reads the files of those of `commits` not read yet, in one run
+    /// of git. A commit git could not read is not kept: it is asked
+    /// again next time.
+    fn read(&mut self, git: &dyn Git, commits: &[Commit]) {
+        let asked: Vec<&Commit> = commits
+            .iter()
+            .filter(|commit| !commit.merge && !self.files.contains_key(&commit.id))
+            .collect();
+        if asked.is_empty() {
+            return;
+        }
+        // "<commit> <parent>" compares the commit with that parent; a
+        // commit alone, with --root, is the first one.
+        let input: String = asked
+            .iter()
+            .map(|commit| match commit.parent.as_str() {
+                "" => format!("{}\n", commit.id),
+                parent => format!("{} {parent}\n", commit.id),
+            })
+            .collect();
+        let Ok(listed) = git.run_with_input(
+            &[
+                "diff-tree",
+                "--stdin",
+                "--root",
+                "-r",
+                "--find-renames",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+            ],
+            input.as_bytes(),
+        ) else {
+            return;
+        };
+        // A commit that changes nothing is not named at all.
+        for commit in &asked {
+            self.files.entry(commit.id.clone()).or_default();
+        }
+        for (id, files) in split_by_commit(&listed) {
+            if let Some(kept) = self.files.get_mut(id) {
+                *kept = files
+                    .into_iter()
+                    .map(|file| {
+                        // A commit's sides are blobs: their ids are its
+                        // content, as the Changes window reads it.
+                        let id = ContentId {
+                            old: file.old_id.clone().unwrap_or_default(),
+                            new: file.new_id.clone().unwrap_or_default(),
+                        };
+                        (file, id)
+                    })
+                    .collect();
+            }
+        }
     }
+}
+
+/// The output of `git diff-tree --stdin --raw -z`, by commit: each
+/// commit's id, then its records as [`diff::parse_changes`] reads them.
+fn split_by_commit(text: &str) -> Vec<(&str, Vec<ChangedFile>)> {
+    let tokens: Vec<&str> = text.split('\0').collect();
+    let mut blocks: Vec<(&str, Vec<ChangedFile>)> = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let id = tokens[at];
+        at += 1;
+        if id.is_empty() {
+            continue;
+        }
+        let from = at;
+        // A record, then one path, or two for a rename or a copy.
+        while let Some(record) = tokens.get(at).filter(|token| token.starts_with(':')) {
+            let status = record.rsplit(' ').next().unwrap_or("");
+            at += if status.starts_with(['R', 'C']) { 3 } else { 2 };
+        }
+        let end = at.min(tokens.len());
+        blocks.push((id, diff::parse_changes(&tokens[from..end].join("\0"))));
+    }
+    blocks
 }
 
 /// What was read of a review, from the "Viewed" marks kept for each of
@@ -624,13 +688,16 @@ pub struct Progress {
 /// git folder is `git_dir`.
 pub fn progress(
     git: &dyn Git,
-    root: &Path,
     git_dir: &Path,
     review: &Review,
     cache: &mut CommitFiles,
 ) -> Progress {
     let mut rings = Vec::with_capacity(review.commits.len());
-    let mut unknown_merge = false;
+    // Nothing tells what a merge wrote, or a commit changed: no file is
+    // then known to be read.
+    let mut unknown = false;
+    cache.read(git, &review.commits);
+    let marks = AllViewed::load(git_dir);
     // A file's path now, with whether every commit that touched it so
     // far was viewed.
     let mut followed: HashMap<String, bool> = HashMap::new();
@@ -643,16 +710,19 @@ pub fn progress(
                         followed.insert(path.clone(), false);
                     }
                 }
-                // Nothing tells what the merge wrote: no file is read.
-                None => unknown_merge = true,
+                None => unknown = true,
             }
             continue;
         }
-        let marks = Viewed::load(git_dir, &review.key(Range::Commit(at)));
-        let files = cache.of(git, root, commit);
+        let Some(files) = cache.files.get(&commit.id) else {
+            rings.push(Ring::Empty);
+            unknown = true;
+            continue;
+        };
+        let scope = review.key(Range::Commit(at));
         let mut viewed = 0;
         for (file, id) in files {
-            let seen = marks.state(&file.path, id) == viewed::State::Viewed;
+            let seen = marks.state(&scope, &file.path, id) == viewed::State::Viewed;
             viewed += usize::from(seen);
             let before = file
                 .old_path
@@ -670,7 +740,7 @@ pub fn progress(
     }
     let mut viewed_by_commits: Vec<String> = followed
         .into_iter()
-        .filter(|(_, viewed)| *viewed && !unknown_merge)
+        .filter(|(_, viewed)| *viewed && !unknown)
         .map(|(path, _)| path)
         .collect();
     viewed_by_commits.sort();

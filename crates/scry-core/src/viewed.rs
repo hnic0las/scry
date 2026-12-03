@@ -61,13 +61,7 @@ impl Viewed {
 
     /// Where the file at `path`, with this content, stands.
     pub fn state(&self, path: &str, id: &ContentId) -> State {
-        match self.marks.get(path) {
-            Some(mark) if mark.old == id.old && mark.new == id.new => State::Viewed,
-            // Another old side is another change (a commit was made
-            // since): nothing of it was viewed.
-            Some(mark) if mark.old == id.old => State::ChangedSince,
-            _ => State::NotViewed,
-        }
+        state(self.marks.get(path), id)
     }
 
     /// Marks the file at `path` viewed with this content, or removes its
@@ -113,6 +107,37 @@ impl Viewed {
         let beside = self.file.with_extension("json.new");
         fs::write(&beside, serde_json::to_vec_pretty(&stored)?)?;
         fs::rename(&beside, &self.file)
+    }
+}
+
+/// The marks of every scope of one repository, read at once: what asks
+/// about many scopes, such as each commit of a branch, reads the file
+/// once.
+pub struct AllViewed {
+    scopes: BTreeMap<String, BTreeMap<String, Mark>>,
+}
+
+impl AllViewed {
+    /// The marks of the repository whose git folder is `git_dir`.
+    pub fn load(git_dir: &Path) -> AllViewed {
+        AllViewed {
+            scopes: read(&git_dir.join("scry").join("viewed.json")).scopes,
+        }
+    }
+
+    /// Where the file at `path` of `scope`, with this content, stands.
+    pub fn state(&self, scope: &str, path: &str, id: &ContentId) -> State {
+        state(self.scopes.get(scope).and_then(|marks| marks.get(path)), id)
+    }
+}
+
+fn state(mark: Option<&Mark>, id: &ContentId) -> State {
+    match mark {
+        Some(mark) if mark.old == id.old && mark.new == id.new => State::Viewed,
+        // Another old side is another change (a commit was made
+        // since): nothing of it was viewed.
+        Some(mark) if mark.old == id.old => State::ChangedSince,
+        _ => State::NotViewed,
     }
 }
 
@@ -200,5 +225,22 @@ mod tests {
         assert_eq!(viewed.state("a.rs", &id("1", "2")), State::NotViewed);
         viewed.set("a.rs", Some(&id("1", "2")), None).unwrap();
         assert_eq!(viewed.state("a.rs", &id("1", "2")), State::Viewed);
+    }
+
+    #[test]
+    fn every_scope_is_read_at_once_and_says_what_each_one_says() {
+        let dir = tempfile::tempdir().unwrap();
+        Viewed::load(dir.path(), "one")
+            .set("a.rs", Some(&id("1", "2")), None)
+            .unwrap();
+        Viewed::load(dir.path(), "two")
+            .set("a.rs", Some(&id("1", "3")), None)
+            .unwrap();
+
+        let all = AllViewed::load(dir.path());
+        assert_eq!(all.state("one", "a.rs", &id("1", "2")), State::Viewed);
+        assert_eq!(all.state("two", "a.rs", &id("1", "2")), State::ChangedSince);
+        assert_eq!(all.state("two", "b.rs", &id("1", "2")), State::NotViewed);
+        assert_eq!(all.state("three", "a.rs", &id("1", "2")), State::NotViewed);
     }
 }

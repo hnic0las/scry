@@ -275,3 +275,74 @@ fn a_rebased_branch_whose_patches_cannot_be_read_tells_nothing() {
         3
     );
 }
+
+/// The last review is the later of the one marked in Scry and the one
+/// given on GitHub; at the same second, Scry's, which knows the commits
+/// read then. Neither: there was none.
+#[test]
+fn the_last_review_is_the_later_of_scry_s_and_github_s() {
+    use scry_core::branch_review::{Pull, Range};
+    use std::sync::Arc;
+
+    let repo = Repo::branch();
+    let git = repo.cli();
+    let git_dir = repo.path().join(".git");
+    let mut review = Review::open(&git, "topic", "main").unwrap();
+    let first = review.commits[0].id.clone();
+    let pull = |reviewed: Option<(String, i64)>| Pull {
+        number: 7,
+        title: String::from("Topic"),
+        head: String::from("topic"),
+        base: String::from("main"),
+        url: String::new(),
+        id: String::new(),
+        host: String::from("github.com"),
+        head_id: String::new(),
+        viewer: String::from("me"),
+        mine: false,
+        author: String::from("them"),
+        reviewed,
+        pending: None,
+        threads: Vec::new(),
+    };
+
+    assert_eq!(last_review::last(&git, Some(&git_dir), &review), None);
+
+    // Marked in Scry at 1000 s, on the whole branch.
+    let mut marked = last_review::record(&git, &review, 1_000_000);
+    Store::new(&git_dir)
+        .set(&review.key(Range::All), marked.clone())
+        .unwrap();
+    let scry = last_review::last(&git, Some(&git_dir), &review).unwrap();
+    assert_eq!((scry.at, scry.on_github), (1000, false));
+    assert_eq!(scry.standing.since, Since::Nothing { rebased: false });
+    // Without its git folder, Scry's is not known.
+    assert_eq!(last_review::last(&git, None, &review), None);
+
+    // Given on GitHub later, on the first commit: GitHub's counts.
+    review.pull = Some(Arc::new(pull(Some((first.clone(), 1001)))));
+    let github = last_review::last(&git, Some(&git_dir), &review).unwrap();
+    assert_eq!((github.at, github.on_github), (1001, true));
+    assert_eq!(
+        github.standing.since,
+        Since::From {
+            first: 1,
+            rebased: false
+        }
+    );
+    assert_eq!(
+        last_review::last(&git, None, &review).unwrap().at,
+        1001,
+        "GitHub's alone"
+    );
+
+    // At the same second, or later, Scry's counts.
+    for at in [1_001_000, 1_001_999, 2_000_000] {
+        marked.at = at;
+        Store::new(&git_dir)
+            .set(&review.key(Range::All), marked.clone())
+            .unwrap();
+        let both = last_review::last(&git, Some(&git_dir), &review).unwrap();
+        assert_eq!((both.at, both.on_github), ((at / 1000) as i64, false));
+    }
+}

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::advice::{AdviceStore, Kind};
+use crate::agent_review::ReviewStore;
 use crate::store;
 
 /// The side of the change a comment is on.
@@ -263,6 +265,54 @@ impl Comments {
     }
 }
 
+/// Why a comment was not deleted, or not wholly.
+#[derive(Debug)]
+pub enum DeleteError {
+    /// The comment is still there.
+    NotDeleted(io::Error),
+    /// The comment is gone, but what hung on it may be left: the
+    /// finding it was kept from, still marked as kept, or what was asked
+    /// of the agent about it.
+    LeftBehind(io::Error),
+}
+
+impl std::fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteError::NotDeleted(error) => {
+                write!(f, "The comment could not be deleted: {error}")
+            }
+            DeleteError::LeftBehind(error) => write!(
+                f,
+                "The comment was deleted, but what the agent was told of it could not be undone: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DeleteError {}
+
+/// Deletes the comment `id` of `review` in the repository whose git
+/// folder is `git_dir`, with what hangs on it: a finding it was kept
+/// from is a proposal again, to keep or dismiss, and what was asked of
+/// the agent about it goes, since an ask still waiting would be answered
+/// for nobody. Each of those is tried even when another fails.
+pub fn delete(git_dir: &Path, review: &str, id: &str) -> Result<(), DeleteError> {
+    Comments::load(git_dir, review)
+        .delete(id)
+        .map_err(DeleteError::NotDeleted)?;
+    let advice = AdviceStore::new(git_dir);
+    let undone = [
+        ReviewStore::new(git_dir).unkeep(review, id),
+        advice.forget(review, Kind::Opinion, id),
+        advice.forget(review, Kind::Plan, id),
+    ];
+    match undone.into_iter().find_map(Result::err) {
+        Some(error) => Err(DeleteError::LeftBehind(error)),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +472,97 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&file).unwrap(), cut);
+    }
+
+    /// Deleted, a comment takes what hangs on it along: the finding it
+    /// was kept from is a proposal again, what was asked of the agent
+    /// about it goes. Another comment's keeps its own.
+    #[test]
+    #[cfg(unix)]
+    fn a_deleted_comment_takes_what_hangs_on_it_along() {
+        use crate::advice::{Advice, Verdict};
+        use crate::agent_review::State;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let review = "main...topic";
+        let mut comments = Comments::load(dir.path(), review);
+        let first = comments
+            .add("a.rs", Side::New, 1, lines(&["one"]), "Why?", 1)
+            .unwrap();
+        let second = comments
+            .add("a.rs", Side::New, 2, lines(&["two"]), "And this?", 2)
+            .unwrap();
+        let findings = ReviewStore::new(dir.path());
+        findings.keep(review, "F1", &first).unwrap();
+        findings.keep(review, "F2", &second).unwrap();
+        let advice = AdviceStore::new(dir.path());
+        let answer = |text: &str| Advice {
+            id: String::from("O1"),
+            by: String::from("claude-code"),
+            at: 3,
+            text: text.to_string(),
+            failed: false,
+            verdict: Some(Verdict::Agree),
+            state: None,
+        };
+        for (kind, subject) in [
+            (Kind::Opinion, &first),
+            (Kind::Plan, &first),
+            (Kind::Opinion, &second),
+        ] {
+            advice.give(review, kind, subject, answer("Yes")).unwrap();
+        }
+
+        delete(dir.path(), review, &first).unwrap();
+        let left = Comments::load(dir.path(), review);
+        assert_eq!(left.all().len(), 1);
+        assert_eq!(left.all()[0].id, second);
+        assert_eq!(findings.asked(review).state("F1"), State::Pending);
+        assert_eq!(findings.asked(review).state("F2"), State::Kept);
+        assert!(advice.answer(review, Kind::Opinion, &first).is_none());
+        assert!(advice.answer(review, Kind::Plan, &first).is_none());
+        assert!(advice.answer(review, Kind::Opinion, &second).is_some());
+
+        // The findings cannot be written: the comment goes all the same,
+        // with what was asked about it, and that is said.
+        let locked = |folder: &Path, mode: u32| {
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        locked(findings.folder(), 0o555);
+        let failed = delete(dir.path(), review, &second);
+        locked(findings.folder(), 0o755);
+        assert!(
+            matches!(failed, Err(DeleteError::LeftBehind(_))),
+            "{failed:?}"
+        );
+        assert!(failed.unwrap_err().to_string().starts_with(
+            "The comment was deleted, but what the agent was told of it could not be undone: "
+        ));
+        assert!(Comments::load(dir.path(), review).all().is_empty());
+        assert!(advice.answer(review, Kind::Opinion, &second).is_none());
+        assert_eq!(findings.asked(review).state("F2"), State::Kept);
+
+        // The comments cannot be written: nothing is undone.
+        let third = Comments::load(dir.path(), review)
+            .add("a.rs", Side::New, 3, lines(&["three"]), "Here?", 4)
+            .unwrap();
+        findings.keep(review, "F3", &third).unwrap();
+        let folder = store::shared(dir.path()).join("scry");
+        locked(&folder, 0o555);
+        let refused = delete(dir.path(), review, &third);
+        locked(&folder, 0o755);
+        assert!(
+            matches!(refused, Err(DeleteError::NotDeleted(_))),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .starts_with("The comment could not be deleted: ")
+        );
+        assert_eq!(Comments::load(dir.path(), review).all().len(), 1);
+        assert_eq!(findings.asked(review).state("F3"), State::Kept);
     }
 }
