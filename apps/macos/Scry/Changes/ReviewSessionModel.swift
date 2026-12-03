@@ -73,6 +73,9 @@ final class ReviewSessionModel {
     var reply: ChangesViewModel.ReplyDraft?
     /// The thread a reply or a resolution is being sent for.
     private(set) var threadSending: String?
+    /// The reply being sent: it shows at once as its thread's last
+    /// comment, greyed, until GitHub answers.
+    private(set) var replySending: ChangesViewModel.ReplyDraft?
     /// Why the last one was not taken, by thread.
     private(set) var threadError: (thread: String, message: String)?
     /// What the user must know after a post GitHub took: the pull
@@ -93,6 +96,11 @@ final class ReviewSessionModel {
     func take(comments: [LineComment]?, threads: [ReviewThread]) {
         keepsComments = comments != nil
         if let comments, comments != self.comments { self.comments = comments }
+        take(threads: threads)
+    }
+
+    /// The pull request's threads, read again.
+    func take(threads: [ReviewThread]) {
         if threads != self.threads { self.threads = threads }
     }
 
@@ -155,6 +163,16 @@ final class ReviewSessionModel {
 
     func toggleFold(_ thread: ReviewThread) {
         if !unfoldedThreads.insert(thread.id).inserted { unfoldedThreads.remove(thread.id) }
+    }
+
+    /// `placed` with its thread as it is now: a reply or a resolution
+    /// changes it in place, whatever range placed it. `nil` once GitHub
+    /// no longer has it.
+    func current(_ placed: PlacedThread) -> PlacedThread? {
+        guard let thread = threads.first(where: { $0.id == placed.thread.id }) else { return nil }
+        var placed = placed
+        placed.thread = thread
+        return placed
     }
 
     func unfold(_ thread: ReviewThread) {
@@ -341,21 +359,38 @@ final class ReviewSessionModel {
 
     // MARK: Writing to GitHub
 
-    /// Sends a reply or a resolution for `thread`. Gives whether GitHub
-    /// took it; why not shows on the thread.
-    func send(for thread: String, _ work: @escaping @Sendable (ChangesSource) throws -> Void) async -> Bool {
+    /// Sends a reply or a resolution for `thread`; the thread GitHub
+    /// answers with takes its place. Gives whether GitHub took it; why
+    /// not shows on the thread.
+    func send(for thread: String, _ work: @escaping @Sendable (ChangesSource) throws -> ReviewThread) async -> Bool {
         guard let source, threadSending == nil else { return false }
         threadSending = thread
         threadError = nil
         let result = await Task.detached { Result { try work(source) } }.value
         threadSending = nil
         switch result {
-        case .success:
+        case .success(let changed):
+            if let at = threads.firstIndex(where: { $0.id == changed.id }), threads[at] != changed {
+                threads[at] = changed
+            }
             return true
         case .failure(let failure):
             threadError = (thread, failure.message)
             return false
         }
+    }
+
+    /// Post Reply: the field goes and the reply shows at once in its
+    /// thread, greyed, while it is sent; GitHub's answer replaces it.
+    /// When GitHub does not take it, the text is back in the field,
+    /// with why.
+    func sendReply(_ draft: ChangesViewModel.ReplyDraft) async {
+        guard threadSending == nil else { return }
+        reply = nil
+        replySending = draft
+        let took = await send(for: draft.thread) { try $0.replyThread(id: draft.thread, text: draft.text) }
+        replySending = nil
+        if !took, reply == nil { reply = draft }
     }
 
     /// GitHub took a post: `read` is whether the pull request could be

@@ -195,6 +195,16 @@ final class BranchReviewModel {
         refreshProgressSoon()
     }
 
+    /// What GitHub says of the pull request changed in place: its
+    /// threads, the review not submitted, the last review. The commits
+    /// are the same.
+    func pullChanged() {
+        let info = source.info()
+        if info != self.info { self.info = info }
+        readError = nil
+        refreshProgressSoon()
+    }
+
     /// The review could not be read again: `message` says why, until
     /// it is.
     func failedToRead(_ message: String) {

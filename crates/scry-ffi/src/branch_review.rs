@@ -348,22 +348,25 @@ impl BranchReview {
             branch: self.review.branch_name().to_string(),
             base: self.review.base_name().to_string(),
             merge_base: self.review.merge_base_short.clone(),
-            pull: self.review.pull.as_ref().map(|pull| ReviewedPull {
-                number: pull.number,
-                title: pull.title.clone(),
-                url: pull.url.clone(),
-                threads: pull.threads.len() as u32,
-                open_threads: pull
-                    .threads
-                    .iter()
-                    .filter(|thread| !thread.resolved)
-                    .count() as u32,
-                viewer: pull.viewer.clone(),
-                mine: pull.mine,
-                pending: pull.pending.as_ref().map(|pending| PendingReview {
-                    url: pending.url.clone(),
-                    comments: pending.comments as u32,
-                }),
+            pull: self.review.pull.as_ref().map(|pull| {
+                let github = pull.github.read();
+                ReviewedPull {
+                    number: pull.number,
+                    title: pull.title.clone(),
+                    url: pull.url.clone(),
+                    threads: github.threads.len() as u32,
+                    open_threads: github
+                        .threads
+                        .iter()
+                        .filter(|thread| !thread.resolved)
+                        .count() as u32,
+                    viewer: pull.viewer.clone(),
+                    mine: pull.mine,
+                    pending: github.pending.as_ref().map(|pending| PendingReview {
+                        url: pending.url.clone(),
+                        comments: pending.comments as u32,
+                    }),
+                }
             }),
             commits: self
                 .review

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use scry_core::branch_review::{Pull, Review};
+use scry_core::branch_review::{self, Live, OnGithub, Pull, Review};
 use scry_core::comments::{self, Place};
 use scry_core::diff::{self, Marks};
 use scry_core::file_blame;
@@ -14,9 +14,9 @@ use scry_core::pull_request::{
     Verdict, Why,
 };
 
-use crate::ScryError;
 use crate::branch_review::{BranchReview, now, repository};
 use crate::changes::{ChangeSet, LineComment};
+use crate::{ScryError, failed};
 
 impl From<HostError> for ScryError {
     fn from(error: HostError) -> ScryError {
@@ -292,10 +292,13 @@ pub(crate) fn open_with(
         head_id: page.head_id,
         mine: !page.viewer.is_empty() && page.listed.author == page.viewer,
         author: page.listed.author,
-        reviewed: page.reviewed,
-        pending: page.pending,
         viewer: page.viewer,
-        threads: page.threads,
+        base_id: page.base_id,
+        github: Live::new(OnGithub {
+            reviewed: page.reviewed,
+            pending: page.pending,
+            threads: page.threads,
+        }),
     });
     Ok(BranchReview::of(git, root, review))
 }
@@ -497,7 +500,9 @@ impl ChangeSet {
         let now = now();
         self.pull()
             .map(|pull| {
-                pull.threads
+                pull.github
+                    .read()
+                    .threads
                     .iter()
                     .map(|thread| review_thread(thread, now))
                     .collect()
@@ -518,16 +523,23 @@ impl ChangeSet {
             Side::New => thread.path == file.path,
             Side::Old => file.old_path.as_deref().unwrap_or(&file.path) == thread.path,
         };
-        if !pull.threads.iter().any(|thread| on_file(&thread)) {
+        let threads: Vec<Thread> = pull
+            .github
+            .read()
+            .threads
+            .iter()
+            .filter(on_file)
+            .cloned()
+            .collect();
+        if threads.is_empty() {
             return Vec::new();
         }
         let Ok(diff::FileDiff::Text(text)) = self.read_file(&file, Marks::Auto) else {
             return Vec::new();
         };
         let now = now();
-        pull.threads
+        threads
             .iter()
-            .filter(on_file)
             .map(|thread| {
                 let lines = match thread.side {
                     Side::Old => &text.old_lines,
@@ -677,7 +689,7 @@ impl ChangeSet {
         host: &dyn Host,
         thread: &str,
         text: &str,
-    ) -> Result<(), ScryError> {
+    ) -> Result<ReviewThread, ScryError> {
         let pull = self.pull().ok_or_else(not_a_pull)?;
         pull.takes_posts()?;
         if text.trim().is_empty() {
@@ -685,7 +697,8 @@ impl ChangeSet {
                 message: String::from("Write the reply first."),
             });
         }
-        Ok(pull_request::reply(host, &pull.host, thread, text)?)
+        let comment = pull_request::reply(host, &pull.host, thread, text)?;
+        changed(&pull, thread, |changed| changed.comments.push(comment))
     }
 
     pub(crate) fn resolve_with(
@@ -693,10 +706,53 @@ impl ChangeSet {
         host: &dyn Host,
         thread: &str,
         resolved: bool,
-    ) -> Result<(), ScryError> {
+    ) -> Result<ReviewThread, ScryError> {
         let pull = self.pull().ok_or_else(not_a_pull)?;
-        Ok(pull_request::resolve(host, &pull.host, thread, resolved)?)
+        let resolution = pull_request::resolve(host, &pull.host, thread, resolved)?;
+        changed(&pull, thread, |changed| {
+            changed.resolved = resolution.resolved;
+            changed.can_resolve = resolution.can_resolve;
+        })
     }
+
+    pub(crate) fn read_again_with(&self, host: &dyn Host) -> Result<PullReading, ScryError> {
+        let pull = self.pull().ok_or_else(not_a_pull)?;
+        let afresh = pull_request::read_again(host, &pull.host, &pull.id)?;
+        if afresh.head_id != pull.head_id || afresh.base_id != pull.base_id {
+            return Ok(PullReading::Moved);
+        }
+        pull.github.change(|github| *github = afresh.github);
+        Ok(PullReading::InPlace)
+    }
+}
+
+/// The thread `id` of `pull`, changed by `change` after GitHub took
+/// what changed it.
+fn changed(
+    pull: &branch_review::Pull,
+    id: &str,
+    change: impl FnOnce(&mut Thread),
+) -> Result<ReviewThread, ScryError> {
+    let thread = pull
+        .github
+        .change(|github| github.change_thread(id, change))
+        .ok_or_else(|| {
+            failed(String::from(
+                "GitHub took it, but the thread is no longer in this review: Read Again shows it.",
+            ))
+        })?;
+    Ok(review_thread(&thread, now()))
+}
+
+/// What reading a pull request again found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum PullReading {
+    /// Its branches are where they were: its threads, the review not
+    /// submitted and the last review are read again in place.
+    InPlace,
+    /// One of its branches moved: the review must be opened again, the
+    /// commits fetched.
+    Moved,
 }
 
 #[uniffi::export]
@@ -732,16 +788,24 @@ impl ChangeSet {
         self.submit_with(access().as_ref(), verdict, &body, &comments, in_text)
     }
 
-    /// Posts a reply in a thread of the pull request. This writes to
-    /// GitHub.
-    pub fn reply_thread(&self, id: String, text: String) -> Result<(), ScryError> {
+    /// Posts a reply in a thread of the pull request, and gives the
+    /// thread with it, as GitHub took it. This writes to GitHub.
+    pub fn reply_thread(&self, id: String, text: String) -> Result<ReviewThread, ScryError> {
         self.reply_with(access().as_ref(), &id, &text)
     }
 
     /// Resolves a thread of the pull request on GitHub, or opens it
-    /// again.
-    pub fn resolve_thread(&self, id: String, resolved: bool) -> Result<(), ScryError> {
+    /// again, and gives the thread as GitHub answered.
+    pub fn resolve_thread(&self, id: String, resolved: bool) -> Result<ReviewThread, ScryError> {
         self.resolve_with(access().as_ref(), &id, resolved)
+    }
+
+    /// Asks GitHub, in one query, for what changes on the pull request
+    /// while it is reviewed: the threads, the review not submitted, the
+    /// last review. Every range of the review sees them changed, unless
+    /// a branch moved.
+    pub fn read_pull_again(&self) -> Result<PullReading, ScryError> {
+        self.read_again_with(access().as_ref())
     }
 }
 
@@ -780,9 +844,9 @@ mod tests {
             Ok(String::from(if query.contains("{addPullRequestReview(") {
                 r#"{"data":{"addPullRequestReview":{"pullRequestReview":{"url":"https://r/1"}}}}"#
             } else if query.contains("{addPullRequestReviewThreadReply(") {
-                r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"https://t/9","pullRequestReview":{"state":"COMMENTED"}}}}}"#
+                r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"author":{"login":"me"},"body":"Done.","createdAt":"2026-12-04T10:00:00Z","url":"https://t/9","viewerDidAuthor":true,"pullRequestReview":{"id":"R2","state":"COMMENTED"}}}}}"#
             } else if query.contains("{resolveReviewThread(") {
-                r#"{"data":{"resolveReviewThread":{"thread":{"id":"T1"}}}}"#
+                r#"{"data":{"resolveReviewThread":{"thread":{"id":"T1","isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":true}}}}"#
             } else {
                 r#"{"data":null,"errors":[{"message":"Not a mutation Scry sends."}]}"#
             }))
@@ -1193,6 +1257,12 @@ mod tests {
                 .unwrap()
         );
         assert!(asked[1].1.contains("{resolveReviewThread"));
+        drop(asked);
+
+        // A thread no longer in the review: GitHub took it, which is
+        // said.
+        let error = all.resolve_with(&taking, "T9", true).unwrap_err();
+        assert!(error.message().contains("GitHub took it"), "{error:?}");
 
         // Outside a pull request there is nothing to post on.
         let local = BranchReview::open(
@@ -1208,6 +1278,122 @@ mod tests {
                 .is_err()
         );
         assert!(local.changes(BranchRange::All).review_drafts().is_empty());
+    }
+
+    /// The pull request's answer of `played`, as a light reading gives
+    /// it: the pull request by its id, changed by `change`.
+    fn read_again_answer(played: &Played, change: impl FnOnce(&mut pull_request::Value)) -> Played {
+        let page: pull_request::Value = played.0.parse().unwrap();
+        let mut node = page["data"]["repository"]["pullRequest"].clone();
+        change(&mut node);
+        Played(format!(
+            r#"{{"data":{{"viewer":{},"node":{node}}}}}"#,
+            page["data"]["viewer"]
+        ))
+    }
+
+    /// A reply, a resolution and a light reading change the review in
+    /// place: every range of it sees what GitHub answered, nothing is
+    /// fetched, and a branch that moved is said, not read.
+    #[test]
+    fn what_github_takes_changes_every_range_of_the_review_in_place() {
+        let (dir, host) = repositories();
+        let mine = dir.path().join("mine").display().to_string();
+        let review = open_with(&host, &mine, 7).unwrap();
+        let (all, last) = (
+            review.changes(BranchRange::All),
+            review.changes(BranchRange::Commit { at: 1 }),
+        );
+        let taking = Taking::default();
+
+        let thread = all.reply_with(&taking, "T1", "Done.").unwrap();
+        assert_eq!(thread.id, "T1");
+        let said: Vec<(&str, &str, bool)> = thread
+            .comments
+            .iter()
+            .map(|comment| (comment.author.as_str(), comment.text.as_str(), comment.mine))
+            .collect();
+        assert_eq!(
+            said,
+            [("alex", "Whose name?", false), ("me", "Done.", true)]
+        );
+        assert_eq!(thread.comments[1].url, "https://t/9");
+        assert_eq!(last.review_threads()[0], thread);
+
+        let thread = last.resolve_with(&taking, "T1", true).unwrap();
+        assert!(thread.resolved && thread.can_resolve);
+        assert_eq!(thread.comments.len(), 2);
+        assert_eq!(all.review_threads()[0], thread);
+        let pull = review.info().pull.unwrap();
+        assert_eq!((pull.threads, pull.open_threads), (3, 1));
+
+        // Read again: a thread answered on GitHub, one gone, a review
+        // waiting there, and the user's last review at the head.
+        let head = review.info().commits.last().unwrap().id.clone();
+        let value = |text: &str| text.parse::<pull_request::Value>().unwrap();
+        let again = read_again_answer(&host, |node| {
+            node["reviewThreads"]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(2);
+            node["reviewThreads"]["nodes"][1]["isResolved"] = false.into();
+            node["reviews"]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(value(&format!(
+                    r#"{{"id":"R3","author":{{"login":"me"}},"state":"APPROVED","body":"","submittedAt":"2026-12-01T12:00:00Z","url":"https://r/3","commit":{{"oid":"{head}"}}}}"#
+                )));
+            node["waiting"] = value(
+                r#"{"nodes":[{"author":{"login":"me"},"url":"https://r/w","comments":{"totalCount":1}}]}"#,
+            );
+        });
+        assert_eq!(last.read_again_with(&again).unwrap(), PullReading::InPlace);
+        let threads = all.review_threads();
+        assert_eq!(threads.len(), 2);
+        // GitHub's own word replaces what was taken here.
+        assert_eq!(threads[0].comments.len(), 1);
+        assert!(!threads[0].resolved && !threads[1].resolved);
+        let pull = review.info().pull.unwrap();
+        assert_eq!((pull.threads, pull.open_threads), (2, 2));
+        assert_eq!(
+            pull.pending.map(|pending| pending.url),
+            Some(String::from("https://r/w"))
+        );
+        let since = review.last_review();
+        assert!(since.on_github);
+        assert_eq!(since.state, crate::branch_review::SinceReview::Nothing);
+        // The review waiting there stops a reply.
+        assert!(all.reply_with(&taking, "T1", "Again.").is_err());
+
+        // The branch moved on GitHub: said, and nothing is changed, for
+        // the review to be opened again.
+        let moved = read_again_answer(&host, |node| {
+            node["headRefOid"] = "0123".into();
+            node["reviewThreads"]["nodes"] = value("[]");
+        });
+        assert_eq!(all.read_again_with(&moved).unwrap(), PullReading::Moved);
+        assert_eq!(all.review_threads().len(), 2);
+        let base_moved = read_again_answer(&host, |node| {
+            node["baseRefOid"] = "0123".into();
+        });
+        assert_eq!(
+            all.read_again_with(&base_moved).unwrap(),
+            PullReading::Moved
+        );
+
+        // Outside a pull request there is nothing to read again.
+        let local = BranchReview::open(
+            mine,
+            String::from("refs/scry/pull/7/head"),
+            String::from("refs/scry/pull/7/base"),
+        )
+        .unwrap();
+        assert!(
+            local
+                .changes(BranchRange::All)
+                .read_again_with(&again)
+                .is_err()
+        );
     }
 
     /// A review started on GitHub and not submitted: Scry says so and

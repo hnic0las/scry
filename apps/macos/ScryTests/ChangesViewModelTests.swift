@@ -191,17 +191,37 @@ final class FakeChanges: ChangesSource, @unchecked Sendable {
         return PostedReview(url: "https://github.com/acme/app/pull/7#pullrequestreview-1", left: leftAfterReview)
     }
 
-    func replyThread(id: String, text: String) throws {
+    /// Set by a test, a reply or a resolution being sent waits for its
+    /// signal.
+    var sending: DispatchSemaphore?
+
+    func replyThread(id: String, text: String) throws -> ReviewThread {
+        sending?.wait()
         if let refusal { throw refusal }
         repliesPosted.append((id, text))
-        guard let at = threads.firstIndex(where: { $0.id == id }) else { return }
-        threads[at].comments.append(ThreadComment(author: "me", text: text, age: "now", url: "https://t/r"))
+        guard let at = threads.firstIndex(where: { $0.id == id }) else { throw ScryError.Refused(message: "No thread \(id).") }
+        threads[at].comments.append(ThreadComment(author: "me", text: text, age: "now", url: "https://t/r", mine: true))
+        return threads[at]
     }
 
-    func resolveThread(id: String, resolved: Bool) throws {
+    func resolveThread(id: String, resolved: Bool) throws -> ReviewThread {
+        sending?.wait()
         if let refusal { throw refusal }
-        guard let at = threads.firstIndex(where: { $0.id == id }) else { return }
+        guard let at = threads.firstIndex(where: { $0.id == id }) else { throw ScryError.Refused(message: "No thread \(id).") }
         threads[at].resolved = resolved
+        return threads[at]
+    }
+
+    /// What reading the pull request again finds, and why it cannot be.
+    var pullReading = PullReading.inPlace
+    var readRefusal: ScryError?
+    /// How many times it was read again.
+    private(set) var pullReads = 0
+
+    func readPullAgain() throws -> PullReading {
+        pullReads += 1
+        if let readRefusal { throw readRefusal }
+        return pullReading
     }
 
     /// The opinions and plans asked about comments, and their asks:

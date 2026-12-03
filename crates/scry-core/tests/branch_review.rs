@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use scry_core::branch_review::{
-    self, CommitFiles, Later, Range, Review, Ring, changed_later, later_on_changed_lines,
+    self, CommitFiles, Later, Live, Range, Review, Ring, changed_later, later_on_changed_lines,
 };
 use scry_core::diff::{self, Comparison, FileDiff, Marks};
 use scry_core::git::{Git, GitCli, GitError, GitOutput};
@@ -826,4 +826,17 @@ fn the_remote_s_head_names_the_default_branch() {
         branch_review::suggested_base(&git, "feature").as_deref(),
         Some("origin/trunk")
     );
+}
+
+#[test]
+fn a_live_value_is_equal_by_what_it_holds_and_to_itself() {
+    let one = Live::new(vec![1]);
+    assert_eq!(one, one);
+    assert_eq!(one, Live::new(vec![1]));
+    assert_ne!(one, Live::new(vec![2]));
+    // A copy holds its own value: changing it leaves the first as it was.
+    let copy = one.clone();
+    copy.change(|value| value.push(2));
+    assert_ne!(one, copy);
+    assert_eq!(*one.read(), vec![1]);
 }

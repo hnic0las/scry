@@ -266,7 +266,13 @@ impl ChangeSet {
     /// The thread or the private comment `subject` names.
     fn subject(&self, subject: &str) -> Result<Subject, ScryError> {
         if let Some(pull) = self.pull()
-            && let Some(thread) = pull.threads.iter().find(|thread| thread.id == subject)
+            && let Some(thread) = pull
+                .github
+                .read()
+                .threads
+                .iter()
+                .find(|thread| thread.id == subject)
+                .cloned()
         {
             return Ok(Subject {
                 path: thread.path.clone(),

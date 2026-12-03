@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use crate::diff::{self, ChangedFile, Comparison, ContentId, Scope, TextDiff};
 use crate::file_blame;
@@ -266,21 +266,76 @@ pub struct Pull {
     pub mine: bool,
     /// Who opened it.
     pub author: String,
+    /// The commit its base branch was at when it was read.
+    pub base_id: String,
+    /// What changes on GitHub while the review is open, as last read:
+    /// every copy of the review sees it changed.
+    pub github: Live<OnGithub>,
+}
+
+/// What GitHub says of a pull request that changes while its review is
+/// open: a reply, a resolution, a review submitted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnGithub {
     /// The commit the user's last review on GitHub was made at, and
     /// when, in seconds since 1970.
     pub reviewed: Option<(String, i64)>,
-    /// The review the user started on GitHub and has not submitted, as
-    /// last read: while it waits, nothing is posted from Scry.
+    /// The review the user started on GitHub and has not submitted:
+    /// while it waits, nothing is posted from Scry.
     pub pending: Option<Pending>,
-    /// The threads written on its lines, as last read from GitHub.
+    /// The threads written on its lines.
     pub threads: Vec<Thread>,
 }
+
+impl OnGithub {
+    /// The thread `id`, changed by `change`; `None` when there is none.
+    pub fn change_thread(&mut self, id: &str, change: impl FnOnce(&mut Thread)) -> Option<Thread> {
+        let thread = self.threads.iter_mut().find(|thread| thread.id == id)?;
+        change(thread);
+        Some(thread.clone())
+    }
+}
+
+/// A value every copy of what holds it reads as it is now, and which
+/// can be changed through a shared reference.
+#[derive(Debug, Default)]
+pub struct Live<T>(RwLock<T>);
+
+impl<T> Live<T> {
+    pub fn new(value: T) -> Live<T> {
+        Live(RwLock::new(value))
+    }
+
+    /// The value as it is now; it does not change while this is held.
+    pub fn read(&self) -> RwLockReadGuard<'_, T> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the value, and gives what `change` gives.
+    pub fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+        change(&mut self.0.write().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl<T: Clone> Clone for Live<T> {
+    fn clone(&self) -> Live<T> {
+        Live::new(self.read().clone())
+    }
+}
+
+impl<T: PartialEq> PartialEq for Live<T> {
+    fn eq(&self, other: &Live<T>) -> bool {
+        std::ptr::eq(self, other) || *self.read() == *other.read()
+    }
+}
+
+impl<T: Eq> Eq for Live<T> {}
 
 impl Pull {
     /// Whether a review or a reply can be posted on it; otherwise why
     /// not, for the user.
     pub fn takes_posts(&self) -> Result<(), HostError> {
-        match self.pending {
+        match self.github.read().pending {
             Some(_) => Err(HostError::Unsent(String::from(
                 pull_request::PENDING_REVIEW,
             ))),

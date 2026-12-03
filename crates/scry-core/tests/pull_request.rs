@@ -138,6 +138,75 @@ fn page_answer(head: &str, base: &str) -> String {
     )
 }
 
+/// A light reading gives what the page gives of the threads, the review
+/// not submitted and the last review, asked by the pull request's id,
+/// with nothing else.
+#[test]
+fn a_pull_request_is_read_again_lightly() {
+    let page: Value = serde_json::from_str(&page_answer("bbb", "aaa")).unwrap();
+    let mut node = page["data"]["repository"]["pullRequest"].clone();
+    node["waiting"] = json!({ "nodes": [
+        { "author": { "login": "alex" }, "url": "https://r/8", "comments": { "totalCount": 1 } },
+        { "author": { "login": "me" }, "url": "https://r/9", "comments": { "totalCount": 2 } }
+    ]});
+    node["reviews"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "author": { "login": "me" }, "state": "APPROVED", "body": "", "submittedAt": "2026-11-30T09:00:00Z", "url": "https://r/3", "commit": { "oid": "bbb" } }));
+    let mut whole = page.clone();
+    whole["data"]["repository"]["pullRequest"] = node.clone();
+    let whole = pull_request::page(&Played::new(&whole.to_string()), &acme(), 7).unwrap();
+
+    let host =
+        Played::new(&json!({ "data": { "viewer": { "login": "me" }, "node": node } }).to_string());
+    let afresh = pull_request::read_again(&host, "github.com", "PR_7").unwrap();
+
+    assert_eq!(
+        (afresh.head_id.as_str(), afresh.base_id.as_str()),
+        ("bbb", "aaa")
+    );
+    assert_eq!(afresh.github.threads, whole.threads);
+    assert_eq!(afresh.github.threads.len(), 3);
+    assert_eq!(afresh.github.pending, whole.pending);
+    assert_eq!(
+        afresh
+            .github
+            .pending
+            .as_ref()
+            .map(|pending| pending.url.as_str()),
+        Some("https://r/9")
+    );
+    assert_eq!(afresh.github.reviewed, whole.reviewed);
+    assert_eq!(
+        afresh.github.reviewed,
+        Some((
+            String::from("bbb"),
+            pull_request::seconds("2026-11-30T09:00:00Z")
+        ))
+    );
+    let asked = host.asked.borrow();
+    assert_eq!(asked[0].0, "github.com");
+    assert_eq!(asked[0].2, json!({ "id": "PR_7" }));
+    assert!(asked[0].1.contains("node(id:$id)"), "{}", asked[0].1);
+    for not_asked in ["repository", "labels", "statusCheckRollup", "comments(last"] {
+        assert!(
+            !asked[0].1.contains(not_asked),
+            "{not_asked}: {}",
+            asked[0].1
+        );
+    }
+
+    // Gone, or not a pull request: said.
+    let host = Played::new(r#"{"data":{"viewer":{"login":"me"},"node":null}}"#);
+    let error = pull_request::read_again(&host, "github.com", "PR_7").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer has this pull request"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_pull_request_is_read_whole() {
     let host = Played::new(&page_answer("aaa", "bbb"));
@@ -344,11 +413,41 @@ fn an_approval_needs_no_text() {
 }
 
 #[test]
-fn a_reply_and_a_resolution_name_their_thread() {
-    let host = Played::new(r#"{"data":{"x":{}}}"#);
-    pull_request::reply(&host, "github.com", "T1", "Done.\n").unwrap();
-    pull_request::resolve(&host, "github.com", "T1", true).unwrap();
-    pull_request::resolve(&host, "github.com", "T1", false).unwrap();
+fn a_reply_and_a_resolution_name_their_thread_and_give_what_github_took() {
+    let host = Played::new(
+        r#"{"data":{
+          "addPullRequestReviewThreadReply":{"comment":{"author":{"login":"me"},"body":"Done.","createdAt":"2026-12-04T10:00:00Z","url":"https://t/9","viewerDidAuthor":true,"pullRequestReview":{"id":"R1","state":"COMMENTED"}}},
+          "resolveReviewThread":{"thread":{"id":"T1","isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":false}},
+          "unresolveReviewThread":{"thread":{"id":"T1","isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":false}}}}"#,
+    );
+    let reply = pull_request::reply(&host, "github.com", "T1", "Done.\n").unwrap();
+    assert_eq!(
+        reply,
+        pull_request::ThreadComment {
+            author: String::from("me"),
+            text: String::from("Done."),
+            time: pull_request::seconds("2026-12-04T10:00:00Z"),
+            url: String::from("https://t/9"),
+            mine: true,
+            pending: false,
+        }
+    );
+    // As GitHub answers: resolved, and not to be opened again by this
+    // user; then open, and to be resolved again.
+    assert_eq!(
+        pull_request::resolve(&host, "github.com", "T1", true).unwrap(),
+        pull_request::Resolution {
+            resolved: true,
+            can_resolve: false
+        }
+    );
+    assert_eq!(
+        pull_request::resolve(&host, "github.com", "T1", false).unwrap(),
+        pull_request::Resolution {
+            resolved: false,
+            can_resolve: true
+        }
+    );
 
     let asked = host.asked.borrow();
     assert!(asked[0].1.contains("addPullRequestReviewThreadReply"));
@@ -359,6 +458,23 @@ fn a_reply_and_a_resolution_name_their_thread() {
     assert!(asked[1].1.contains("{resolveReviewThread"));
     assert!(asked[2].1.contains("{unresolveReviewThread"));
     assert_eq!(asked[2].2, json!({ "input": { "threadId": "T1" }}));
+
+    // Taken, with an answer that says nothing more: as asked.
+    let host = Played::new(r#"{"data":{"resolveReviewThread":{"thread":null}}}"#);
+    assert_eq!(
+        pull_request::resolve(&host, "github.com", "T1", true).unwrap(),
+        pull_request::Resolution {
+            resolved: true,
+            can_resolve: true
+        }
+    );
+    // A reply taken whose answer cannot be read: said, not posted again.
+    let host = Played::new(r#"{"data":{"addPullRequestReviewThreadReply":{"comment":null}}}"#);
+    let error = pull_request::reply(&host, "github.com", "T1", "x").unwrap_err();
+    assert!(
+        error.to_string().contains("GitHub took the reply"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -975,7 +1091,7 @@ fn a_review_waiting_on_github_stops_a_post() {
     assert!(
         host.asked.borrow()[0]
             .1
-            .contains("comment{url pullRequestReview{state}}"),
+            .contains("pullRequestReview{id state}"),
         "{}",
         host.asked.borrow()[0].1
     );
@@ -983,10 +1099,11 @@ fn a_review_waiting_on_github_stops_a_post() {
     let host = Played::new(
         r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"https://t/9","pullRequestReview":{"state":"COMMENTED"}}}}}"#,
     );
-    pull_request::reply(&host, "github.com", "T1", "Done.").unwrap();
+    let reply = pull_request::reply(&host, "github.com", "T1", "Done.").unwrap();
+    assert!(!reply.pending);
 
     // Known when the pull request was read: nothing is asked.
-    let mut pull = scry_core::branch_review::Pull {
+    let pull = scry_core::branch_review::Pull {
         number: 7,
         title: String::new(),
         head: String::new(),
@@ -998,14 +1115,16 @@ fn a_review_waiting_on_github_stops_a_post() {
         viewer: String::new(),
         mine: false,
         author: String::new(),
-        reviewed: None,
-        pending: None,
-        threads: Vec::new(),
+        base_id: String::new(),
+        github: Default::default(),
     };
     assert!(pull.takes_posts().is_ok());
-    pull.pending = Some(pull_request::Pending {
-        url: String::new(),
-        comments: 0,
+    // Read again: every copy of the review sees it.
+    pull.github.change(|github| {
+        github.pending = Some(pull_request::Pending {
+            url: String::new(),
+            comments: 0,
+        })
     });
     assert_eq!(
         pull.takes_posts().unwrap_err().to_string(),

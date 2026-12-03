@@ -272,7 +272,10 @@ pub struct Last {
 pub fn last(git: &dyn Git, git_dir: Option<&Path>, review: &Review) -> Option<Last> {
     let kept = git_dir
         .and_then(|git_dir| Store::new(git_dir).get(&review.key(crate::branch_review::Range::All)));
-    let given = review.pull.as_ref().and_then(|pull| pull.reviewed.clone());
+    let given = review
+        .pull
+        .as_ref()
+        .and_then(|pull| pull.github.read().reviewed.clone());
     let (tip, read_then, at, on_github) = match (kept, given) {
         // Both: the later one counts; a tie is Scry's, which knows the
         // commits read then.

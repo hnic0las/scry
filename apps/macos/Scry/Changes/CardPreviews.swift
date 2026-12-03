@@ -70,7 +70,33 @@ enum PreviewCards {
     ThreadCard(
         placed: PlacedThread(thread: PreviewCards.thread, first: 20, last: 20, outdated: false),
         folded: false, replying: true, reply: .constant("Then say so in the doc comment?"), canSendReply: true,
-        canReply: true, canStartReply: true, sending: false, canResolve: true, error: nil,
+        canReply: true, canStartReply: true, canResolve: true, error: nil,
+        session: ReviewSessionModel(), toggleFold: {}, startReply: {}, cancelReply: {}, sendReply: {},
+        setResolved: { _ in }
+    )
+    .padding(12)
+    .background(Theme.Surfaces.sidebar)
+    .preferredColorScheme(.dark)
+}
+
+#Preview("A thread, a reply being sent", traits: .fixedLayout(width: 640, height: 300)) {
+    ThreadCard(
+        placed: PlacedThread(thread: PreviewCards.thread, first: 20, last: 20, outdated: false),
+        folded: false, replying: false, reply: .constant(""), canSendReply: false,
+        canReply: true, canStartReply: false, sendingReply: "Then say so in the doc comment?",
+        canResolve: false, error: nil,
+        session: ReviewSessionModel(), toggleFold: {}, startReply: {}, cancelReply: {}, sendReply: {},
+        setResolved: { _ in }
+    )
+    .padding(12)
+    .background(Theme.Surfaces.sidebar)
+}
+
+#Preview("A thread being resolved, dark", traits: .fixedLayout(width: 640, height: 240)) {
+    ThreadCard(
+        placed: PlacedThread(thread: PreviewCards.thread, first: 20, last: 20, outdated: false),
+        folded: false, replying: false, reply: .constant(""), canSendReply: false,
+        canReply: true, canStartReply: false, resolving: true, canResolve: false, error: nil,
         session: ReviewSessionModel(), toggleFold: {}, startReply: {}, cancelReply: {}, sendReply: {},
         setResolved: { _ in }
     )

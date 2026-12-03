@@ -24,6 +24,7 @@ pub use serde_json::Value;
 use serde_json::json;
 
 use crate::bounded;
+use crate::branch_review::OnGithub;
 use crate::comments::{self, Comment, Place};
 use crate::diff::{ChangedFile, TextDiff};
 use crate::git::{Git, GitError};
@@ -917,9 +918,29 @@ fn queue_query() -> String {
     )
 }
 
+/// What a pull request's page and its light reading both ask: the
+/// reviews not submitted, the reviews, and the threads.
+fn on_github_fields() -> String {
+    format!(
+        "waiting:reviews(states:PENDING,first:5){{nodes{{author{{login}} url comments{{totalCount}}}}}} reviews(last:{AT_MOST}){{totalCount nodes{{id author{{login}} state body submittedAt url commit{{oid}}}}}} reviewThreads(last:{AT_MOST}){{totalCount nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:{REPLIES_AT_MOST}){{totalCount nodes{{{THREAD_COMMENT} diffHunk}}}}}}}}"
+    )
+}
+
+/// What a thread's comment is read with.
+const THREAD_COMMENT: &str =
+    "author{login} body createdAt url viewerDidAuthor pullRequestReview{id state}";
+
 fn page_query() -> String {
     format!(
-        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid waiting:reviews(states:PENDING,first:5){{nodes{{author{{login}} url comments{{totalCount}}}}}} labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(last:{AT_MOST}){{totalCount nodes{{author{{login}} body createdAt url}}}} reviews(last:{AT_MOST}){{totalCount nodes{{id author{{login}} state body submittedAt url commit{{oid}}}}}} reviewThreads(last:{AT_MOST}){{totalCount nodes{{id isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve path line startLine originalLine originalStartLine diffSide comments(first:{REPLIES_AT_MOST}){{totalCount nodes{{author{{login}} body createdAt url diffHunk viewerDidAuthor pullRequestReview{{id state}}}}}}}}}}}}}}}}"
+        "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{id {LISTED} state body url baseRefOid headRefOid labels(first:30){{nodes{{name}}}} commits(last:1){{totalCount nodes{{commit{{statusCheckRollup{{state contexts(first:100){{nodes{{__typename ... on CheckRun{{name status conclusion detailsUrl}} ... on StatusContext{{context state targetUrl}}}}}}}}}}}}}} {REVIEWERS} latestOpinionatedReviews(first:30){{nodes{{author{{login}} state}}}} comments(last:{AT_MOST}){{totalCount nodes{{author{{login}} body createdAt url}}}} {}}}}}}}",
+        on_github_fields()
+    )
+}
+
+fn again_query() -> String {
+    format!(
+        "query($id:ID!){{viewer{{login}} node(id:$id){{... on PullRequest{{baseRefOid headRefOid {}}}}}}}",
+        on_github_fields()
     )
 }
 
@@ -1044,8 +1065,15 @@ struct PageRepository {
 }
 
 #[derive(Deserialize)]
+struct NodeData {
+    viewer: Actor,
+    node: Option<Pull>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pull {
+    #[serde(default)]
     number: u32,
     #[serde(default)]
     title: String,
@@ -1419,6 +1447,19 @@ fn hunk_lines(hunk: &str, side: Side, count: usize) -> Vec<String> {
         .collect()
 }
 
+fn thread_comment(comment: Said) -> ThreadComment {
+    ThreadComment {
+        author: login(comment.author),
+        text: comment.body,
+        time: seconds(comment.created_at.as_deref().unwrap_or("")),
+        url: comment.url,
+        mine: comment.viewer_did_author,
+        pending: comment
+            .pull_request_review
+            .is_some_and(|review| review.state == "PENDING"),
+    }
+}
+
 fn thread(node: ThreadNode) -> Option<Thread> {
     let side = match node.diff_side.as_deref() {
         Some("LEFT") => Side::Old,
@@ -1444,20 +1485,7 @@ fn thread(node: ThreadNode) -> Option<Thread> {
     } else {
         hunk_lines(&hunk, side, last - first + 1)
     };
-    let comments: Vec<ThreadComment> = node
-        .comments
-        .all()
-        .map(|comment| ThreadComment {
-            author: login(comment.author),
-            text: comment.body,
-            time: seconds(comment.created_at.as_deref().unwrap_or("")),
-            url: comment.url,
-            mine: comment.viewer_did_author,
-            pending: comment
-                .pull_request_review
-                .is_some_and(|review| review.state == "PENDING"),
-        })
-        .collect();
+    let comments: Vec<ThreadComment> = node.comments.all().map(thread_comment).collect();
     if comments.is_empty() || node.path.is_empty() {
         return None;
     }
@@ -1529,6 +1557,33 @@ fn last_review(
         .max_by_key(|(_, time)| *time)
 }
 
+/// What `pull` says changes while it is reviewed, for `viewer`: their
+/// last review, the one they have not submitted, and the threads.
+/// Takes the threads and the reviews not submitted out of `pull`.
+fn on_github(viewer: &str, pull: &mut Pull) -> OnGithub {
+    let reviewed = last_review(viewer, &pull.reviews, &pull.review_threads);
+    let pending = std::mem::take(&mut pull.waiting)
+        .all()
+        .find(|waiting| {
+            waiting
+                .author
+                .as_ref()
+                .is_some_and(|author| author.login == viewer)
+        })
+        .map(|waiting| Pending {
+            url: waiting.url,
+            comments: waiting.comments.total,
+        });
+    OnGithub {
+        reviewed,
+        pending,
+        threads: std::mem::take(&mut pull.review_threads)
+            .all()
+            .filter_map(thread)
+            .collect(),
+    }
+}
+
 /// The pull request `number` of `remote`'s repository, read whole.
 pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostError> {
     let answer = host.graphql(
@@ -1593,19 +1648,11 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         })
         .unwrap_or_default();
     notices.extend(cut(&pull));
-    let reviewed = last_review(&data.viewer.login, &pull.reviews, &pull.review_threads);
-    let pending = std::mem::take(&mut pull.waiting)
-        .all()
-        .find(|waiting| {
-            waiting
-                .author
-                .as_ref()
-                .is_some_and(|author| author.login == data.viewer.login)
-        })
-        .map(|waiting| Pending {
-            url: waiting.url,
-            comments: waiting.comments.total,
-        });
+    let OnGithub {
+        reviewed,
+        pending,
+        threads,
+    } = on_github(&data.viewer.login, &mut pull);
     let mut remarks: Vec<Remark> = std::mem::take(&mut pull.comments)
         .all()
         .map(|said| (said, false))
@@ -1659,8 +1706,36 @@ pub fn page(host: &dyn Host, remote: &Remote, number: u32) -> Result<Page, HostE
         reviewers,
         checks,
         remarks,
-        threads: pull.review_threads.all().filter_map(thread).collect(),
+        threads,
         notices,
+    })
+}
+
+/// What a light reading of a pull request says: where its two
+/// branches are on GitHub, and what changed there while it was
+/// reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Afresh {
+    pub base_id: String,
+    pub head_id: String,
+    pub github: OnGithub,
+}
+
+/// Reads again what changes on the pull request GitHub names `pull`
+/// while it is reviewed, in one query: no page, no fetch.
+pub fn read_again(host: &dyn Host, hostname: &str, pull: &str) -> Result<Afresh, HostError> {
+    let answer = host.graphql(hostname, &again_query(), &json!({ "id": pull }))?;
+    let data: NodeData = read(&answer)?;
+    let mut node = data
+        .node
+        .filter(|node| !node.head_ref_oid.is_empty())
+        .ok_or_else(|| {
+            HostError::Failed(String::from("GitHub no longer has this pull request."))
+        })?;
+    Ok(Afresh {
+        github: on_github(&data.viewer.login, &mut node),
+        base_id: node.base_ref_oid,
+        head_id: node.head_ref_oid,
     })
 }
 
@@ -1874,45 +1949,88 @@ pub fn submit(
     )
 }
 
-/// Posts a reply in the thread GitHub names `thread`. A reply that
-/// joined a review the user has not submitted is on GitHub and nobody
-/// sees it: that is an error, said with what to do.
-pub fn reply(host: &dyn Host, hostname: &str, thread: &str, text: &str) -> Result<(), HostError> {
+/// Posts a reply in the thread GitHub names `thread`, and gives it as
+/// GitHub has it. A reply that joined a review the user has not
+/// submitted is on GitHub and nobody sees it: that is an error, said
+/// with what to do.
+pub fn reply(
+    host: &dyn Host,
+    hostname: &str,
+    thread: &str,
+    text: &str,
+) -> Result<ThreadComment, HostError> {
     let answer = sent(
         host.graphql(
             hostname,
-            "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{url pullRequestReview{state}}}}",
+            &format!(
+                "mutation($input:AddPullRequestReviewThreadReplyInput!){{addPullRequestReviewThreadReply(input:$input){{comment{{{THREAD_COMMENT}}}}}}}"
+            ),
             &json!({ "input": { "pullRequestReviewThreadId": thread, "body": text.trim() } }),
         ),
         "the reply",
     )?;
-    let state =
-        &answer["data"]["addPullRequestReviewThreadReply"]["comment"]["pullRequestReview"]["state"];
-    if state == "PENDING" {
+    let comment = &answer["data"]["addPullRequestReviewThreadReply"]["comment"];
+    if comment["pullRequestReview"]["state"] == "PENDING" {
         return Err(HostError::Unsent(String::from(
             "The reply is on GitHub, in a review of yours that waits there, not submitted: nobody sees it yet. Submit that review on GitHub; do not post the reply again.",
         )));
     }
-    Ok(())
+    let said: Said = serde_json::from_value(comment.clone()).map_err(|_| {
+        HostError::Unreadable(String::from(
+            "GitHub took the reply, but its answer does not say what it holds: Read Again shows it.",
+        ))
+    })?;
+    Ok(thread_comment(said))
 }
 
-/// Resolves the thread GitHub names `thread`, or opens it again.
+/// Where a thread stands after it was resolved or opened again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolution {
+    pub resolved: bool,
+    /// The user may change it back.
+    pub can_resolve: bool,
+}
+
+/// Resolves the thread GitHub names `thread`, or opens it again, and
+/// gives where it stands as GitHub answers.
 pub fn resolve(
     host: &dyn Host,
     hostname: &str,
     thread: &str,
     resolved: bool,
-) -> Result<(), HostError> {
-    let query = if resolved {
-        "mutation($input:ResolveReviewThreadInput!){resolveReviewThread(input:$input){thread{id}}}"
+) -> Result<Resolution, HostError> {
+    let mutation = if resolved {
+        "resolveReviewThread"
     } else {
-        "mutation($input:UnresolveReviewThreadInput!){unresolveReviewThread(input:$input){thread{id}}}"
+        "unresolveReviewThread"
     };
-    sent(
-        host.graphql(hostname, query, &json!({ "input": { "threadId": thread } })),
+    let input = if resolved {
+        "ResolveReviewThreadInput"
+    } else {
+        "UnresolveReviewThreadInput"
+    };
+    let answer = sent(
+        host.graphql(
+            hostname,
+            &format!(
+                "mutation($input:{input}!){{{mutation}(input:$input){{thread{{id isResolved viewerCanResolve viewerCanUnresolve}}}}}}"
+            ),
+            &json!({ "input": { "threadId": thread } }),
+        ),
         "this",
-    )
-    .map(|_| ())
+    )?;
+    let said = &answer["data"][mutation]["thread"];
+    // GitHub took it: what it does not say is what was asked.
+    let now = said["isResolved"].as_bool().unwrap_or(resolved);
+    let back = if now {
+        "viewerCanUnresolve"
+    } else {
+        "viewerCanResolve"
+    };
+    Ok(Resolution {
+        resolved: now,
+        can_resolve: said[back].as_bool().unwrap_or(true),
+    })
 }
 
 /// The lines of one file the change shows on GitHub, hunk by hunk: a

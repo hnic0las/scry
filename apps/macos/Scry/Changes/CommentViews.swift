@@ -61,7 +61,8 @@ struct CommentCardsRow: View {
                     canSendReply: viewModel.canSendReply,
                     canReply: viewModel.canReply(thread),
                     canStartReply: viewModel.threadSending == nil && viewModel.composer == nil,
-                    sending: viewModel.threadSending == thread.id,
+                    sendingReply: viewModel.replySending.flatMap { $0.thread == thread.id ? $0.text : nil },
+                    resolving: viewModel.threadSending == thread.id && viewModel.replySending == nil,
                     canResolve: viewModel.threadSending == nil,
                     error: viewModel.threadError.flatMap { $0.thread == thread.id ? $0.message : nil },
                     session: viewModel.session,
@@ -359,8 +360,10 @@ struct ThreadCard: View {
     let canReply: Bool
     /// Nothing else is being sent or written.
     let canStartReply: Bool
-    /// A reply or a resolution is being sent for it.
-    let sending: Bool
+    /// The reply being sent in it: shown as its last comment, greyed.
+    var sendingReply: String?
+    /// It is being resolved, or opened again.
+    var resolving = false
     let canResolve: Bool
     /// Why GitHub did not take the last one.
     let error: String?
@@ -449,6 +452,9 @@ struct ThreadCard: View {
                     if index > 0 { Rectangle().fill(Theme.Surfaces.hairline).frame(width: 2) }
                 }
             }
+            if let sendingReply {
+                sendingCell(sendingReply)
+            }
             AdviceBlocks(session: session, subject: thread.id)
             if replying {
                 replyField
@@ -469,20 +475,28 @@ struct ThreadCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                if sending {
-                    ProgressView().controlSize(.small)
-                }
                 if let url = thread.comments.first.flatMap({ URL(string: $0.url) }) {
                     Button("Open on GitHub") { openURL(url) }
                         .buttonStyle(.plain)
                         .fixedSize()
                 }
                 if thread.canResolve {
-                    Button(thread.resolved ? "Unresolve" : "Resolve") { setResolved(!thread.resolved) }
+                    Button { setResolved(!thread.resolved) } label: {
+                        // The same width while GitHub answers: the row
+                        // does not move under the pointer.
+                        Text(thread.resolved ? "Unresolve" : "Resolve")
+                            .opacity(resolving ? 0 : 1)
+                            .overlay {
+                                if resolving { ProgressView().controlSize(.mini) }
+                            }
+                    }
                     .buttonStyle(.plain)
                     .fixedSize()
                     .disabled(!canResolve)
                     .help(thread.resolved ? "Open this thread again on GitHub" : "Mark this thread resolved on GitHub")
+                    .accessibilityLabel(resolving
+                        ? (thread.resolved ? "Opening again" : "Resolving")
+                        : (thread.resolved ? "Unresolve" : "Resolve"))
                 }
                 if thread.canReply, !replying {
                     Button("Reply", action: startReply)
@@ -497,6 +511,29 @@ struct ThreadCard: View {
             .font(Metrics.caption)
         }
         .padding(12)
+    }
+
+    /// The reply on its way to GitHub, as the thread's last comment,
+    /// greyed, until GitHub's answer takes its place.
+    private func sendingCell(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Text("You").font(Metrics.captionBold)
+                ProgressView().controlSize(.mini)
+                Text("Sending…")
+                    .font(Metrics.caption)
+                    .foregroundStyle(Theme.Surfaces.textSecondary)
+            }
+            .lineLimit(1)
+            Text(CommentCard.rendered(text))
+                .font(.system(size: 13))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .opacity(0.55)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) { Rectangle().fill(Theme.Surfaces.hairline).frame(width: 2) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Your reply, being sent")
     }
 
     /// The reply, written in place; Post Reply sends it to GitHub.

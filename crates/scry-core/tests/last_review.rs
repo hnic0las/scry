@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use scry_core::branch_review::Review;
+use scry_core::branch_review::{Live, OnGithub, Review};
 use scry_core::git::{Git, GitCli, GitError, GitOutput};
 use scry_core::last_review::{self, Read, Since, Store};
 use tempfile::TempDir;
@@ -301,9 +301,12 @@ fn the_last_review_is_the_later_of_scry_s_and_github_s() {
         viewer: String::from("me"),
         mine: false,
         author: String::from("them"),
-        reviewed,
-        pending: None,
-        threads: Vec::new(),
+        base_id: String::new(),
+        github: Live::new(OnGithub {
+            reviewed,
+            pending: None,
+            threads: Vec::new(),
+        }),
     };
 
     assert_eq!(last_review::last(&git, Some(&git_dir), &review), None);

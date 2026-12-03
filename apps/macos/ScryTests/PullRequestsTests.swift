@@ -670,10 +670,11 @@ struct PullRequestsTests {
         #expect(viewModel.reply?.thread == "T1")
     }
 
-    /// A reply GitHub took while the pull request could not be read
-    /// again: the card shows nothing new, so Scry says the reply is
-    /// there, and reads again when asked or when what held it is over.
-    @Test func aPostTheScreenDoesNotShowYetIsSaid() async {
+    /// A review GitHub took while the pull request could not be read
+    /// again: Scry says the review is there, and reads again in place
+    /// when asked. A branch that moved reads the whole review again,
+    /// held while a comment is being written.
+    @Test func aPostTheScreenDoesNotShowYetIsSaid() async throws {
         let source = FakeChanges(files: [FakeChanges.file(0, "Sources/Sync/SyncEngine.swift", group: nil)])
         source.grouped = false
         source.keepsCommentsHere = true
@@ -682,7 +683,7 @@ struct PullRequestsTests {
         let branch = FakeReview()
         branch.pull = reviewed()
         let review = BranchReviewModel(source: branch, defaults: .isolated)
-        var (reads, readable) = (0, false)
+        var (reads, readable) = (0, true)
         review.reload = {
             reads += 1
             return readable
@@ -691,28 +692,48 @@ struct PullRequestsTests {
         viewModel.pollsExplanations = false
         await viewModel.load()
 
-        viewModel.startReply(viewModel.reviewThreads[0])
-        viewModel.reply?.text = "Done."
-        await viewModel.sendReply()
-
-        #expect(source.repliesPosted.count == 1 && viewModel.reply == nil)
-        #expect(viewModel.postedNote == "The reply is on GitHub. Scry could not read the pull request again, so it does not show here yet. Read Again asks GitHub once more.")
-        // Still not readable: the note stays. Then it is.
+        source.readRefusal = ScryError.Refused(message: "GitHub could not be read: no network")
+        source.threadsAfterReview = [thread("T2", "Sources/Sync/SyncEngine.swift", lines: 4...4)]
+        try await post(viewModel)
+        #expect(viewModel.postedNote == "The review is on GitHub. Scry could not read the pull request again, so it does not show here yet. Read Again asks GitHub once more.")
+        #expect(viewModel.reviewThreads.count == 1)
+        // Still not readable: the note stays, and why shows.
         await viewModel.readPullAgain()
-        #expect(reads == 2 && viewModel.postedNote != nil)
-        // Held: read again without being asked when it can be.
-        readable = true
-        await review.reloadIfHeld()
-        #expect(reads == 3)
-        await review.reloadIfHeld()
-        #expect(reads == 3)
+        #expect(source.pullReads == 2 && viewModel.postedNote != nil)
+        #expect(review.readError == "GitHub could not be read: no network")
+        // Read again in place: nothing fetched, nothing rebuilt.
+        source.readRefusal = nil
+        await viewModel.readPullAgain()
+        #expect(viewModel.postedNote == nil && review.readError == nil)
+        #expect(viewModel.reviewThreads.map(\.id) == ["T1", "T2"])
+        #expect(viewModel.fileThreads.map(\.thread.id) == ["T1", "T2"])
+        #expect(reads == 0)
 
+        // A branch that moved: the whole review is read again.
+        source.pullReading = .moved
+        await viewModel.readPullAgain()
+        #expect(reads == 1)
+        // Not while a comment is written: held, and read once it is over.
         readable = false
-        await viewModel.setResolved(viewModel.reviewThreads[0], true)
-        #expect(viewModel.postedNote?.hasPrefix("The thread is resolved on GitHub. ") == true)
-        readable = true
+        viewModel.pressLine(row: 0)
+        viewModel.releaseLine()
+        viewModel.commentSelection()
+        #expect(viewModel.composer != nil)
         await viewModel.readPullAgain()
-        #expect(viewModel.postedNote == nil)
+        #expect(reads == 2 && review.readError == nil)
+        readable = true
+        await review.reloadIfHeld()
+        #expect(reads == 3)
+    }
+
+    /// Posts a review through the sheet.
+    private func post(_ viewModel: ChangesViewModel) async throws {
+        viewModel.startSubmit()
+        let submit = try #require(viewModel.submit)
+        submit.body = "Read."
+        await submit.load()
+        await submit.post()
+        #expect(viewModel.submit == nil)
     }
 
     /// On their own pull request the user only comments; a local
@@ -727,8 +748,9 @@ struct PullRequestsTests {
         #expect(viewModel.submit?.verdicts == [.comment])
     }
 
-    /// Reply writes in the thread's card and Post Reply sends it;
-    /// Resolve folds the thread. Both are read back from GitHub.
+    /// Reply writes in the thread's card and Post Reply sends it: the
+    /// reply shows at once, greyed, and GitHub's answer takes its place.
+    /// Resolve folds the thread as GitHub answers. Nothing is read again.
     @Test func aThreadIsRepliedToAndResolved() async {
         let (viewModel, source) = await changes([thread("T1", "Sources/Sync/SyncEngine.swift", lines: 3...3)])
         viewModel.pullForTests = reviewed()
@@ -738,16 +760,33 @@ struct PullRequestsTests {
         #expect(viewModel.reply?.thread == "T1" && !viewModel.canSendReply)
         viewModel.reply?.text = "Done in the last push."
         #expect(viewModel.canSendReply)
-        await viewModel.sendReply()
+        let held = DispatchSemaphore(value: 0)
+        source.sending = held
+        let send = Task { await viewModel.sendReply() }
+        while viewModel.replySending == nil { await Task.yield() }
+        // On its way: the field is gone, the reply shows in the thread.
+        #expect(viewModel.reply == nil && viewModel.replySending?.text == "Done in the last push.")
+        #expect(viewModel.threadSending == "T1" && viewModel.reviewThreads[0].comments.count == 1)
+        source.sending = nil
+        held.signal()
+        await send.value
 
         #expect(source.repliesPosted.map(\.text) == ["Done in the last push."])
-        #expect(viewModel.reply == nil && viewModel.threadSending == nil)
-        #expect(viewModel.reviewThreads[0].comments.count == 2)
+        #expect(viewModel.reply == nil && viewModel.replySending == nil && viewModel.threadSending == nil)
+        #expect(viewModel.reviewThreads[0].comments.last?.mine == true)
+        #expect(shownThreads(viewModel).first?.comments.count == 2)
 
         await viewModel.setResolved(viewModel.reviewThreads[0], true)
         #expect(viewModel.reviewThreads[0].resolved)
+        #expect(shownThreads(viewModel).first?.resolved == true)
         #expect(viewModel.isFolded(viewModel.reviewThreads[0]))
         #expect(viewModel.openThreadCount == 0)
+        #expect(source.pullReads == 0)
+    }
+
+    /// The threads the diff on screen shows under its rows.
+    private func shownThreads(_ viewModel: ChangesViewModel) -> [ReviewThread] {
+        (0..<20).compactMap { viewModel.cards(underRow: $0) }.flatMap(\.threads).map(\.thread)
     }
 
     /// A reply GitHub refuses stays in its field, with why; a thread
@@ -762,7 +801,8 @@ struct PullRequestsTests {
         viewModel.startReply(viewModel.reviewThreads[0])
         viewModel.reply?.text = "Half a thought"
         await viewModel.sendReply()
-        #expect(viewModel.reply?.text == "Half a thought")
+        #expect(viewModel.reply?.text == "Half a thought" && viewModel.replySending == nil)
+        #expect(viewModel.reviewThreads[0].comments.count == 1)
         #expect(viewModel.threadError?.thread == "T1")
         #expect(viewModel.threadError?.message == "GitHub could not be read: no network")
         viewModel.cancelReply()
