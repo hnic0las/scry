@@ -151,6 +151,8 @@ fn a_commit_s_files_are_sorted_from_its_noise() {
     repo.write("CHANGELOG.md", b"# Changes\n");
     repo.write("docs/offline.md", b"# Offline\n");
     repo.commit_all("everything");
+    // Between commits, the sizes are the commits', not the disk's.
+    repo.write("logo.png", &[0x89, b'P', b'N', b'G']);
 
     let found = repo.noise(&commits(), &["*.md"]);
     assert_eq!(of(&found, "src/queue.rs"), None);

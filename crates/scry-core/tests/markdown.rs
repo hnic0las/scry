@@ -283,6 +283,26 @@ fn an_image_is_a_link_to_it_and_a_badge_leads_where_its_link_does() {
     );
 }
 
+/// Found by fuzzing: a link or an image to nowhere (an empty or blank
+/// address) is its text, not a link that leads nowhere.
+#[test]
+fn a_link_or_an_image_to_nowhere_is_not_a_link() {
+    let image = |text: &str| Inline {
+        text: text.to_string(),
+        image: true,
+        ..Inline::default()
+    };
+    assert_eq!(
+        blocks("[a]() and ![pic](< >) and <a href=\"\">b</a> <img src=\"\">"),
+        vec![paragraph(vec![
+            plain("a and "),
+            image("pic"),
+            plain(" and b "),
+            image("Image"),
+        ])]
+    );
+}
+
 #[test]
 fn bare_links_are_found_without_the_punctuation_around_them() {
     assert_eq!(

@@ -173,6 +173,30 @@ fn the_default_branch_is_reviewed_against_what_it_tracks() {
     );
 }
 
+/// A default branch that tracks another remote's (a fork's `upstream`)
+/// is reviewed against it; one that tracks itself has no base.
+#[test]
+fn the_default_branch_is_reviewed_against_another_remote_it_tracks() {
+    let repo = Repo::with_feature();
+    repo.git(&["update-ref", "refs/remotes/upstream/main", "main~1"]);
+    repo.git(&["config", "remote.upstream.url", "nowhere"]);
+    repo.git(&[
+        "config",
+        "remote.upstream.fetch",
+        "+refs/heads/*:refs/remotes/upstream/*",
+    ]);
+    repo.git(&["config", "branch.main.remote", "upstream"]);
+    repo.git(&["config", "branch.main.merge", "refs/heads/main"]);
+    let git = repo.scry_git();
+    assert_eq!(
+        branch_review::suggested_base(&git, "main").as_deref(),
+        Some("upstream/main")
+    );
+
+    repo.git(&["config", "branch.main.remote", "."]);
+    assert_eq!(branch_review::suggested_base(&git, "main"), None);
+}
+
 #[test]
 fn a_review_lists_the_branch_s_own_commits_oldest_first() {
     let repo = Repo::with_feature();
@@ -511,6 +535,48 @@ fn only_lines_the_range_changed_are_marked_as_changed_again() {
             commit: 1
         }]
     );
+    // Lines next to each other that two commits change again are two
+    // runs, each with its commit.
+    let apart = [
+        Later {
+            first: 2,
+            count: 1,
+            commit: 1,
+        },
+        Later {
+            first: 3,
+            count: 1,
+            commit: 2,
+        },
+    ];
+    assert_eq!(later_on_changed_lines(&apart, &text), apart);
+}
+
+/// The summary names the author with the most commits first, whoever
+/// wrote the first one.
+#[test]
+fn the_author_with_the_most_commits_comes_first() {
+    let repo = Repo::new();
+    repo.commit("a.txt", "one\n", "start");
+    repo.git(&["checkout", "--quiet", "-b", "feature"]);
+    repo.commit("a.txt", "one\ntwo\n", "by the test");
+    for (count, content) in ["three", "four"].into_iter().enumerate() {
+        fs::write(repo.path().join("b.txt"), content).unwrap();
+        repo.git(&["add", "--", "b.txt"]);
+        repo.git(&[
+            "commit",
+            "--quiet",
+            "--author",
+            "Ann <ann@example.com>",
+            "-m",
+            &format!("by Ann {count}"),
+        ]);
+    }
+    let summary = repo
+        .review()
+        .summary(&repo.scry_git(), &repo.path())
+        .unwrap();
+    assert_eq!(summary.authors, ["Ann", "Scry Test"]);
 }
 
 /// A local default branch that was not pulled is not the base: the

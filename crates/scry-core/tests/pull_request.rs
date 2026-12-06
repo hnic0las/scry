@@ -268,6 +268,54 @@ fn a_pull_request_is_read_whole() {
     assert_eq!(asked[0].2["number"], json!(7));
 }
 
+/// GitHub's words for a pull request's state, its decision, its
+/// reviews and its checks are each read as what they say.
+#[test]
+fn github_s_states_are_read_as_what_they_say() {
+    let checks = |rollup: &str, contexts: Value| {
+        json!({ "totalCount": 1, "nodes": [{ "commit": { "statusCheckRollup": {
+            "state": rollup, "contexts": { "nodes": contexts } } } }] })
+    };
+    let answer = small_page(json!({
+        "state": "MERGED",
+        "reviewDecision": "APPROVED",
+        "commits": checks("PENDING", json!([
+            { "__typename": "StatusContext", "context": "ci", "state": "EXPECTED", "targetUrl": null },
+        ])),
+        "latestOpinionatedReviews": { "nodes": [{ "author": { "login": "bob" }, "state": "APPROVED" }] },
+        "reviews": { "nodes": [
+            review("R1", "bob", "APPROVED", "", "2026-11-29T12:00:00Z", "aaa"),
+            review("R2", "carol", "DISMISSED", "Not this.", "2026-11-29T13:00:00Z", "aaa"),
+        ] },
+        "reviewThreads": { "nodes": [
+            { "id": "T1", "path": "a.txt", "line": 1, "diffSide": "RIGHT", "comments": { "nodes": [] } },
+        ] },
+    }));
+    let page = pull_request::page(&Played::new(&answer), &acme(), 7).unwrap();
+    assert_eq!(page.state, State::Merged);
+    assert_eq!(page.listed.decision, Decision::Approved);
+    assert_eq!(page.listed.checks, CheckState::Pending);
+    assert_eq!(page.checks[0].state, CheckState::Pending);
+    let reviewers: Vec<(&str, Verdict)> = page
+        .reviewers
+        .iter()
+        .map(|reviewer| (reviewer.name.as_str(), reviewer.verdict))
+        .collect();
+    assert_eq!(reviewers, [("bob", Verdict::Approved)]);
+    let verdicts: Vec<Option<Verdict>> = page.remarks.iter().map(|remark| remark.verdict).collect();
+    assert_eq!(
+        verdicts,
+        [Some(Verdict::Approved), Some(Verdict::Dismissed)]
+    );
+    // A thread with no comment left is not shown.
+    assert!(page.threads.is_empty());
+
+    let answer = small_page(json!({ "state": "CLOSED", "reviewDecision": "REVIEW_REQUIRED" }));
+    let page = pull_request::page(&Played::new(&answer), &acme(), 7).unwrap();
+    assert_eq!(page.state, State::Closed);
+    assert_eq!(page.listed.decision, Decision::Required);
+}
+
 #[test]
 fn a_thread_knows_its_lines_and_their_text() {
     let host = Played::new(&page_answer("aaa", "bbb"));
@@ -693,7 +741,8 @@ fn the_remote_read_is_the_one_gh_would_choose() {
 fn gh_s_accounts_are_read_from_its_status() {
     use scry_core::pull_request::{accounts, version};
 
-    let said = r#"{"hosts":{"ghe.acme.test":[{"state":"error","active":true,"host":"ghe.acme.test","login":"ann","scopes":""}],"github.com":[{"state":"success","active":false,"host":"github.com","login":"old","scopes":"repo"},{"state":"success","active":true,"host":"github.com","login":"ann","tokenSource":"keyring","scopes":"gist, read:org, repo","gitProtocol":"ssh"}]}}"#;
+    let said = r#"{"hosts":{"ghe.acme.test":[{"state":"error","active":true,"host":"ghe.acme.test","login":"ann","scopes":""}],"github.com":[{"state":"success","active":false,"host":"github.com","login":"abe","scopes":"repo"},{"state":"success","active":true,"host":"github.com","login":"ann","tokenSource":"keyring","scopes":"gist, read:org, repo","gitProtocol":"ssh"}]}}"#;
+    // The active account first, whatever its name.
     let read = accounts(said).unwrap();
     let listed: Vec<(&str, &str, bool, bool)> = read
         .iter()
@@ -710,7 +759,7 @@ fn gh_s_accounts_are_read_from_its_status() {
         listed,
         [
             ("github.com", "ann", true, true),
-            ("github.com", "old", false, true),
+            ("github.com", "abe", false, true),
             ("ghe.acme.test", "ann", true, false),
         ]
     );
@@ -1623,6 +1672,33 @@ fn gh_s_answers_are_told_apart() {
     assert_eq!(
         connection.problem.as_deref(),
         Some("gh did not answer in time when asked for its accounts.")
+    );
+}
+
+/// A gh too old to list its accounts is told to be updated; any other
+/// complaint of gh is said as it is.
+#[test]
+fn a_gh_too_old_to_list_its_accounts_is_said() {
+    let folder = tempfile::tempdir().unwrap();
+    let old = fake_gh(
+        folder.path(),
+        "old",
+        "case \"$1\" in --version) echo 'gh version 1.9.0';; *) echo 'unknown flag: --json' >&2; exit 1;; esac",
+    );
+    let connection = old.connection();
+    assert_eq!(connection.version, "1.9.0");
+    assert_eq!(
+        connection.problem.as_deref(),
+        Some("This gh is too old to list its accounts: update it (brew upgrade gh).")
+    );
+    let broken = fake_gh(
+        folder.path(),
+        "broken",
+        "echo 'could not read the configuration' >&2\nexit 1",
+    );
+    assert_eq!(
+        broken.connection().problem.as_deref(),
+        Some("could not read the configuration")
     );
 }
 

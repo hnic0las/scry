@@ -946,6 +946,16 @@ mod tests {
         );
     }
 
+    /// A blank line within a rule's list of paths does not end it; the
+    /// next key does, and its own list is not the rule's paths.
+    #[test]
+    fn a_rule_s_paths_end_at_the_next_key() {
+        assert_eq!(
+            rule_paths("---\npaths:\n  - src/a.rs\n\n  - src/b.rs\nglobs:\n  - docs\n---\n"),
+            ["src/a.rs", "src/b.rs"]
+        );
+    }
+
     /// The agent is shown each change with lines around it, numbered on
     /// the new side, and gaps as `...`.
     #[test]

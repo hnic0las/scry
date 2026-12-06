@@ -401,6 +401,39 @@ mod tests {
         assert!(!written.is_on("b.txt", Some("c.txt")));
     }
 
+    /// Lines moved down to the end of the file are found there.
+    #[test]
+    fn a_comment_follows_its_lines_to_the_end_of_the_file() {
+        let written = comment(1, &["let a = 1;", "let b = 2;"]);
+        let moved = lines(&[
+            "// one",
+            "// two",
+            "// three",
+            "// four",
+            "let a = 1;",
+            "let b = 2;",
+        ]);
+        assert_eq!(written.place(&moved), Place::At { first: 5, last: 6 });
+    }
+
+    /// Comments written in the same instant each have their own id.
+    #[test]
+    fn comments_of_one_instant_have_ids_of_their_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut comments = Comments::load(folder.path(), "main...topic");
+        let ids: Vec<String> = (0..3)
+            .map(|_| {
+                comments
+                    .add("a.rs", Side::New, 1, lines(&["a"]), "Why?", 100)
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+            "{ids:?}"
+        );
+    }
+
     /// In a file that got shorter, or empty, an outdated comment stays
     /// within the file.
     #[test]

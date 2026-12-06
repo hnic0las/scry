@@ -750,12 +750,13 @@ fn name_matches(pattern: &str, name: &str) -> bool {
     let (mut at, mut read) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while read < name.len() {
-        if at < pattern.len() && (pattern[at] == '?' || pattern[at] == name[read]) {
-            at += 1;
-            read += 1;
-        } else if at < pattern.len() && pattern[at] == '*' {
+        // A star first: a `*` in the name is not one to match it alone.
+        if at < pattern.len() && pattern[at] == '*' {
             star = Some((at, read));
             at += 1;
+        } else if at < pattern.len() && (pattern[at] == '?' || pattern[at] == name[read]) {
+            at += 1;
+            read += 1;
         } else if let Some((star_at, taken)) = star {
             at = star_at + 1;
             read = taken + 1;
@@ -1021,6 +1022,8 @@ mod tests {
                 "pkg/sync/testdata/big.golden",
                 "test data: golden file under pkg/sync/testdata/",
             ),
+            ("tests/data/users.csv", "test data: CSV under tests/data/"),
+            ("tests/data/users.tsv", "test data: TSV under tests/data/"),
         ];
         for (path, reason) in expected {
             assert_eq!(
@@ -1294,12 +1297,19 @@ mod tests {
         assert!(!says_generated(&late));
     }
 
+    /// A binary's sizes read in round units, as GitHub shows them.
     #[test]
     fn sizes_read_in_round_units() {
         assert_eq!(size(512), "512 B");
         assert_eq!(size(18_200), "18 KB");
         assert_eq!(size(2_400_000), "2.4 MB");
         assert_eq!(size(24_000_000), "24 MB");
+        // Never four digits of bytes; kilobytes stay whole.
+        assert_eq!(size(999), "999 B");
+        assert_eq!(size(1_000), "1 KB");
+        assert_eq!(size(2_400), "2 KB");
+        // Gigabytes are the largest unit: terabytes still read.
+        assert_eq!(size(2_000_000_000_000), "2000 GB");
     }
 
     /// Patterns read as in `.gitignore`.
@@ -1324,6 +1334,9 @@ mod tests {
             ("case?.json", "Tests/data/case1.json", true),
             ("case?.json", "Tests/data/case10.json", false),
             ("*lock*", "a/b/yarn.lock.bak", true),
+            // A star in the name is a character like any other.
+            ("*.txt", "*a.txt", true),
+            ("a*c", "a*b*c", true),
             ("", "a", false),
             ("/", "a", false),
         ];
@@ -1352,6 +1365,8 @@ mod tests {
         let plain = Proposals::of("Makefile");
         assert_eq!(plain.first(), "/Makefile");
         assert_eq!(Proposals::of(".gitignore").kind, None);
+        // A hidden file has no extension, in a folder too.
+        assert_eq!(Proposals::of("config/.env").kind, None);
     }
 
     /// Rules are kept under the git folder, in the order they were

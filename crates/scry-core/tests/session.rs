@@ -478,3 +478,32 @@ fn a_failed_merge_file_is_an_error() {
         );
     }
 }
+
+/// A notebook's file opened as plain text, its conflicts in its cells'
+/// sources as Scry's cell merge writes them, is saved with those sources
+/// ending as Jupyter writes them; another file is saved as resolved.
+#[test]
+fn a_notebook_saved_as_plain_text_ends_its_cells_as_jupyter_does() {
+    let text = "{\n \"cells\": [\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"id\": \"a\",\n   \"metadata\": {},\n   \"outputs\": [],\n   \"source\": [\n<<<<<<< ours\n    \"x = 2\\n\",\n=======\n    \"x = 3\\n\",\n>>>>>>> theirs\n    \"\"\n   ]\n  }\n ],\n \"metadata\": {},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n";
+    let ours = text
+        .replace("<<<<<<< ours\n", "")
+        .replace("=======\n    \"x = 3\\n\",\n>>>>>>> theirs\n", "");
+    let dir = tempfile::tempdir().unwrap();
+    for (name, expected) in [
+        (
+            "study.ipynb",
+            ours.replace("\"x = 2\\n\",\n    \"\"\n", "\"x = 2\"\n"),
+        ),
+        ("study.json", ours.clone()),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        let mut session = session::MergeSession::from_text(text, None)
+            .unwrap()
+            .with_file(path.clone());
+        assert!(!session.shows_notebook());
+        choose(&mut session, CandidateKind::Ours);
+        save(&mut session, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{name}");
+    }
+}

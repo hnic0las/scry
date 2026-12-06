@@ -258,3 +258,76 @@ fn an_older_git_still_finds_each_sides_commit() {
         Some(("Retry failed uploads", "You"))
     );
 }
+
+/// A notebook of one code cell with these source lines, as Jupyter
+/// writes it.
+fn notebook(lines: &[&str]) -> String {
+    let source: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| match index + 1 == lines.len() {
+            true => format!("    \"{line}\""),
+            false => format!("    \"{line}\\n\","),
+        })
+        .collect();
+    format!(
+        "{{\n \"cells\": [\n  {{\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"id\": \"a\",\n   \"metadata\": {{}},\n   \"outputs\": [],\n   \"source\": [\n{}\n   ]\n  }}\n ],\n \"metadata\": {{}},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}}\n",
+        source.join("\n")
+    )
+}
+
+/// In a notebook shown as code, a side's commit is the one of the
+/// conflict's own lines, not of a newer change to the line after them.
+#[test]
+fn a_notebook_conflict_shows_the_commit_of_its_own_lines() {
+    let repo = Repo::new();
+    let commit = |lines: &[&str], message: &str, time: u32| {
+        fs::write(repo.path().join("study.ipynb"), notebook(lines)).unwrap();
+        assert!(repo.git(&["add", "study.ipynb"], "Scry Test"));
+        let date = format!("@{} +0000", 1_700_000_000 + time);
+        let committed = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["commit", "--quiet", "-m", message])
+            .env("GIT_CONFIG_GLOBAL", repo.root.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Scry Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Scry Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_DATE", &date)
+            .status()
+            .unwrap();
+        assert!(committed.success());
+    };
+    commit(&["a = 1", "b = 1", "c = 1", "end()"], "base", 0);
+    assert!(repo.git(&["switch", "--quiet", "-c", "feature"], "Scry Test"));
+    commit(&["a = 9", "b = 2", "c = 1", "end()"], "Feature", 100);
+    assert!(repo.git(&["switch", "--quiet", "main"], "Scry Test"));
+    commit(&["a = 2", "b = 1", "c = 1", "end()"], "Change a", 200);
+    // The same line as theirs: after the conflict, not in it.
+    commit(&["a = 2", "b = 2", "c = 1", "end()"], "Change b", 300);
+    assert!(!repo.git(&["merge", "feature"], "Scry Test"));
+
+    let git = repo.scry_git();
+    let session = scry_core::session::open_file(&git, &repo.path().join("study.ipynb")).unwrap();
+    assert!(session.shows_notebook());
+    assert_eq!(session.conflict_count(), 1);
+    assert_eq!(session.conflict(0).ours.text, "a = 2\n");
+    let operation = operation::current(&git).unwrap().unwrap();
+    let commits = blame::conflict_commits(&git, &operation, "study.ipynb", &session);
+    assert_eq!(
+        commits[0]
+            .ours
+            .as_ref()
+            .map(|commit| commit.subject.as_str()),
+        Some("Change a")
+    );
+    assert_eq!(
+        commits[0]
+            .theirs
+            .as_ref()
+            .map(|commit| commit.subject.as_str()),
+        Some("Feature")
+    );
+}

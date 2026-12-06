@@ -35,6 +35,35 @@ fn conflicts_lists_each_side_with_its_size() {
     );
 }
 
+/// `conflicts` on a file with none says so and exits with 0; a notebook's conflicts left
+/// in its cells are listed as any file's, with 1.
+#[test]
+fn conflicts_says_when_there_are_none() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("gitconfig"), "").unwrap();
+    fs::write(dir.path().join("b.txt"), "plain\n").unwrap();
+    fs::write(
+        dir.path().join("study.ipynb"),
+        "{\n \"cells\": [\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"metadata\": {},\n   \"outputs\": [],\n   \"source\": [\n<<<<<<< HEAD\n    \"a = 1\\n\",\n||||||| base\n    \"a = 0\\n\",\n=======\n    \"a = 2\\n\",\n>>>>>>> feature\n    \"b = 3\"\n   ]\n  }\n ],\n \"metadata\": {},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n",
+    )
+    .unwrap();
+
+    let output = git_scry(dir.path(), &["conflicts", "b.txt"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "b.txt: no conflict\n"
+    );
+
+    let output = git_scry(dir.path(), &["conflicts", "study.ipynb"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("study.ipynb: 1 conflict(s)\n"),
+        "{stdout}"
+    );
+}
+
 /// `highlight` shows the core's colours in the terminal, or with `--spans` the role of
 /// each span, to check highlighting without the app; a file without a grammar is refused.
 #[test]

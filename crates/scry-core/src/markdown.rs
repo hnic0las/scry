@@ -303,7 +303,7 @@ impl Reader {
             Tag::Emphasis => self.emphasis(1),
             Tag::Strong => self.strong(1),
             Tag::Strikethrough => self.strike(1),
-            Tag::Link { dest_url, .. } => self.link = Some(dest_url.to_string()),
+            Tag::Link { dest_url, .. } => self.link = address(&dest_url),
             Tag::Image { dest_url, .. } => self.image = Some((dest_url.to_string(), String::new())),
             Tag::FootnoteDefinition(_)
             | Tag::DefinitionList
@@ -403,16 +403,16 @@ impl Reader {
             "" => String::from("Image"),
             said => said.to_string(),
         };
-        let link = self.link.clone().unwrap_or(url);
+        let link = self.link.clone().or_else(|| address(&url));
         self.push_image(text, link);
     }
 
-    fn push_image(&mut self, text: String, link: String) {
+    fn push_image(&mut self, text: String, link: Option<String>) {
         self.open_paragraph();
         self.inlines.push(Inline {
             text,
             style: self.style,
-            link: Some(link),
+            link,
             image: true,
         });
     }
@@ -575,7 +575,7 @@ impl Reader {
             "a" => {
                 self.link = match tag.closing {
                     true => None,
-                    false => tag.attribute("href"),
+                    false => tag.attribute("href").as_deref().and_then(address),
                 };
             }
             "img" => {
@@ -586,7 +586,7 @@ impl Reader {
                     .attribute("alt")
                     .filter(|alt| !alt.trim().is_empty())
                     .unwrap_or_else(|| String::from("Image"));
-                let link = self.link.clone().unwrap_or(source);
+                let link = self.link.clone().or_else(|| address(&source));
                 self.push_image(text, link);
             }
             "li" if !tag.closing => {
@@ -616,6 +616,12 @@ impl Reader {
             self.push("\n", Style::default(), None);
         }
     }
+}
+
+/// Where a link or an image leads: nowhere for an empty or blank
+/// address, which is then shown as text.
+fn address(link: &str) -> Option<String> {
+    (!link.trim().is_empty()).then(|| link.to_string())
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {

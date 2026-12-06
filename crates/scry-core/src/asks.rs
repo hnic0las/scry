@@ -976,4 +976,192 @@ mod tests {
         // A watch that does not claim returns every ask, as before.
         assert_eq!(Watch::new(&git_dir).poll(&git).unwrap().len(), 1);
     }
+
+    /// A git that is never to run: it counts what it is asked.
+    struct NoGit(std::cell::Cell<usize>);
+
+    impl Git for NoGit {
+        fn output(&self, args: &[&str]) -> Result<crate::git::GitOutput, GitError> {
+            self.0.set(self.0.get() + 1);
+            Err(GitError::Failed {
+                command: args.join(" "),
+                stderr: String::from("not run"),
+            })
+        }
+
+        fn output_with_input(
+            &self,
+            args: &[&str],
+            _: &[u8],
+        ) -> Result<crate::git::GitOutput, GitError> {
+            self.output(args)
+        }
+
+        fn output_with_env(
+            &self,
+            args: &[&str],
+            _: &[(&str, &str)],
+        ) -> Result<crate::git::GitOutput, GitError> {
+            self.output(args)
+        }
+    }
+
+    /// Lines `id` of `path` asked about at `at`, in the Changes window.
+    fn ask_lines(git_dir: &Path, path: &str, id: &str, at: u64) {
+        let ask = crate::line_asks::LineAsk {
+            id: id.to_string(),
+            first: 1,
+            last: 1,
+            lines: vec![String::from("a")],
+            what: String::new(),
+            excerpt: String::new(),
+            target: crate::file_blame::Target::WorkingCopy,
+            at,
+        };
+        LineStore::new(git_dir).ask(path, ask, &[]).unwrap();
+    }
+
+    /// The claim files of `git_dir`, by name.
+    fn claims(git_dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(git_dir.join("scry").join("claims"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn age(path: &Path, age: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    /// Asks outside a merge are read without running git: the stop is
+    /// read only when a conflict was asked about.
+    #[test]
+    fn asks_outside_a_merge_are_read_without_git() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let git = NoGit(std::cell::Cell::new(0));
+        ask_lines(git_dir.path(), "a.rs", "L0000abcd", 5);
+        let open = Watch::new(git_dir.path()).poll(&git).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(git.0.get(), 0);
+    }
+
+    /// Two sessions watching share the asks: each new one goes to the
+    /// session that reads it first, the other is left to it.
+    #[test]
+    fn each_new_ask_goes_to_the_watcher_that_reads_it_first() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir.path();
+        let git = NoGit(std::cell::Cell::new(0));
+        let _first_here = Presence::start(git_dir, "1").unwrap();
+        let _second_here = Presence::start(git_dir, "2").unwrap();
+        let mut first = Watch::new(git_dir).claiming("1");
+        let mut second = Watch::new(git_dir).claiming("2");
+
+        ask_lines(git_dir, "a.rs", "L0000aaaa", 5);
+        assert_eq!(first.poll(&git).unwrap().len(), 1);
+        ask_lines(git_dir, "b.rs", "L0000bbbb", 6);
+        let ids: Vec<String> = second
+            .poll(&git)
+            .unwrap()
+            .into_iter()
+            .map(|open| open.ask.conflict)
+            .collect();
+        assert_eq!(ids, ["L0000bbbb"]);
+        assert!(first.poll(&git).unwrap().is_empty());
+    }
+
+    /// A claim that does not say whose it is yet is being written: it is
+    /// left to its maker a few seconds, then taken.
+    #[test]
+    fn a_claim_being_written_is_left_to_its_maker_a_while() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir.path();
+        let git = NoGit(std::cell::Cell::new(0));
+        ask_lines(git_dir, "a.rs", "L0000abcd", 5);
+        assert_eq!(
+            Watch::new(git_dir).claiming("1").poll(&git).unwrap().len(),
+            1
+        );
+        let [claim] = claims(git_dir).try_into().unwrap();
+        fs::write(&claim, "").unwrap();
+
+        let mut second = Watch::new(git_dir).claiming("2");
+        assert!(second.poll(&git).unwrap().is_empty());
+        age(&claim, CLAIM_BEING_WRITTEN + Duration::from_secs(5));
+        assert_eq!(second.poll(&git).unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(&claim).unwrap(), "2");
+    }
+
+    /// A claim is removed once its ask is no longer open and it is old;
+    /// the claim of an ask still open, and a recent one, are kept.
+    #[test]
+    fn claims_are_forgotten_once_their_ask_is_gone_a_while() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir.path();
+        let git = NoGit(std::cell::Cell::new(0));
+        ask_lines(git_dir, "a.rs", "L0000abcd", 5);
+        assert_eq!(
+            Watch::new(git_dir).claiming("1").poll(&git).unwrap().len(),
+            1
+        );
+        let [open] = claims(git_dir).try_into().unwrap();
+        let folder = open.parent().unwrap().to_path_buf();
+        let (stale, recent) = (
+            folder.join("00000000000000aa"),
+            folder.join("00000000000000bb"),
+        );
+        fs::write(&stale, "1").unwrap();
+        fs::write(&recent, "1").unwrap();
+        let old = CLAIM_KEPT + Duration::from_secs(10);
+        age(&stale, old);
+        age(&open, old);
+
+        assert_eq!(
+            Watch::new(git_dir).claiming("1").poll(&git).unwrap().len(),
+            1
+        );
+        assert_eq!(claims(git_dir), {
+            let mut kept = vec![open, recent];
+            kept.sort();
+            kept
+        });
+    }
+
+    /// A watcher whose lock cannot be tried counts by its beat: its claim
+    /// is left to it while it beats, and taken three beats after.
+    #[cfg(unix)]
+    #[test]
+    fn a_watcher_that_cannot_be_locked_counts_by_its_beat() {
+        use std::os::unix::fs::PermissionsExt;
+        let git_dir = tempfile::tempdir().unwrap();
+        let git_dir = git_dir.path();
+        let git = NoGit(std::cell::Cell::new(0));
+        ask_lines(git_dir, "a.rs", "L0000abcd", 5);
+        assert_eq!(
+            Watch::new(git_dir).claiming("1").poll(&git).unwrap().len(),
+            1
+        );
+        // Another user's watcher: its file cannot be opened.
+        fs::create_dir_all(watchers(git_dir)).unwrap();
+        let presence = watchers(git_dir).join("1");
+        fs::write(&presence, "").unwrap();
+        let mode = |mode: u32| {
+            fs::set_permissions(&presence, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+
+        let mut second = Watch::new(git_dir).claiming("2");
+        assert!(second.poll(&git).unwrap().is_empty());
+        mode(0o600);
+        age(&presence, GONE_AFTER + Duration::from_secs(5));
+        mode(0o000);
+        assert_eq!(second.poll(&git).unwrap().len(), 1);
+    }
 }

@@ -767,5 +767,25 @@ mod tests {
             text: "é".repeat(MAX_SAID_LENGTH + 10),
         }]);
         assert_eq!(long[0].text.chars().count(), MAX_SAID_LENGTH + 1);
+        // One that fits is shown whole, with no mark of a cut.
+        let fits = "é".repeat(MAX_SAID_LENGTH);
+        let whole = said(vec![Said {
+            author: String::from("a"),
+            mine: false,
+            text: fits.clone(),
+        }]);
+        assert_eq!(whole[0].text, fits);
+    }
+
+    /// Each verdict the agent is offered is understood, as the word it
+    /// is kept under.
+    #[test]
+    fn each_verdict_offered_is_understood() {
+        for word in Verdict::WORDS {
+            let verdict = Verdict::named(word).unwrap();
+            assert_eq!(serde_json::to_value(verdict).unwrap(), word);
+        }
+        assert_eq!(Verdict::named(" Cannot-Tell "), Some(Verdict::CannotTell));
+        assert_eq!(Verdict::named("maybe"), None);
     }
 }

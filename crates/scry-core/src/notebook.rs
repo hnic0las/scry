@@ -2489,6 +2489,10 @@ mod tests {
         let file = view.file(&["x = 5\n"]).unwrap();
         assert_eq!(cells(&file)[2]["source"], json!(["x = 5"]));
         assert_eq!(cells(&file)[0]["source"], json!("# Title\nText"));
+        assert!(
+            view.text()
+                .starts_with("# %% Cell 1 [markdown]\n# # Title\n# Text\n")
+        );
     }
 
     /// The file is written as ours is: its line ends, and its characters
@@ -2729,5 +2733,255 @@ mod tests {
         let merge = merged(&with("a"), &with("b"), &with("a"), Outputs::Ours);
         assert_eq!(merge.cells, 3000);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// `text` with the type of its first cell changed to `kind`, without
+    /// what only a code cell has.
+    fn with_first_kind(text: &str, kind: &str) -> String {
+        let mut root: Value = serde_json::from_str(text).unwrap();
+        let cell = root["cells"][0].as_object_mut().unwrap();
+        cell.insert(String::from("cell_type"), Value::from(kind));
+        if kind != "code" {
+            cell.shift_remove("outputs");
+            cell.shift_remove("execution_count");
+        }
+        write(&root, &Style::of(text), &Numbers::default())
+    }
+
+    /// A cell whose type one side changed has that type, whichever side
+    /// changed it.
+    #[test]
+    fn a_cell_s_type_changed_by_one_side_is_kept() {
+        let base = notebook(&[("a", "Title", None, "")]);
+        let markdown = with_first_kind(&base, "markdown");
+        for (ours, theirs) in [(&markdown, &base), (&base, &markdown)] {
+            let merge = merged(&base, ours, theirs, Outputs::Ours);
+            let cell = &cells(&merge.text)[0];
+            assert_eq!(cell["cell_type"], "markdown");
+            assert_eq!(cell.get("outputs"), None);
+        }
+    }
+
+    /// A code cell's resolution is its source as typed: a comment line
+    /// keeps its sign, unlike a markdown line shown with it.
+    #[test]
+    fn a_code_cell_s_comment_lines_are_kept_as_typed() {
+        let (_, view) = viewed();
+        let file = view
+            .file(&["# # Their study\n", "# load\nx = 4\n"])
+            .unwrap();
+        assert_eq!(cells(&file)[0]["source"], json!(["# Their study"]));
+        assert_eq!(cells(&file)[2]["source"], json!(["# load\n", "x = 4"]));
+    }
+
+    /// Without ids, each conflicted cell resolved as one side has it gets
+    /// that side's run back, the second one too.
+    #[test]
+    fn cells_without_ids_each_get_their_own_side_s_run_back() {
+        let with = |x: &str, y: &str, counts: (u32, u32)| {
+            without_ids(&notebook(&[
+                (".", &format!("x = {x}\nprint(x)"), Some(counts.0), x),
+                (".", &format!("y = {y}\nprint(y)"), Some(counts.1), y),
+            ]))
+        };
+        let merge = merged(
+            &with("1", "1", (1, 2)),
+            &with("2", "2", (5, 6)),
+            &with("3", "3", (9, 10)),
+            Outputs::Ours,
+        );
+        assert_eq!(merge.conflicts.len(), 2);
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7)
+            .unwrap()
+            .with_ran(merge.ran.clone());
+        let file = view
+            .file(&["x = 2\nprint(x)\n", "y = 3\nprint(y)\n"])
+            .unwrap();
+        assert_eq!(cells(&file)[0]["execution_count"], 5);
+        assert_eq!(cells(&file)[1]["execution_count"], 10);
+    }
+
+    /// A notebook in a language whose comments start with `//` is shown
+    /// with that sign.
+    #[test]
+    fn a_notebook_is_shown_with_its_language_s_comment_sign() {
+        let with = |x: &str| {
+            notebook(&[("a", &format!("x = {x}"), None, "")])
+                .replace("\"python\"", "\"javascript\"")
+        };
+        let merge = merged(&with("1"), &with("2"), &with("3"), Outputs::Ours);
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7).unwrap();
+        assert_eq!(view.language(), Some("javascript"));
+        assert!(view.text().starts_with("// %% Cell 1\n"), "{}", view.text());
+    }
+
+    /// A code cell merged line by line without a conflict leaves the run
+    /// of a cell in conflict before it as it was.
+    #[test]
+    fn a_cell_merged_by_lines_keeps_the_run_of_the_conflict_before_it() {
+        let lines = |first: &str, last: &str| format!("{first}\nb = 2\nc = 3\nd = 4\n{last}");
+        let with = |x: &str, first: &str, last: &str, count: u32| {
+            notebook(&[
+                ("a", &format!("x = {x}\nprint(x)"), Some(count), x),
+                ("b", &lines(first, last), Some(count), x),
+            ])
+        };
+        let base = with("1", "a = 1", "e = 5", 1);
+        let ours = with("2", "a = 10", "e = 5", 5);
+        let theirs = with("3", "a = 1", "e = 50", 9);
+        let merge = merge(&base, &ours, &theirs, Outputs::Ours, 7, &mut by_lines).unwrap();
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.settled.sources, 1);
+        let view = View::of(&merge.text, &conflict::parse(&merge.text).unwrap(), 7)
+            .unwrap()
+            .with_ran(merge.ran.clone());
+        // Only the line both changed is left: resolved as theirs has it.
+        let file = view.file(&["x = 3\n"]).unwrap();
+        assert_eq!(cells(&file)[0]["execution_count"], 9);
+        assert_eq!(cells(&file)[1]["execution_count"], Value::Null);
+    }
+
+    /// A cell both sides ran to the same result is no choice to make: its
+    /// outputs are kept, even when the merge clears the others.
+    #[test]
+    fn a_cell_both_sides_ran_alike_keeps_its_outputs() {
+        let base = notebook(&[("a", "x = 1", Some(1), "1")]);
+        let ran = notebook(&[("a", "x = 1", Some(2), "1")]);
+        let merge = merged(&base, &ran, &ran, Outputs::Clear);
+        assert_eq!(merge.settled, Settled::default());
+        assert_eq!(cells(&merge.text)[0]["execution_count"], 2);
+    }
+
+    /// A cell whose source is merged from both sides counts as cleared
+    /// when a side had run it, with outputs or only a count, and not when
+    /// neither had.
+    #[test]
+    fn a_merged_cell_counts_as_cleared_only_when_a_side_ran_it() {
+        let source = |first: &str, last: &str| format!("{first}\nb = 2\nc = 3\nd = 4\n{last}");
+        let base = notebook(&[("a", &source("a = 1", "e = 5"), None, "")]);
+        let ours = |run: Option<u32>| notebook(&[("a", &source("a = 10", "e = 5"), run, "")]);
+        let theirs = |run: Option<u32>, output: &str| {
+            notebook(&[("a", &source("a = 1", "e = 50"), run, output)])
+        };
+        let cleared = |ours: &str, theirs: &str| {
+            merge(&base, ours, theirs, Outputs::Ours, 7, &mut by_lines)
+                .unwrap()
+                .settled
+                .cleared
+        };
+        assert_eq!(cleared(&ours(Some(2)), &theirs(None, "")), 1);
+        assert_eq!(cleared(&ours(None), &theirs(Some(3), "3")), 1);
+        assert_eq!(cleared(&ours(None), &theirs(None, "")), 0);
+    }
+
+    /// Without ids, a cell one side edited and added a cell after is
+    /// still that cell, by its similar source: the other side's edit
+    /// meets it there.
+    #[test]
+    fn a_cell_edited_with_another_added_after_it_is_paired_by_its_source() {
+        let with = |cells: &[&str]| {
+            let cells: Vec<(&str, &str, Option<u32>, &str)> = cells
+                .iter()
+                .map(|source| (".", *source, None, ""))
+                .collect();
+            without_ids(&notebook(&cells))
+        };
+        let merge = merged(
+            &with(&["import x", "a = 1\nb = 2\nc = 3"]),
+            &with(&["import x", "a = 1\nb = 2\nc = 30", "new()"]),
+            &with(&["import x", "a = 10\nb = 2\nc = 3"]),
+            Outputs::Ours,
+        );
+        assert_eq!(merge.cells, 3);
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.conflicts[0].cell, 2);
+        assert_eq!(merge.settled.kept_changed, 0);
+    }
+
+    /// A metadata value one side changed, or both alike, is taken without
+    /// counting a conflict.
+    #[test]
+    fn a_value_one_side_or_both_alike_changed_is_no_conflict() {
+        let with = |version: &str| notebook(&[("a", "x = 1", None, "")]).replace("3.11.4", version);
+        let (base, new) = (with("3.11.4"), with("3.12.1"));
+        for (ours, theirs) in [(&new, &new), (&new, &base), (&base, &new)] {
+            let merge = merged(&base, ours, theirs, Outputs::Ours);
+            assert_eq!(merge.settled.metadata, 0);
+            assert!(merge.text.contains("3.12.1"));
+        }
+    }
+
+    /// A cell without an id in a notebook of the format 4.5 is given one,
+    /// right after its type, where Jupyter writes it.
+    #[test]
+    fn a_cell_without_an_id_is_given_one_after_its_type() {
+        let mut root: Value = serde_json::from_str(&notebook(&[("a", "x = 1", None, "")])).unwrap();
+        root["cells"][0].as_object_mut().unwrap().shift_remove("id");
+        let text = write(&root, &jupyter(), &Numbers::default());
+        let merge = merged(&text, &text, &text, Outputs::Ours);
+        let id = cells(&merge.text)[0]["id"].as_str().unwrap().to_string();
+        assert!(!id.is_empty());
+        assert!(
+            merge.text.contains(&format!(
+                "   \"cell_type\": \"code\",\n   \"id\": \"{id}\",\n"
+            )),
+            "{}",
+            merge.text
+        );
+    }
+
+    /// A markdown cell with git's own conflict in its source, a line after
+    /// it, shows that line as the others, with one comment sign.
+    #[test]
+    fn a_markdown_line_after_git_s_conflict_is_shown_once_commented() {
+        let text = with_first_kind(&notebook(&[("a", "MARK\nEnd", None, "")]), "markdown").replace(
+            "    \"MARK\\n\",\n",
+            "<<<<<<< ours\n    \"Ours\\n\",\n=======\n    \"Theirs\\n\",\n>>>>>>> theirs\n",
+        );
+        let view = View::of(&text, &conflict::parse(&text).unwrap(), 7).unwrap();
+        assert!(!view.in_cells());
+        assert_eq!(
+            view.text(),
+            "# %% Cell 1 [markdown]\n<<<<<<< ours\n# Ours\n=======\n# Theirs\n>>>>>>> theirs\n# End\n\n"
+        );
+    }
+
+    mod aligned {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The length of the longest common subsequence, the plain way.
+        fn longest(a: &[u8], b: &[u8]) -> usize {
+            let mut lengths = vec![vec![0; b.len() + 1]; a.len() + 1];
+            for i in 0..a.len() {
+                for j in 0..b.len() {
+                    lengths[i + 1][j + 1] = if a[i] == b[j] {
+                        lengths[i][j] + 1
+                    } else {
+                        lengths[i][j + 1].max(lengths[i + 1][j])
+                    };
+                }
+            }
+            lengths[a.len()][b.len()]
+        }
+
+        proptest! {
+            /// The pairs are in order on both sides, of equal items, and as
+            /// many as the longest run of them there is.
+            #[test]
+            fn the_pairs_are_a_longest_run_in_order(
+                a in proptest::collection::vec(0u8..3, 0..10),
+                b in proptest::collection::vec(0u8..3, 0..10),
+            ) {
+                let pairs = align_by(&a, &b, |x, y| x == y);
+                for (i, j) in &pairs {
+                    prop_assert_eq!(a[*i], b[*j]);
+                }
+                for window in pairs.windows(2) {
+                    prop_assert!(window[0].0 < window[1].0 && window[0].1 < window[1].1);
+                }
+                prop_assert_eq!(pairs.len(), longest(&a, &b));
+            }
+        }
     }
 }

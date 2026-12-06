@@ -1,0 +1,25 @@
+## Summary
+
+> [!NOTE]
+> Looks good, see @octocat and #12, https://example.com/a_b.
+
+- [x] done
+- [ ] to do
+  1. nested **bold** _em_ ~~strike~~ `code`
+
+| a | b |
+|:--|--:|
+| <b>x</b> | y &amp; z |
+
+```rust
+fn main() { let s = "é"; }
+```
+
+```suggestion
+let x = 1;
+```
+
+[//]: # (hidden)
+<details><summary>More</summary><img src="x.png" alt="pic"></details>
+
+---

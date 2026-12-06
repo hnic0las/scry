@@ -2285,6 +2285,10 @@ mod tests {
         assert_eq!(parse_remote("../app"), None);
         assert_eq!(parse_remote("file:///srv/git/acme/app.git"), None);
         assert_eq!(parse_remote("https://gitlab.com/group/sub/app.git"), None);
+        // No host, or no repository.
+        assert_eq!(parse_remote("https:///acme/app"), None);
+        assert_eq!(parse_remote("git@:acme/app.git"), None);
+        assert_eq!(parse_remote("https://github.com/acme/.git"), None);
     }
 
     #[test]

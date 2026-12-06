@@ -1423,7 +1423,8 @@ fn suggest_proposes_a_resolution_without_writing_it() {
 }
 
 /// Lines selected in the Changes window, with no operation in progress:
-/// `lines` shows them in their change with who wrote them, an older
+/// `lines` shows them in their change with who wrote them and how long
+/// ago, an older
 /// plugin's `conflict` reads the same, and `explain` keeps the answer.
 #[test]
 fn selected_lines_are_read_and_explained_outside_an_operation() {
@@ -1432,7 +1433,23 @@ fn selected_lines_are_read_and_explained_outside_an_operation() {
     use scry_core::line_asks::{self, LineStore};
 
     let repo = Repo::new();
-    repo.commit(&[("Sources/a.swift", BASE)]);
+    // Written three days ago, which the blame tells as its age.
+    let written = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 3 * 86_400
+        - 60;
+    fs::create_dir_all(repo.path().join("Sources")).unwrap();
+    fs::write(repo.path().join("Sources/a.swift"), BASE).unwrap();
+    repo.ok(&["add", "."]);
+    repo.ok(&[
+        "commit",
+        "--quiet",
+        "-m",
+        "First",
+        &format!("--date=@{written} +0000"),
+    ]);
     fs::write(repo.path().join("Sources/a.swift"), OURS).unwrap();
     let git = repo.cli(&repo.path());
     let root = repo.path();
@@ -1469,8 +1486,8 @@ fn selected_lines_are_read_and_explained_outside_an_operation() {
     assert!(shown.contains(">     1   func first() {\n"), "{shown}");
     assert!(shown.contains("      2 -     let x = 1\n"), "{shown}");
     assert!(shown.contains(">     2 +     let x = 2\n"), "{shown}");
-    assert!(shown.contains("  line 1: "), "{shown}");
-    assert!(shown.contains(" Ann, "), "{shown}");
+    assert!(shown.contains("\nLast written by:\n  line 1: "), "{shown}");
+    assert!(shown.contains(" Ann, 3 d: First\n"), "{shown}");
     assert!(shown.contains("  line 2: not committed yet\n"), "{shown}");
     assert_eq!(text(&mut server, "conflict", arguments), shown);
 
@@ -1732,8 +1749,9 @@ fn a_review_asked_in_scry_is_read_and_answered() {
 }
 
 /// An opinion and a plan asked about a comment in Scry: `comment` shows
-/// the comment, its replies and the code; `opinion` answers once; `plan`
-/// keeps the plan, then where it stands.
+/// the comment, its replies and the code, and for a plan where the
+/// working folder is and whether it holds changes not committed;
+/// `opinion` answers once; `plan` keeps the plan, then where it stands.
 #[test]
 fn a_comment_asked_about_in_scry_gets_an_opinion_then_a_plan() {
     use scry_core::advice::{AdviceAsk, AdviceStore, InPull, Kind, PlanState, Said, Verdict};
@@ -1894,16 +1912,26 @@ fn a_comment_asked_about_in_scry_gets_an_opinion_then_a_plan() {
         "{shown}"
     );
     assert!(
-        shown.contains("The working folder is at the commit the comment was read on ("),
+        shown.contains("The working folder is at the commit the comment was read on (")
+            && !shown.contains("It holds changes not committed"),
         "{shown}"
     );
     repo.ok(&["switch", "--quiet", "main"]);
     let shown = text(&mut server, "comment", json!({ "id": "P1a2b3c4d" }));
     assert!(
         shown.contains("The working folder is on main, at ")
-            && shown.contains("while the comment was read on feature at "),
+            && shown.contains("while the comment was read on feature at ")
+            && !shown.contains("It holds changes not committed"),
         "{shown}"
     );
+    // Changes not committed are the user's: the plan leaves them be.
+    fs::write(repo.path().join("Sources/a.swift"), OURS).unwrap();
+    let shown = text(&mut server, "comment", json!({ "id": "P1a2b3c4d" }));
+    assert!(
+        shown.contains(" It holds changes not committed, which the plan must leave as they are.\n"),
+        "{shown}"
+    );
+    repo.ok(&["checkout", "--quiet", "--", "Sources/a.swift"]);
 
     let (refused, is_error) = call(
         &mut server,
@@ -1937,10 +1965,12 @@ fn a_comment_asked_about_in_scry_gets_an_opinion_then_a_plan() {
         json!({ "id": "P1a2b3c4d", "state": "approved" }),
     );
     assert!(kept.starts_with("Kept as approved"), "{kept}");
+    // A blank text, as some agents send for an argument they leave out,
+    // is no text: the plan's stays.
     let kept = text(
         &mut server,
         "plan",
-        json!({ "id": "P1a2b3c4d", "state": "done" }),
+        json!({ "id": "P1a2b3c4d", "state": "done", "text": " " }),
     );
     assert!(kept.starts_with("Kept as done"), "{kept}");
     let plan = store
@@ -1974,6 +2004,149 @@ fn a_comment_asked_about_in_scry_gets_an_opinion_then_a_plan() {
         is_error && refused.starts_with("Nobody asked in Scry"),
         "{refused}"
     );
+}
+
+/// A comment on several lines names them all; one whose lines' text was
+/// not kept is not quoted with an empty block.
+#[test]
+fn a_comment_on_lines_not_quoted_names_them_without_a_quote() {
+    use scry_core::advice::{AdviceStore, Kind};
+
+    let repo = branch();
+    let store = AdviceStore::new(&repo.path().join(".git"));
+    let mut asked = advice_ask(&repo, Kind::Opinion, "O1a2b3c4d");
+    (asked.first, asked.last, asked.on) = (1, 2, Vec::new());
+    store.ask("main...feature", asked).unwrap();
+    let mut server = connected(&repo);
+    let shown = text(&mut server, "comment", json!({ "id": "O1a2b3c4d" }));
+    assert!(
+        shown.contains("The comment is on Sources/a.swift, lines 1 to 2.\n")
+            && !shown.contains("they read"),
+        "{shown}"
+    );
+}
+
+/// `main`, then `feature` which renames `old.txt` to `new.txt`, adds the
+/// binary `logo.png`, the submodule `lib` and the 200 lines of
+/// `long.txt`.
+fn varied_branch() -> Repo {
+    let repo = Repo::new();
+    repo.commit(&[
+        ("Sources/a.swift", BASE),
+        ("old.txt", "one\ntwo\nthree\nfour\nfive\n"),
+    ]);
+    let main = sha(&repo, "main");
+    repo.ok(&["switch", "--quiet", "-c", "feature"]);
+    repo.ok(&["mv", "old.txt", "new.txt"]);
+    fs::write(repo.path().join("logo.png"), [0x89, b'P', 0, 0, 1, 2]).unwrap();
+    let long: String = (1..=200).map(|at| format!("l{at}\n")).collect();
+    fs::write(repo.path().join("long.txt"), long).unwrap();
+    repo.ok(&["add", "logo.png", "long.txt"]);
+    repo.ok(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{main},lib"),
+    ]);
+    repo.ok(&["commit", "--quiet", "-m", "Vary"]);
+    repo
+}
+
+/// `review` says what each file of the range is: renamed from its old
+/// path, binary with no lines to count, a submodule neither counted nor
+/// called binary.
+#[test]
+fn a_review_says_what_each_file_is() {
+    let repo = varied_branch();
+    ask_review(&repo, "R1a2b3c4d", "main");
+    let mut server = connected(&repo);
+    let shown = text(&mut server, "review", json!({ "id": "R1a2b3c4d" }));
+    assert!(
+        shown.contains("  new.txt (renamed from old.txt, +0 -0)"),
+        "{shown}"
+    );
+    assert!(shown.contains("  logo.png (added, binary)"), "{shown}");
+    assert!(shown.contains("  lib (added)"), "{shown}");
+}
+
+/// `findings` holds to what `tools/list` says of it, refusing one past
+/// each limit and taking each at it: the number of findings, the
+/// summary's length, lines from 1. A finding's lines run forward and
+/// span at most what its refusal names.
+#[test]
+fn findings_are_taken_up_to_their_limits() {
+    let repo = varied_branch();
+    let store = ask_review(&repo, "R1a2b3c4d", "main");
+    let mut server = connected(&repo);
+    let listed = ask(&mut server, "tools/list", json!({}));
+    let schema = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "findings")
+        .unwrap()["inputSchema"]
+        .clone();
+    let most = schema["properties"]["findings"]["maxItems"]
+        .as_u64()
+        .unwrap() as usize;
+    let longest = schema["properties"]["summary"]["maxLength"]
+        .as_u64()
+        .unwrap() as usize;
+    let one = |line: usize, end_line: usize| json!({ "path": "long.txt", "line": line, "end_line": end_line, "severity": "low", "text": "These lines are worth a look." });
+    let refused = |server: &mut Server, findings: Vec<Value>, summary: &str| {
+        let (refused, is_error) = call(
+            server,
+            "findings",
+            json!({ "id": "R1a2b3c4d", "summary": summary, "findings": findings }),
+        );
+        assert!(is_error, "{refused}");
+        refused
+    };
+
+    let too_many = refused(&mut server, vec![one(150, 150); most + 1], "");
+    assert!(
+        too_many.contains(&format!("give the {most} that matter most")),
+        "{too_many}"
+    );
+    let too_long = refused(&mut server, vec![], &"s".repeat(longest + 1));
+    assert!(too_long.starts_with("summary has "), "{too_long}");
+    let from_0 = refused(&mut server, vec![one(0, 1)], "");
+    assert!(
+        from_0.contains("finding 1: line is a line number, from 1."),
+        "{from_0}"
+    );
+    let backwards = refused(&mut server, vec![one(3, 2)], "");
+    assert!(
+        backwards.contains("long.txt has no lines 3 to 2"),
+        "{backwards}"
+    );
+    let whole = refused(&mut server, vec![one(1, 200)], "");
+    let span: usize = whole
+        .split("name the ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("{whole}"));
+    let past = refused(&mut server, vec![one(1, span + 1)], "");
+    assert!(past.contains(&format!("name the {span} at most")), "{past}");
+    assert!(store.answer("main...feature").is_none());
+
+    // At each limit: the copies of one finding are kept once.
+    let mut findings = vec![one(1, span)];
+    findings.extend(vec![one(150, 152); most - 1]);
+    let kept = text(
+        &mut server,
+        "findings",
+        json!({ "id": "R1a2b3c4d", "summary": "s".repeat(longest), "findings": findings }),
+    );
+    assert!(kept.starts_with("Kept 2 findings"), "{kept}");
+    let answer = store.answer("main...feature").unwrap();
+    let lines: Vec<(usize, usize)> = answer
+        .findings
+        .iter()
+        .map(|one| (one.first, one.last))
+        .collect();
+    assert_eq!(lines, [(1, span), (150, 152)]);
 }
 
 /// `feature`, two commits off `main`: `Sources/a.swift` changes in the
