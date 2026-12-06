@@ -778,6 +778,7 @@ fn gh_s_accounts_are_read_from_its_status() {
 /// With a token, the request goes to GitHub's API of the remote's host
 /// through curl, the token on its standard input and in no argument;
 /// the answer's status says when the token is refused.
+#[cfg(unix)]
 #[test]
 fn a_token_asks_github_s_api_without_gh() {
     use scry_core::pull_request::{Host, TokenHost, api_url, curl_config, http_answer};
@@ -1385,6 +1386,7 @@ fn a_draft_lands_where_github_shows_the_change() {
 
 /// `gh` is given the request on its standard input and the host as an
 /// argument; when it fails, what it said is the error.
+#[cfg(unix)]
 #[test]
 fn gh_is_asked_on_its_standard_input() {
     use scry_core::pull_request::GhCli;
@@ -1446,6 +1448,7 @@ fn gh_is_asked_on_its_standard_input() {
 
 /// curl giving up after its time is not a refusal: GitHub may have done
 /// what was asked.
+#[cfg(unix)]
 #[test]
 fn a_token_s_request_that_times_out_is_told_apart() {
     use scry_core::pull_request::TokenHost;
@@ -1609,6 +1612,7 @@ fn a_partial_answer_is_read_and_its_gaps_said() {
 }
 
 /// A program of the test's own standing for `gh`.
+#[cfg(unix)]
 fn fake_gh(folder: &std::path::Path, name: &str, body: &str) -> scry_core::pull_request::GhCli {
     use std::os::unix::fs::PermissionsExt;
     let path = folder.join(name);
@@ -1617,6 +1621,7 @@ fn fake_gh(folder: &std::path::Path, name: &str, body: &str) -> scry_core::pull_
     scry_core::pull_request::GhCli::with_program(path)
 }
 
+#[cfg(unix)]
 #[test]
 fn gh_s_answers_are_told_apart() {
     let folder = tempfile::tempdir().unwrap();
@@ -1677,6 +1682,7 @@ fn gh_s_answers_are_told_apart() {
 
 /// A gh too old to list its accounts is told to be updated; any other
 /// complaint of gh is said as it is.
+#[cfg(unix)]
 #[test]
 fn a_gh_too_old_to_list_its_accounts_is_said() {
     let folder = tempfile::tempdir().unwrap();
@@ -1703,6 +1709,7 @@ fn a_gh_too_old_to_list_its_accounts_is_said() {
 }
 
 /// curl is told first to leave the user's `~/.curlrc` alone.
+#[cfg(unix)]
 #[test]
 fn curl_reads_no_configuration_of_the_user_s() {
     use scry_core::pull_request::TokenHost;
@@ -1812,19 +1819,23 @@ fn a_fetch_that_hangs_is_stopped_and_said() {
         "GitHub could not be read: git took more than 2 minutes to fetch pull request #7 from origin and was stopped. Try again, or run git fetch in a terminal to see why."
     );
 
-    // GitCli stops a git that takes too long.
-    use std::os::unix::fs::PermissionsExt;
-    let folder = tempfile::tempdir().unwrap();
-    let slow = folder.path().join("git");
-    fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
-    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
-    let git = GitCli::with_program(slow, folder.path().to_path_buf());
     use scry_core::git::Git;
-    assert!(
-        git.output_within(&["fetch"], &[], Duration::from_millis(300))
-            .unwrap()
-            .is_none()
-    );
+    // GitCli stops a git that takes too long (a shell script stands for
+    // it, so on Unix only).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let slow = folder.path().join("git");
+        fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        let git = GitCli::with_program(slow, folder.path().to_path_buf());
+        assert!(
+            git.output_within(&["fetch"], &[], Duration::from_millis(300))
+                .unwrap()
+                .is_none()
+        );
+    }
     let quick = repos.cli("mine");
     let ended = quick
         .output_within(

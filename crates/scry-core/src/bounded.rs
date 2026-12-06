@@ -5,6 +5,7 @@
 //! so.
 
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -22,9 +23,11 @@ pub struct Ended {
 /// Runs `command` with `input` on its standard input, for at most
 /// `limit`. `None` when it was stopped for taking longer.
 pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<Option<Ended>> {
+    // Its own process group: stopping it stops what it started. Windows
+    // has no group to stop; the program alone is stopped there.
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
-        // Its own process group: stopping it stops what it started.
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -90,6 +93,7 @@ pub fn run(command: &mut Command, input: &[u8], limit: Duration) -> io::Result<O
 
 /// Stops every process of the group `group`, through `kill`: Scry has
 /// no unsafe code to send the signal itself.
+#[cfg(unix)]
 fn stop_group(group: u32) {
     let _ = Command::new("/bin/kill")
         .args(["-KILL", "--", &format!("-{group}")])
@@ -99,10 +103,14 @@ fn stop_group(group: u32) {
         .status();
 }
 
+#[cfg(not(unix))]
+fn stop_group(_: u32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_program_gives_its_output_and_reads_its_input() {
         let ended = run(
@@ -117,6 +125,7 @@ mod tests {
         assert_eq!(ended.status.code(), Some(3));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_program_past_its_time_is_stopped_with_what_it_started() {
         let started = Instant::now();
@@ -131,6 +140,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_a_program_started_is_stopped_with_it() {
         let folder = tempfile::tempdir().unwrap();
