@@ -81,6 +81,16 @@ fn repository_and_worktree() -> (TempDir, PathBuf, PathBuf) {
     (root, main_dir, worktree_dir)
 }
 
+/// Where the folder `scry/<name>` of a git folder is, whatever way the
+/// path to that git folder is written: Windows writes the same folder
+/// as `C:/…` from git and `\\?\C:\…` once resolved.
+fn place(folder: &Path) -> PathBuf {
+    let git_dir = folder.parent().unwrap().parent().unwrap();
+    fs::canonicalize(git_dir)
+        .unwrap()
+        .join(folder.strip_prefix(git_dir).unwrap())
+}
+
 #[test]
 fn a_review_s_records_are_the_same_from_every_worktree() {
     let (root, main, worktree) = repository_and_worktree();
@@ -106,12 +116,12 @@ fn a_review_s_records_are_the_same_from_every_worktree() {
         .dismiss(review, &[String::from("F1")])
         .unwrap();
     assert_eq!(
-        ReviewStore::new(&worktree).folder(),
-        ReviewStore::new(&main).folder()
+        place(ReviewStore::new(&worktree).folder()),
+        place(ReviewStore::new(&main).folder())
     );
     assert_eq!(
-        AdviceStore::new(&worktree).folder(),
-        AdviceStore::new(&main).folder()
+        place(AdviceStore::new(&worktree).folder()),
+        place(AdviceStore::new(&main).folder())
     );
 
     // Read from the main folder.

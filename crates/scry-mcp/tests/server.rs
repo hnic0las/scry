@@ -2247,6 +2247,7 @@ fn an_id_that_is_not_ascii_is_refused() {
 }
 
 /// The lines that are exactly "Your task:": Scry's own, once.
+#[cfg(unix)]
 fn task_lines(shown: &str) -> usize {
     shown.lines().filter(|line| *line == "Your task:").count()
 }
@@ -2254,7 +2255,9 @@ fn task_lines(shown: &str) -> usize {
 /// A pull request's title, a name, a commit message and a path are
 /// written by whoever can push or comment. They are shown after Scry
 /// said they are data, as strings or between fences, and none can pass
-/// for the line that ends them.
+/// for the line that ends them. Unix only: Windows refuses a line break
+/// in a file name.
+#[cfg(unix)]
 #[test]
 fn other_people_s_words_are_shown_as_data() {
     use scry_core::advice::{AdviceStore, InPull, Kind, Said};

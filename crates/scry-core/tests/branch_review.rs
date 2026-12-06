@@ -832,20 +832,19 @@ fn odd_file_names_are_counted_and_followed() {
     let repo = Repo::new();
     repo.commit("start.txt", "start\n", "start");
     repo.git(&["checkout", "--quiet", "-b", "feature"]);
-    let names = [
-        "a b.txt",
-        "caf\u{e9}.txt",
-        "say \"hi\".txt",
-        "tab\there.txt",
-    ];
-    for name in names {
+    let mut names = vec!["a b.txt", "caf\u{e9}.txt"];
+    // Windows refuses a quote or a tab in a file name.
+    if cfg!(unix) {
+        names.extend(["say \"hi\".txt", "tab\there.txt"]);
+    }
+    for name in names.iter() {
         fs::write(repo.path().join(name), "text\n").unwrap();
     }
     repo.git(&["add", "--all"]);
     repo.git(&["commit", "--quiet", "-m", "odd names"]);
     let git = repo.scry_git();
     let review = repo.review();
-    assert_eq!(review.commits[0].files, 4);
+    assert_eq!(review.commits[0].files, names.len());
 
     let comparison = review.comparison(Range::Commit(0));
     let files = diff::changed_files(&git, &repo.path(), &comparison, &[]).unwrap();
